@@ -14,6 +14,7 @@ import {
   type DispatchCardData,
 } from "../shared/contracts";
 import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
+import { MarkdownView } from "./markdown";
 import { messages } from "./translations";
 import type { BotChatEntry, BotChatState } from "./use-bot-chat";
 
@@ -86,16 +87,7 @@ function renderEntry(
           paddingVertical: 2,
         }}
       >
-        <Text
-          selectable
-          style={{
-            color: theme.colors.foreground,
-            fontSize: 13.5,
-            lineHeight: 21,
-          }}
-        >
-          {text}
-        </Text>
+        <MarkdownView text={text} theme={theme} />
       </View>
     );
   }

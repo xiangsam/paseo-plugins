@@ -22,6 +22,7 @@ import {
 } from "../shared/contracts";
 import { BotChatView } from "./bot-chat-view";
 import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
+import { RoutinesTab } from "./routines-tab";
 import { messages } from "./translations";
 import { useBotChat } from "./use-bot-chat";
 
@@ -847,68 +848,18 @@ export function PersonalBotHubScreen({
           </View>
         ) : null}
 
-        {/* Tab 3: 例行任务 / Routines */}
+        {/* Tab 3: 例行任务 / Scheduled Routines */}
         {tab === "routines" ? (
-          <View style={{ gap: 12 }}>
-            <View style={{ gap: 2 }}>
-              <Text style={{ color: theme.colors.foreground, fontSize: 14, fontWeight: "600" }}>
-                {t("routinesTitle")}
-              </Text>
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
-                {t("routinesSubtitle")}
-              </Text>
-            </View>
-
-            {routines.map((routine) => (
-              <View
-                key={routine.id}
-                style={{
-                  borderRadius: 12,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                  padding: 14,
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 12,
-                }}
-              >
-                <View style={{ flex: 1, minWidth: 0, gap: 4 }}>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
-                    <Icon name={routine.icon} size={14} color={theme.colors.accent} />
-                    <Text style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}>
-                      {routine.title}
-                    </Text>
-                  </View>
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
-                    {routine.desc}
-                  </Text>
-                </View>
-                <Pressable
-                  disabled={busy}
-                  onPress={() => void handleSendPrompt(routine.prompt)}
-                  style={({ pressed }) => ({
-                    paddingHorizontal: 12,
-                    paddingVertical: 6,
-                    borderRadius: 999,
-                    backgroundColor: theme.colors.accent,
-                    opacity: busy ? 0.5 : pressed ? 0.85 : 1,
-                  })}
-                >
-                  <Text
-                    style={{
-                      color: theme.colors.accentForeground,
-                      fontSize: 12,
-                      fontWeight: "600",
-                    }}
-                  >
-                    {t("runNow")}
-                  </Text>
-                </Pressable>
-              </View>
-            ))}
-          </View>
+          <RoutinesTab
+            theme={theme}
+            activeBotAgentId={activeBotAgentId}
+            onRoutineStarted={(agentId) => {
+              setSelectedBotAgentId(agentId);
+              setTab("chat");
+              void loadHub();
+              void chat.refresh();
+            }}
+          />
         ) : null}
       </View>
     </ScrollView>

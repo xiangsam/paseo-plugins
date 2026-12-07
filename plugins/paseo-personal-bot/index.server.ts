@@ -7,14 +7,19 @@ import {
   BOT_ROLE_LABEL,
   BOT_TASK_TITLE_LABEL,
   DEFAULT_PERSONAL_BOT_SETTINGS,
+  deleteRoutineRpc,
   ensureBotRpc,
   getHubStateRpc,
   hostBridgeReplyRpc,
   hostBridgeSub,
+  listRoutinesRpc,
   newBotChatRpc,
   personalBotSettings,
   registerAppHostsRpc,
+  runRoutineNowRpc,
   sendToBotRpc,
+  toggleRoutineRpc,
+  upsertRoutineRpc,
   type DispatchCardStatus,
   type PersonalBotSettings,
 } from "./shared/contracts";
@@ -30,6 +35,7 @@ import {
   createPersonalBotTools,
 } from "./server/bot-tools";
 import { MultiHostBridge } from "./server/host-bridge";
+import { RoutineScheduler } from "./server/routine-scheduler";
 
 export default function contribute(server: PluginServerContext) {
   const settingsHandle = server.registerSettings(personalBotSettings);
@@ -41,6 +47,7 @@ export default function contribute(server: PluginServerContext) {
     return state.status === "ready" ? state.values : DEFAULT_PERSONAL_BOT_SETTINGS;
   }
 
+  const scheduler = new RoutineScheduler(readSettings, server.notifications);
   const commanderTools = createPersonalBotTools(readSettings, bridge);
 
   cleanups.push(
@@ -170,7 +177,8 @@ export default function contribute(server: PluginServerContext) {
     return { ok: true };
   });
 
-  server.handle(hostBridgeSub, async (_input, { push, signal }) => {
+  server.handle(hostBridgeSub, async (_input, { paseo, push, signal }) => {
+    scheduler.attachPaseo(paseo);
     await bridge.addSubscriber(push, signal);
   });
 
@@ -180,8 +188,41 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(getHubStateRpc, async (_input, { paseo }) => {
+    scheduler.attachPaseo(paseo);
     const settings = await readSettings();
     return buildMultiHostHubState(paseo, bridge, settings);
+  });
+
+  server.handle(listRoutinesRpc, async (_input, { paseo }) => {
+    scheduler.attachPaseo(paseo);
+    return { routines: await scheduler.list() };
+  });
+
+  server.handle(upsertRoutineRpc, async (input, { paseo }) => {
+    scheduler.attachPaseo(paseo);
+    try {
+      const routine = await scheduler.upsert(input);
+      return { ok: true, routine };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+
+  server.handle(toggleRoutineRpc, async ({ id, enabled }, { paseo }) => {
+    scheduler.attachPaseo(paseo);
+    const routine = await scheduler.toggle(id, enabled);
+    if (!routine) return { ok: false, error: "Routine not found" };
+    return { ok: true, routine };
+  });
+
+  server.handle(deleteRoutineRpc, async ({ id }) => {
+    const deleted = await scheduler.remove(id);
+    if (!deleted) return { ok: false, error: "Routine not found" };
+    return { ok: true };
+  });
+
+  server.handle(runRoutineNowRpc, async ({ id, agentId }, { paseo }) => {
+    return scheduler.runNow(id, paseo, agentId);
   });
 
   server.handle(ensureBotRpc, async (_input, { paseo }) => {
@@ -252,6 +293,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    scheduler.dispose();
     bridge.dispose();
     for (const cleanup of cleanups) cleanup();
   };

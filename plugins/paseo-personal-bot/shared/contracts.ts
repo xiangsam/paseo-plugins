@@ -256,3 +256,96 @@ export const hostBridgeReplyRpc = defineRpc({
     ok: z.boolean(),
   }),
 });
+
+export const RoutineScheduleSchema = z.discriminatedUnion("kind", [
+  z.object({
+    kind: z.literal("daily"),
+    hour: z.number().int().min(0).max(23),
+    minute: z.number().int().min(0).max(59),
+  }),
+  z.object({
+    kind: z.literal("interval"),
+    minutes: z.number().int().min(5).max(1440),
+  }),
+]);
+export type RoutineSchedule = z.infer<typeof RoutineScheduleSchema>;
+
+export const RoutineItemSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  description: z.string(),
+  prompt: z.string(),
+  schedule: RoutineScheduleSchema,
+  enabled: z.boolean(),
+  builtIn: z.boolean().default(false),
+  notifyOnRun: z.boolean().default(true),
+  lastRunAt: z.string().nullable().default(null),
+  nextRunAt: z.string().nullable().default(null),
+  lastStatus: z.enum(["never", "ok", "error"]).default("never"),
+  lastError: z.string().optional(),
+});
+export type RoutineItem = z.infer<typeof RoutineItemSchema>;
+
+export const listRoutinesRpc = defineRpc({
+  name: "personal-bot.list-routines",
+  input: z.object({}),
+  output: z.object({
+    routines: z.array(RoutineItemSchema),
+  }),
+});
+
+export const upsertRoutineRpc = defineRpc({
+  name: "personal-bot.upsert-routine",
+  input: z.object({
+    id: z.string().optional(),
+    title: z.string().min(1).max(120),
+    description: z.string().max(300).default(""),
+    prompt: z.string().min(1).max(4000),
+    schedule: RoutineScheduleSchema,
+    enabled: z.boolean().default(true),
+    notifyOnRun: z.boolean().default(true),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    routine: RoutineItemSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const toggleRoutineRpc = defineRpc({
+  name: "personal-bot.toggle-routine",
+  input: z.object({
+    id: z.string().min(1),
+    enabled: z.boolean(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    routine: RoutineItemSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const deleteRoutineRpc = defineRpc({
+  name: "personal-bot.delete-routine",
+  input: z.object({
+    id: z.string().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().optional(),
+  }),
+});
+
+export const runRoutineNowRpc = defineRpc({
+  name: "personal-bot.run-routine-now",
+  input: z.object({
+    id: z.string().min(1),
+    agentId: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    agentId: z.string().optional(),
+    routine: RoutineItemSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
