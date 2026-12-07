@@ -637,11 +637,13 @@ const UserMessageBlock = memo(function UserMessageBlock({
   theme,
   typography,
   t,
+  pending = false,
 }: {
   text: string;
   theme: PluginTheme;
   typography: PaseoTypography;
   t: TranslateFn;
+  pending?: boolean;
 }) {
   if (text.startsWith("[Worker Event · Auto-Report]")) {
     const firstLine = text.split("\n")[0]?.replace("[Worker Event · Auto-Report]", "").trim();
@@ -680,27 +682,41 @@ const UserMessageBlock = memo(function UserMessageBlock({
       testID="user-message"
       style={{
         width: "100%",
-        borderRadius: 12,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        paddingHorizontal: 14,
-        paddingVertical: 11,
+        flexDirection: "row",
+        justifyContent: "flex-end",
+        opacity: pending ? 0.85 : 1,
       }}
     >
-      <Text
-        selectable
-        style={[
-          {
-            color: theme.colors.foreground,
-            fontSize: typography.content,
-            lineHeight: typography.contentLineHeight,
-          },
-          typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
-        ]}
-      >
-        {text}
-      </Text>
+      <View style={{ alignItems: "flex-end", maxWidth: "100%" }}>
+        <View
+          {...(Platform.OS === "web"
+            ? ({ dataSet: { pbUserBubble: "1" } } as Record<string, unknown>)
+            : {})}
+          style={{
+            backgroundColor: theme.colors.surface2,
+            borderRadius: 16,
+            borderTopRightRadius: 6,
+            paddingHorizontal: 16,
+            paddingVertical: 12,
+            minWidth: 0,
+            flexShrink: 1,
+          }}
+        >
+          <Text
+            selectable
+            style={[
+              {
+                color: theme.colors.foreground,
+                fontSize: typography.content,
+                lineHeight: typography.contentLineHeight,
+              },
+              typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
+            ]}
+          >
+            {text}
+          </Text>
+        </View>
+      </View>
     </View>
   );
 });
@@ -1779,31 +1795,13 @@ export function BotChatView({
               "text" in e.item &&
               e.item.text === pendingUserText,
           ) ? (
-            <View
-              style={{
-                width: "100%",
-                borderRadius: 12,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                paddingHorizontal: 14,
-                paddingVertical: 11,
-                opacity: 0.85,
-              }}
-            >
-              <Text
-                style={[
-                  {
-                    color: theme.colors.foreground,
-                    fontSize: typography.content,
-                    lineHeight: typography.contentLineHeight,
-                  },
-                  typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
-                ]}
-              >
-                {pendingUserText}
-              </Text>
-            </View>
+            <UserMessageBlock
+              text={pendingUserText}
+              theme={theme}
+              typography={typography}
+              t={t}
+              pending
+            />
           ) : null}
 
           {isRunning || pendingUserText ? (

@@ -4,7 +4,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { Fragment, memo, useMemo, type ReactNode } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import {
   resolvePaseoTypography,
   type PaseoTypography,
@@ -314,6 +314,9 @@ export const MarkdownView = memo(function MarkdownView({
           return (
             <View
               key={`code-${bi}`}
+              {...(Platform.OS === "web"
+                ? ({ dataSet: { paseoMarkdownTag: "pre" } } as Record<string, unknown>)
+                : {})}
               style={{
                 borderRadius: 10,
                 borderWidth: 1,
