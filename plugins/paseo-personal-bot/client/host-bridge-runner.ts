@@ -211,7 +211,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       },
     });
 
-    void worker.send(prompt).catch(() => undefined);
+    await worker.send(prompt);
 
     return {
       workspaceId: workspace.id,
@@ -249,7 +249,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
   if (cmd.action === "message-worker") {
     const agentId = String(p.agentId ?? "");
     const prompt = String(p.prompt ?? "");
-    void api.agents.ref(agentId).send(prompt).catch(() => undefined);
+    await api.agents.ref(agentId).send(prompt);
     return { sent: true };
   }
 

@@ -21,6 +21,7 @@ import {
   sendToBotRpc,
 } from "../shared/contracts";
 import { BotChatView } from "./bot-chat-view";
+import type { ModelChoice } from "./model-picker";
 import { RoutinesTab } from "./routines-tab";
 import { messages } from "./translations";
 import { useBotChat } from "./use-bot-chat";
@@ -88,6 +89,7 @@ export function PersonalBotHubScreen({
   const [selectedBotAgentId, setSelectedBotAgentId] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [prompt, setPrompt] = useState("");
+  const [pendingUserText, setPendingUserText] = useState<string | null>(null);
   const [data, setData] = useState<HubData | null>(null);
 
   const appHostsSig = useMemo(
@@ -130,6 +132,18 @@ export function PersonalBotHubScreen({
 
   const activeBotAgentId = selectedBotAgentId ?? data?.bot?.agentId ?? null;
   const chat = useBotChat(host.id, activeBotAgentId);
+
+  // Clear optimistic pending bubble once real timeline entries arrive
+  useEffect(() => {
+    if (!pendingUserText) return;
+    const arrived = chat.entries.some(
+      (e) =>
+        e.item.type === "user_message" &&
+        "text" in e.item &&
+        e.item.text === pendingUserText,
+    );
+    if (arrived) setPendingUserText(null);
+  }, [chat.entries, pendingUserText]);
 
   const hosts = data?.hosts ?? [];
   const multiHost = hosts.length > 1;
@@ -202,26 +216,62 @@ export function PersonalBotHubScreen({
     }
   }, [createNewChat, loadHub, toast]);
 
+  const handleSelectModel = useCallback(
+    async (choice: ModelChoice) => {
+      setBusy(true);
+      try {
+        if (settingsState.status === "ready") {
+          await settingsState.save(
+            { ...settingsState.values, provider: choice.fullSpec },
+            settingsState.revision,
+          );
+        }
+        const res = await createNewChat({
+          provider: choice.fullSpec,
+          ...(activeBotAgentId && chat.entries.length === 0
+            ? { replaceEmptyAgentId: activeBotAgentId }
+            : {}),
+        });
+        if (!res.ok || !res.agentId) {
+          toast.error(res.error ?? "Failed to switch model");
+          return;
+        }
+        setSelectedBotAgentId(res.agentId);
+        setPendingUserText(null);
+        toast.show(`${t("modelSwitchedToast")}: ${choice.label}`, { variant: "success" });
+        await loadHub();
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [activeBotAgentId, chat.entries.length, createNewChat, loadHub, settingsState, t, toast],
+  );
+
   const handleSendPrompt = useCallback(
     async (textOverride?: string) => {
       const text = (textOverride ?? prompt).trim();
       if (!text) return;
       setBusy(true);
+      if (!textOverride) setPrompt("");
+      setPendingUserText(text);
+      setTab("chat");
       try {
         const res = await sendToBot({
           prompt: text,
           ...(activeBotAgentId ? { agentId: activeBotAgentId } : {}),
         });
         if (!res.ok || !res.agentId) {
+          setPendingUserText(null);
           toast.error(res.error ?? "Failed to send prompt");
           return;
         }
-        if (!textOverride) setPrompt("");
         setSelectedBotAgentId(res.agentId);
-        setTab("chat");
         await loadHub();
         await chat.refresh();
       } catch (error) {
+        setPendingUserText(null);
         toast.error(error instanceof Error ? error.message : String(error));
       } finally {
         setBusy(false);
@@ -383,6 +433,10 @@ export function PersonalBotHubScreen({
           compact={layout.compact}
           botName={botName}
           botHostId={host.id}
+          configuredProvider={
+            settingsState.status === "ready" ? settingsState.values.provider : ""
+          }
+          pendingUserText={pendingUserText}
           hosts={hosts}
           dispatchedWorkers={data?.dispatchedWorkers ?? []}
           chat={chat}
@@ -390,6 +444,7 @@ export function PersonalBotHubScreen({
           busy={busy}
           onChangePrompt={setPrompt}
           onSend={(override) => void handleSendPrompt(override)}
+          onSelectModel={(choice) => void handleSelectModel(choice)}
           onOpenWorker={openWorkerPreservingSidebar}
         />
       ) : null}

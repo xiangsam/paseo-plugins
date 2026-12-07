@@ -28,40 +28,43 @@ export function useBotChat(
   const busyRef = useRef(false);
   const queuedRef = useRef(false);
 
-  const fetchTail = useCallback(async (showSpinner = false) => {
-    if (!hostId || !agentId) return;
-    if (busyRef.current) {
-      queuedRef.current = true;
-      return;
-    }
-    busyRef.current = true;
-    if (showSpinner) setLoading(true);
-    try {
-      const api = getPaseoClient(hostId);
-      const handle = api.agents.ref(agentId);
-      const page = await handle.timeline.refetch({
-        direction: "tail",
-        projection: "projected",
-        limit: 80,
-      });
-      if (page.error) {
-        setError(page.error);
-      } else {
-        setEntries(page.entries);
-        setAgent((prev) => page.agent ?? handle.current() ?? prev);
-        setError(null);
+  const fetchTail = useCallback(
+    async (showSpinner = false) => {
+      if (!hostId || !agentId) return;
+      if (busyRef.current) {
+        queuedRef.current = true;
+        return;
       }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
-    } finally {
-      busyRef.current = false;
-      if (showSpinner) setLoading(false);
-      if (queuedRef.current) {
-        queuedRef.current = false;
-        void fetchTail(false);
+      busyRef.current = true;
+      if (showSpinner) setLoading(true);
+      try {
+        const api = getPaseoClient(hostId);
+        const handle = api.agents.ref(agentId);
+        const page = await handle.timeline.refetch({
+          direction: "tail",
+          projection: "projected",
+          limit: 80,
+        });
+        if (page.error) {
+          setError(page.error);
+        } else {
+          setEntries(page.entries);
+          setAgent((prev) => page.agent ?? handle.current() ?? prev);
+          setError(null);
+        }
+      } catch (err) {
+        setError(err instanceof Error ? err.message : String(err));
+      } finally {
+        busyRef.current = false;
+        if (showSpinner) setLoading(false);
+        if (queuedRef.current) {
+          queuedRef.current = false;
+          void fetchTail(false);
+        }
       }
-    }
-  }, [agentId, hostId]);
+    },
+    [agentId, hostId],
+  );
 
   useEffect(() => {
     if (!hostId || !agentId) {
@@ -79,39 +82,54 @@ export function useBotChat(
       debounceTimer = setTimeout(() => {
         debounceTimer = null;
         if (!disposed) void fetchTail(false);
-      }, 120);
+      }, 90);
     };
 
-    void fetchTail(true);
+    let unsubTimeline: (() => void) | null = null;
+    let unsubAgent: (() => void) | null = null;
 
-    let unsubscribe = () => {};
     try {
       const api = getPaseoClient(hostId);
       const handle = api.agents.ref(agentId);
-      unsubscribe = handle.subscribe((update) => {
+
+      // Subscribe to live timeline events (just like oliexe/paseo-bots/client/useChat.ts)
+      unsubTimeline = handle.timeline.subscribe(() => {
+        if (!disposed) scheduleRefresh();
+      });
+
+      unsubAgent = handle.subscribe(() => {
         if (disposed) return;
         const snap = handle.current();
         if (snap) setAgent(snap);
-        if (update) scheduleRefresh();
+        scheduleRefresh();
       });
+
+      void handle
+        .refresh()
+        .then((res) => {
+          if (res?.agent && !disposed) setAgent(res.agent);
+        })
+        .catch(() => undefined);
     } catch {
-      // Fallback polling below handles transient connection state
+      // Initial fetch & polling fallback below
     }
+
+    void fetchTail(true);
 
     return () => {
       disposed = true;
       if (debounceTimer) clearTimeout(debounceTimer);
-      unsubscribe();
+      unsubTimeline?.();
+      unsubAgent?.();
     };
   }, [agentId, fetchTail, hostId]);
 
-  // Gentle live poll while running so streaming assistant text & tool updates stay fresh.
   const isRunning = agent?.status === "running" || agent?.status === "initializing";
   useEffect(() => {
     if (!hostId || !agentId || !isRunning) return;
     const interval = setInterval(() => {
       void fetchTail(false);
-    }, 900);
+    }, 800);
     return () => clearInterval(interval);
   }, [agentId, fetchTail, hostId, isRunning]);
 

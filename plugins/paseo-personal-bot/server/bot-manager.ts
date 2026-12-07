@@ -179,13 +179,27 @@ async function ensureBotBackgroundWorkspace(
 export async function createCommanderChat(
   paseo: PaseoApi,
   settings: PersonalBotSettings,
-  title?: string,
+  options?: { title?: string; provider?: string; replaceEmptyAgentId?: string },
 ): Promise<{ workspaceId: string; agentId: string }> {
+  if (options?.replaceEmptyAgentId) {
+    try {
+      const oldHandle = paseo.agents.ref(options.replaceEmptyAgentId);
+      const tail = await oldHandle.timeline.refetch({ direction: "tail", limit: 2 });
+      if (tail.entries.length === 0) {
+        await oldHandle.archive();
+      }
+    } catch {
+      // Best-effort cleanup of empty unused thread
+    }
+  }
   const workspace = await ensureBotBackgroundWorkspace(paseo, settings);
-  const provider = await resolvePreferredProvider(paseo, settings.provider);
+  const provider = await resolvePreferredProvider(
+    paseo,
+    options?.provider?.trim() || settings.provider,
+  );
   const agent = await workspace.agents.create({
     config: { provider },
-    title: title?.trim() || settings.botName || "Personal Bot",
+    title: options?.title?.trim() || settings.botName || "Personal Bot",
     labels: {
       [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
     },
@@ -572,7 +586,7 @@ async function dispatchDirectOnApi(input: {
     },
   });
 
-  void worker.send(prompt).catch(() => undefined);
+  await worker.send(prompt);
 
   return {
     workspaceId: workspace.id,
@@ -772,10 +786,10 @@ export async function messageWorkerAcrossHosts(
   }
   try {
     if (host.transport === "self") {
-      void paseo.agents.ref(input.agentId).send(input.prompt).catch(() => undefined);
+      await paseo.agents.ref(input.agentId).send(input.prompt);
     } else if (host.transport === "daemon") {
       const remoteApi = await paseo.hosts.client(host.serverId);
-      void remoteApi.agents.ref(input.agentId).send(input.prompt).catch(() => undefined);
+      await remoteApi.agents.ref(input.agentId).send(input.prompt);
     } else {
       await bridge.callClientBridge(host.serverId, "message-worker", {
         agentId: input.agentId,

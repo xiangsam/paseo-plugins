@@ -171,6 +171,8 @@ export const newBotChatRpc = defineRpc({
   name: "personal-bot.new-chat",
   input: z.object({
     title: z.string().optional(),
+    provider: z.string().optional(),
+    replaceEmptyAgentId: z.string().optional(),
   }),
   output: z.object({
     ok: z.boolean(),

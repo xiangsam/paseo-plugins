@@ -230,7 +230,7 @@ export class RoutineScheduler {
       }
 
       const framedPrompt = `[Scheduled Routine: ${routine.title}]\n\n${routine.prompt}`;
-      void paseo.agents.ref(targetAgentId).send(framedPrompt).catch(() => undefined);
+      await paseo.agents.ref(targetAgentId).send(framedPrompt);
 
       const now = new Date();
       const updated: RoutineItem = {

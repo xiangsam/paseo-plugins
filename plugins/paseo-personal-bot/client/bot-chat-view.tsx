@@ -14,6 +14,11 @@ import {
 } from "../shared/contracts";
 import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
 import { MarkdownView } from "./markdown";
+import {
+  formatShortModelLabel,
+  ModelPickerPanel,
+  type ModelChoice,
+} from "./model-picker";
 import { messages } from "./translations";
 import type { BotChatEntry, BotChatState } from "./use-bot-chat";
 
@@ -24,6 +29,8 @@ interface BotChatViewProps {
   compact: boolean;
   botName: string;
   botHostId: string;
+  configuredProvider: string;
+  pendingUserText: string | null;
   hosts: HubHostItem[];
   dispatchedWorkers: HubWorkerItem[];
   chat: BotChatState;
@@ -31,6 +38,7 @@ interface BotChatViewProps {
   busy: boolean;
   onChangePrompt: (text: string) => void;
   onSend: (overrideText?: string) => void;
+  onSelectModel: (choice: ModelChoice) => void;
   onOpenWorker: (hostId: string, agentId: string) => void;
 }
 
@@ -264,6 +272,8 @@ export function BotChatView({
   compact,
   botName,
   botHostId,
+  configuredProvider,
+  pendingUserText,
   hosts,
   dispatchedWorkers,
   chat,
@@ -271,16 +281,36 @@ export function BotChatView({
   busy,
   onChangePrompt,
   onSend,
+  onSelectModel,
   onOpenWorker,
 }: BotChatViewProps) {
   const { t } = useTranslation(messages);
   const [composerFocused, setComposerFocused] = useState(false);
+  const [modelPickerOpen, setModelPickerOpen] = useState(false);
   const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
 
   const isRunning =
     chat.agent?.status === "running" || chat.agent?.status === "initializing";
   const pendingPermissions = chat.agent?.pendingPermissions ?? [];
-  const hasMessages = chat.entries.length > 0 || isRunning || pendingPermissions.length > 0;
+  const hasMessages =
+    chat.entries.length > 0 ||
+    Boolean(pendingUserText) ||
+    isRunning ||
+    pendingPermissions.length > 0;
+
+  const currentModelSpec = chat.agent?.model
+    ? `${chat.agent.provider}/${chat.agent.model}`
+    : chat.agent?.provider || configuredProvider;
+  const currentModelLabel = chat.agent?.provider
+    ? formatShortModelLabel(chat.agent.provider, chat.agent.model)
+    : configuredProvider
+      ? formatShortModelLabel(
+          configuredProvider.split("/")[0],
+          configuredProvider.includes("/")
+            ? configuredProvider.slice(configuredProvider.indexOf("/") + 1)
+            : null,
+        )
+      : formatShortModelLabel(null, null);
 
   useEffect(() => {
     if (chat.entries.length > 0) {
@@ -326,6 +356,19 @@ export function BotChatView({
   ] as const;
 
   const composer = (
+    <View style={{ width: "100%", gap: 8 }}>
+      {modelPickerOpen ? (
+        <ModelPickerPanel
+          theme={theme}
+          hostId={botHostId}
+          currentSpec={currentModelSpec}
+          onClose={() => setModelPickerOpen(false)}
+          onSelect={(choice) => {
+            setModelPickerOpen(false);
+            onSelectModel(choice);
+          }}
+        />
+      ) : null}
     <View
       testID="personal-bot-composer-card"
       {...(Platform.OS === "web"
@@ -385,14 +428,29 @@ export function BotChatView({
           gap: 8,
         }}
       >
-        <Text
-          style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, opacity: 0.78 }}
-          numberOfLines={1}
+        <Pressable
+          disabled={busy}
+          onPress={() => setModelPickerOpen((v) => !v)}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 5,
+            paddingHorizontal: 9,
+            paddingVertical: 4,
+            borderRadius: 8,
+            backgroundColor:
+              modelPickerOpen || pressed ? theme.colors.surface2 : "transparent",
+            maxWidth: "72%",
+          })}
         >
-          {chat.agent?.model
-            ? `${chat.agent.provider} / ${chat.agent.model}`
-            : chat.agent?.provider ?? ""}
-        </Text>
+          <Text
+            style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+            numberOfLines={1}
+          >
+            {currentModelLabel}
+          </Text>
+          <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
+        </Pressable>
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           {isRunning ? (
@@ -438,6 +496,7 @@ export function BotChatView({
           </Pressable>
         </View>
       </View>
+    </View>
     </View>
   );
 
@@ -646,7 +705,38 @@ export function BotChatView({
             renderEntry(entry, idx, theme, botHostId, t, onOpenWorker),
           )}
 
-          {isRunning ? (
+          {pendingUserText &&
+          !chat.entries.some(
+            (e) =>
+              e.item.type === "user_message" &&
+              "text" in e.item &&
+              e.item.text === pendingUserText,
+          ) ? (
+            <View
+              style={{
+                alignSelf: "flex-end",
+                maxWidth: "82%",
+                borderRadius: 16,
+                borderBottomRightRadius: 4,
+                backgroundColor: theme.colors.surface2,
+                paddingHorizontal: 14,
+                paddingVertical: 10,
+                opacity: 0.85,
+              }}
+            >
+              <Text
+                style={{
+                  color: theme.colors.foreground,
+                  fontSize: 14,
+                  lineHeight: 21,
+                }}
+              >
+                {pendingUserText}
+              </Text>
+            </View>
+          ) : null}
+
+          {isRunning || pendingUserText ? (
             <View style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingTop: 2 }}>
               <View
                 style={{

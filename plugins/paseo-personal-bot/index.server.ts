@@ -238,10 +238,14 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(newBotChatRpc, async ({ title }, { paseo }) => {
+  server.handle(newBotChatRpc, async ({ title, provider, replaceEmptyAgentId }, { paseo }) => {
     try {
       const settings = await readSettings();
-      const created = await createCommanderChat(paseo, settings, title);
+      const created = await createCommanderChat(paseo, settings, {
+        title,
+        provider,
+        replaceEmptyAgentId,
+      });
       return { ok: true, ...created };
     } catch (error) {
       return {
@@ -255,14 +259,14 @@ export default function contribute(server: PluginServerContext) {
     try {
       const settings = await readSettings();
       if (agentId) {
-        void paseo.agents.ref(agentId).send(prompt).catch(() => undefined);
+        await paseo.agents.ref(agentId).send(prompt);
         return {
           ok: true,
           agentId,
         };
       }
       const bot = await ensureCommanderBot(paseo, settings);
-      void paseo.agents.ref(bot.agentId).send(prompt).catch(() => undefined);
+      await paseo.agents.ref(bot.agentId).send(prompt);
       return {
         ok: true,
         workspaceId: bot.workspaceId,
