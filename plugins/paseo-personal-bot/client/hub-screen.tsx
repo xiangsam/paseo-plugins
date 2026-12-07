@@ -5,10 +5,11 @@ import {
   useSettings,
   useTranslation,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Keyboard, Pressable, Text, View } from "react-native";
 import {
+  archiveBotChatRpc,
   archiveWorkspaceRpc,
   type BotChatThread,
   getHubStateRpc,
@@ -82,6 +83,7 @@ export function PersonalBotHubScreen({
   const registerAppHosts = useRpc(registerAppHostsRpc);
   const fetchHub = useRpc(getHubStateRpc);
   const createNewChat = useRpc(newBotChatRpc);
+  const archiveBotChat = useRpc(archiveBotChatRpc);
   const sendToBot = useRpc(sendToBotRpc);
   const archiveWorkspace = useRpc(archiveWorkspaceRpc);
   const settingsState = useSettings(personalBotSettings);
@@ -92,6 +94,8 @@ export function PersonalBotHubScreen({
       : t("hubTitle");
 
   const [tab, setTab] = useState<HubTab>("chat");
+  const [threadsOpen, setThreadsOpen] = useState(false);
+  const [deletingThreadId, setDeletingThreadId] = useState<string | null>(null);
   const [selectedHostId, setSelectedHostId] = useState<string>("all");
   const [selectedBotAgentId, setSelectedBotAgentId] = useState<string | null>(
     () => selectedBotCache.get(host.id) ?? null,
@@ -216,6 +220,7 @@ export function PersonalBotHubScreen({
 
   const handleNewThread = useCallback(async () => {
     setBusy(true);
+    setThreadsOpen(false);
     try {
       const res = await createNewChat({});
       if (!res.ok || !res.agentId) {
@@ -223,6 +228,7 @@ export function PersonalBotHubScreen({
         return;
       }
       seedEmptyBotChatCache(host.id, res.agentId);
+      selectedBotCache.set(host.id, res.agentId);
       setSelectedBotAgentId(res.agentId);
       setTab("chat");
       await loadHub();
@@ -231,7 +237,36 @@ export function PersonalBotHubScreen({
     } finally {
       setBusy(false);
     }
-  }, [createNewChat, loadHub, toast]);
+  }, [createNewChat, host.id, loadHub, toast]);
+
+  const handleDeleteThread = useCallback(
+    async (agentId: string) => {
+      setDeletingThreadId(agentId);
+      try {
+        const res = await archiveBotChat({ agentId });
+        if (!res.ok) {
+          toast.error(res.error ?? "Failed to delete conversation");
+          return;
+        }
+        if (res.nextAgentId) {
+          if (res.createdFresh) {
+            seedEmptyBotChatCache(host.id, res.nextAgentId);
+          }
+          if (agentId === activeBotAgentId) {
+            selectedBotCache.set(host.id, res.nextAgentId);
+            setSelectedBotAgentId(res.nextAgentId);
+          }
+        }
+        toast.show(t("threadDeletedToast"), { variant: "success" });
+        await loadHub();
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setDeletingThreadId(null);
+      }
+    },
+    [activeBotAgentId, archiveBotChat, host.id, loadHub, t, toast],
+  );
 
   const handleSelectModel = useCallback(
     async (choice: ModelChoice) => {
@@ -372,21 +407,30 @@ export function PersonalBotHubScreen({
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
-      {/* Slim, calm single-row top bar */}
+      {/* Slim, calm single-row top bar: horizontally scrollable tabs on left, pinned compact actions on right */}
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          justifyContent: "space-between",
-          paddingHorizontal: layout.compact ? 14 : 22,
-          paddingVertical: 10,
+          paddingHorizontal: layout.compact ? 10 : 22,
+          paddingVertical: 8,
           borderBottomWidth: 1,
           borderBottomColor: theme.colors.border,
-          gap: 12,
+          gap: 8,
         }}
       >
-        {/* Left: Quiet segmented view tabs */}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        {/* Left: Horizontally scrollable segmented view tabs so narrow screens never clip */}
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          style={{ flex: 1, minWidth: 0 }}
+          contentContainerStyle={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: layout.compact ? 2 : 4,
+            paddingRight: 4,
+          }}
+        >
           {(
             [
               { id: "chat", label: t("tabChat") },
@@ -403,7 +447,7 @@ export function PersonalBotHubScreen({
                 accessibilityState={{ selected: active }}
                 onPress={() => setTab(item.id)}
                 style={({ pressed }) => ({
-                  paddingHorizontal: 12,
+                  paddingHorizontal: layout.compact ? 10 : 12,
                   paddingVertical: 5,
                   borderRadius: 8,
                   backgroundColor: active
@@ -425,38 +469,53 @@ export function PersonalBotHubScreen({
               </Pressable>
             );
           })}
-        </View>
+        </ScrollView>
 
-        {/* Right: Context actions (compact thread pills + New Chat on Chat tab; refresh on Today) */}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          {tab === "chat" && threads.length > 1 ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
-              {threads.slice(0, 4).map((thread, idx) => {
-                const active = thread.agentId === activeBotAgentId;
-                return (
-                  <Pressable
-                    key={thread.agentId}
-                    onPress={() => setSelectedBotAgentId(thread.agentId)}
-                    style={{
-                      paddingHorizontal: 8,
-                      paddingVertical: 4,
-                      borderRadius: 6,
-                      backgroundColor: active ? theme.colors.surface2 : "transparent",
-                    }}
-                  >
-                    <Text
-                      style={{
-                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        fontSize: 12,
-                        fontWeight: active ? "600" : "400",
-                      }}
-                    >
-                      #{idx + 1}
-                    </Text>
-                  </Pressable>
-                );
+        {/* Right: Pinned compact actions (never pushed off-screen!) */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+          {tab === "chat" && threads.length > 0 ? (
+            <Pressable
+              onPress={() => {
+                Keyboard.dismiss();
+                setThreadsOpen(true);
+              }}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 8,
+                paddingVertical: 5,
+                borderRadius: 8,
+                backgroundColor: pressed || threadsOpen ? theme.colors.surface2 : "transparent",
               })}
-            </View>
+            >
+              <Icon name="History" size={14} color={theme.colors.foregroundMuted} />
+              {threads.length > 1 ? (
+                <Text
+                  style={{
+                    color: theme.colors.foregroundMuted,
+                    fontSize: 12,
+                    fontWeight: "600",
+                  }}
+                >
+                  {threads.length}
+                </Text>
+              ) : null}
+              {threads.some(
+                (th) =>
+                  th.agentId !== activeBotAgentId &&
+                  (th.status === "running" || th.status === "initializing"),
+              ) ? (
+                <View
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 999,
+                    backgroundColor: theme.colors.statusSuccess,
+                  }}
+                />
+              ) : null}
+            </Pressable>
           ) : null}
 
           {tab === "chat" ? (
@@ -467,17 +526,19 @@ export function PersonalBotHubScreen({
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 5,
-                paddingHorizontal: 10,
+                paddingHorizontal: layout.compact ? 8 : 10,
                 paddingVertical: 5,
                 borderRadius: 8,
                 backgroundColor: pressed ? theme.colors.surface2 : "transparent",
                 opacity: busy ? 0.5 : 1,
               })}
             >
-              <Icon name="SquarePen" size={13} color={theme.colors.foregroundMuted} />
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
-                {t("newChat")}
-              </Text>
+              <Icon name="SquarePen" size={14} color={theme.colors.foregroundMuted} />
+              {!layout.compact ? (
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
+                  {t("newChat")}
+                </Text>
+              ) : null}
             </Pressable>
           ) : (
             <Pressable
@@ -493,6 +554,146 @@ export function PersonalBotHubScreen({
           )}
         </View>
       </View>
+
+      {/* Bot conversations switcher & delete sheet */}
+      <Modal
+        title={t("threadsModalTitle")}
+        icon={<Icon name="History" size={16} color={theme.colors.accent} />}
+        open={threadsOpen}
+        onOpenChange={setThreadsOpen}
+      >
+        <Modal.Content
+          scrollable={false}
+          style={{ padding: 0 }}
+          contentContainerStyle={{ padding: 0, gap: 0 }}
+        >
+          <View style={{ paddingHorizontal: 14, paddingTop: 10, paddingBottom: 16, gap: 10 }}>
+            <Pressable
+              disabled={busy}
+              onPress={() => void handleNewThread()}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 7,
+                paddingVertical: 10,
+                borderRadius: 10,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+                opacity: busy ? 0.5 : 1,
+              })}
+            >
+              <Icon name="SquarePen" size={14} color={theme.colors.foreground} />
+              <Text style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "500" }}>
+                {t("newChat")}
+              </Text>
+            </Pressable>
+
+            <ScrollView
+              style={{ maxHeight: 360 }}
+              contentContainerStyle={{ gap: 6, paddingVertical: 2 }}
+            >
+              {threads.map((thread, idx) => {
+                const active = thread.agentId === activeBotAgentId;
+                const running = thread.status === "running" || thread.status === "initializing";
+                const deleting = deletingThreadId === thread.agentId;
+                const shortModel = thread.provider.includes("/")
+                  ? thread.provider.split("/").pop() ?? thread.provider
+                  : thread.provider;
+                return (
+                  <View
+                    key={thread.agentId}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      borderRadius: 10,
+                      borderWidth: 1,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                      overflow: "hidden",
+                    }}
+                  >
+                    <Pressable
+                      onPress={() => {
+                        selectedBotCache.set(host.id, thread.agentId);
+                        setSelectedBotAgentId(thread.agentId);
+                        setTab("chat");
+                        setThreadsOpen(false);
+                      }}
+                      style={({ pressed }) => ({
+                        flex: 1,
+                        minWidth: 0,
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 10,
+                        paddingHorizontal: 12,
+                        paddingVertical: 11,
+                        backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                      })}
+                    >
+                      <View
+                        style={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: 999,
+                          backgroundColor: running
+                            ? theme.colors.statusSuccess
+                            : active
+                              ? theme.colors.accent
+                              : theme.colors.foregroundMuted,
+                          opacity: running || active ? 1 : 0.4,
+                        }}
+                      />
+                      <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                        <Text
+                          style={{
+                            color: theme.colors.foreground,
+                            fontSize: 13.5,
+                            fontWeight: active ? "600" : "500",
+                          }}
+                          numberOfLines={1}
+                        >
+                          {thread.title && thread.title !== botName
+                            ? thread.title
+                            : `#${idx + 1} · ${botName}`}
+                        </Text>
+                        <Text
+                          style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}
+                          numberOfLines={1}
+                        >
+                          {shortModel} · {formatAge(thread.updatedAt)}
+                          {running ? ` · ${t("statusRunning")}` : ""}
+                        </Text>
+                      </View>
+                    </Pressable>
+
+                    <Pressable
+                      disabled={deleting || busy}
+                      onPress={() => void handleDeleteThread(thread.agentId)}
+                      hitSlop={6}
+                      style={({ pressed }) => ({
+                        paddingHorizontal: 12,
+                        paddingVertical: 14,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                        opacity: deleting ? 0.4 : 1,
+                      })}
+                    >
+                      <Icon name="Trash2" size={14} color={theme.colors.statusDanger} />
+                    </Pressable>
+                  </View>
+                );
+              })}
+            </ScrollView>
+
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
+              {t("deleteThreadHint")}
+            </Text>
+          </View>
+        </Modal.Content>
+      </Modal>
 
       {/* Tab 1: Full-height embedded chat */}
       {tab === "chat" ? (

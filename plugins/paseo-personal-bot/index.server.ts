@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  archiveBotChatRpc,
   archiveWorkspaceRpc,
   BOT_DISPATCHED_BY_LABEL,
   BOT_RISK_LEVEL_LABEL,
@@ -28,6 +29,7 @@ import {
 } from "./shared/contracts";
 import {
   appendDispatchCard,
+  archiveCommanderChat,
   archiveWorkspaceAcrossHosts,
   buildMultiHostHubState,
   createCommanderChat,
@@ -368,6 +370,19 @@ export default function contribute(server: PluginServerContext) {
         replaceEmptyAgentId,
       });
       return { ok: true, ...created };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
+
+  server.handle(archiveBotChatRpc, async ({ agentId }, { paseo }) => {
+    try {
+      const settings = await readSettings();
+      const result = await archiveCommanderChat(paseo, settings, agentId);
+      return { ok: true, ...result };
     } catch (error) {
       return {
         ok: false,

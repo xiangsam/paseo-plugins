@@ -244,13 +244,34 @@ export async function ensureCommanderBot(
   };
 }
 
+export async function archiveCommanderChat(
+  paseo: PaseoApi,
+  settings: PersonalBotSettings,
+  agentId: string,
+): Promise<{ nextAgentId: string; createdFresh: boolean }> {
+  await paseo.agents.ref(agentId).archive();
+  const remaining = (await listCommanderAgents(paseo)).filter((a) => a.id !== agentId);
+  if (remaining[0]) {
+    return { nextAgentId: remaining[0].id, createdFresh: false };
+  }
+  const fresh = await createCommanderChat(paseo, settings);
+  return { nextAgentId: fresh.agentId, createdFresh: true };
+}
+
 export async function appendDispatchCard(
   paseo: PaseoApi,
   botAgentId: string,
   card: DispatchCardData,
 ): Promise<void> {
   try {
-    await paseo.agents.ref(botAgentId).timeline.append({
+    let targetBotId = botAgentId;
+    const snap = await paseo.agents.ref(targetBotId).refresh().catch(() => null);
+    if (!snap?.agent || snap.agent.archivedAt) {
+      const fallback = await findCommanderAgent(paseo);
+      if (!fallback) return;
+      targetBotId = fallback.id;
+    }
+    await paseo.agents.ref(targetBotId).timeline.append({
       type: "plugin",
       id: `pb-card-${crypto.randomUUID()}`,
       kind: PERSONAL_BOT_CARD_KIND,

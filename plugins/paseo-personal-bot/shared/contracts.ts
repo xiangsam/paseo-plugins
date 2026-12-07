@@ -211,6 +211,19 @@ export const sendToBotRpc = defineRpc({
   }),
 });
 
+export const archiveBotChatRpc = defineRpc({
+  name: "personal-bot.archive-chat",
+  input: z.object({
+    agentId: z.string().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    nextAgentId: z.string().optional(),
+    createdFresh: z.boolean().optional(),
+    error: z.string().optional(),
+  }),
+});
+
 export const archiveWorkspaceRpc = defineRpc({
   name: "personal-bot.archive-workspace",
   input: z.object({
