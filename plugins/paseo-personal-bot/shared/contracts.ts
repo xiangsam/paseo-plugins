@@ -6,6 +6,7 @@ export const BOT_ROLE_COMMANDER = "commander";
 export const BOT_DISPATCHED_BY_LABEL = "paseo-personal-bot.dispatched-by";
 export const BOT_TASK_TITLE_LABEL = "paseo-personal-bot.task-title";
 export const BOT_RISK_LEVEL_LABEL = "paseo-personal-bot.risk-level";
+export const BOT_HANDOFF_ID_LABEL = "paseo-personal-bot.handoff-id";
 export const PERSONAL_BOT_CARD_KIND = "personal-bot-dispatch-card";
 export const PERSONAL_BOT_HUB_SCREEN_ID = "personal-bot-hub";
 
@@ -188,6 +189,7 @@ export const newBotChatRpc = defineRpc({
     provider: z.string().optional(),
     thinkingOptionId: z.string().optional(),
     replaceEmptyAgentId: z.string().optional(),
+    carryContext: z.boolean().optional(),
   }),
   output: z.object({
     ok: z.boolean(),

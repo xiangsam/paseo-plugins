@@ -17,6 +17,7 @@ import type { RemoteWorkerMonitor } from "./worker-monitor";
 export function buildPersonalBotSystemPrompt(
   settings: PersonalBotSettings,
   memoryContent?: string,
+  handoffContext?: string,
 ): string {
   const base = [
     `You are "${settings.botName || "Personal Bot"}", the user's single persistent personal engineering commander across ALL connected Paseo hosts.`,
@@ -49,6 +50,14 @@ export function buildPersonalBotSystemPrompt(
       "--- Persistent Cross-Session Memory (MEMORY.md) ---",
       memoryContent.trim(),
       "--- End of Memory ---",
+    );
+  }
+  if (handoffContext?.trim()) {
+    base.push(
+      "",
+      "--- Recent Conversation Handoff (user just switched model/provider mid-conversation; continue seamlessly) ---",
+      handoffContext.trim(),
+      "--- End of Handoff ---",
     );
   }
   if (settings.customInstructions.trim()) {

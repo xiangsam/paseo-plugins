@@ -4,6 +4,7 @@ import {
   archiveBotChatRpc,
   archiveWorkspaceRpc,
   BOT_DISPATCHED_BY_LABEL,
+  BOT_HANDOFF_ID_LABEL,
   BOT_RISK_LEVEL_LABEL,
   BOT_ROLE_COMMANDER,
   BOT_ROLE_LABEL,
@@ -34,6 +35,7 @@ import {
   buildMultiHostHubState,
   createCommanderChat,
   ensureCommanderBot,
+  getPendingHandoff,
 } from "./server/bot-manager";
 import {
   buildPersonalBotSystemPrompt,
@@ -69,7 +71,9 @@ export default function contribute(server: PluginServerContext) {
         readSettings(),
         readMemory().catch(() => null),
       ]);
-      const prompt = buildPersonalBotSystemPrompt(settings, memory?.content);
+      const handoffId = request.labels?.[BOT_HANDOFF_ID_LABEL];
+      const handoffContext = handoffId ? getPendingHandoff(handoffId) : undefined;
+      const prompt = buildPersonalBotSystemPrompt(settings, memory?.content, handoffContext);
       return {
         ...request,
         appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt],
@@ -360,7 +364,7 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(newBotChatRpc, async ({ title, provider, thinkingOptionId, replaceEmptyAgentId }, { paseo }) => {
+  server.handle(newBotChatRpc, async ({ title, provider, thinkingOptionId, replaceEmptyAgentId, carryContext }, { paseo }) => {
     try {
       const settings = await readSettings();
       const created = await createCommanderChat(paseo, settings, {
@@ -368,6 +372,7 @@ export default function contribute(server: PluginServerContext) {
         provider,
         thinkingOptionId,
         replaceEmptyAgentId,
+        carryContext,
       });
       return { ok: true, ...created };
     } catch (error) {

@@ -5,6 +5,7 @@ import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   BOT_DISPATCHED_BY_LABEL,
+  BOT_HANDOFF_ID_LABEL,
   BOT_RISK_LEVEL_LABEL,
   BOT_ROLE_COMMANDER,
   BOT_ROLE_LABEL,
@@ -180,6 +181,68 @@ async function ensureBotBackgroundWorkspace(
   });
 }
 
+const HANDOFF_TTL_MS = 30 * 60 * 1000;
+const pendingHandoffs = new Map<string, { text: string; createdAt: number }>();
+
+function prunePendingHandoffs(): void {
+  const now = Date.now();
+  for (const [id, item] of pendingHandoffs.entries()) {
+    if (now - item.createdAt > HANDOFF_TTL_MS) {
+      pendingHandoffs.delete(id);
+    }
+  }
+  while (pendingHandoffs.size > 10) {
+    const oldest = pendingHandoffs.keys().next().value;
+    if (!oldest) break;
+    pendingHandoffs.delete(oldest);
+  }
+}
+
+export function getPendingHandoff(handoffId: string): string | undefined {
+  prunePendingHandoffs();
+  return pendingHandoffs.get(handoffId)?.text;
+}
+
+async function extractHandoffContext(
+  paseo: PaseoApi,
+  agentId: string,
+): Promise<string | undefined> {
+  try {
+    const tail = await paseo.agents
+      .ref(agentId)
+      .timeline.refetch({ direction: "tail", projection: "projected", limit: 12 });
+    const turns = (tail.entries ?? [])
+      .filter(
+        (e) =>
+          (e.item.type === "user_message" || e.item.type === "assistant_message") &&
+          "text" in e.item &&
+          typeof e.item.text === "string" &&
+          e.item.text.trim().length > 0,
+      )
+      .slice(-6);
+    if (turns.length === 0) return undefined;
+
+    let remaining = 2_400;
+    const lines: string[] = [];
+    for (const entry of turns) {
+      if (remaining <= 0) break;
+      const role = entry.item.type === "user_message" ? "User" : "Assistant";
+      const raw = ("text" in entry.item && typeof entry.item.text === "string"
+        ? entry.item.text
+        : ""
+      )
+        .replace(/\s+/g, " ")
+        .trim();
+      const snippet = raw.slice(0, Math.min(500, remaining));
+      remaining -= snippet.length;
+      lines.push(`- ${role}: ${snippet}${raw.length > snippet.length ? "…" : ""}`);
+    }
+    return lines.length > 0 ? lines.join("\n") : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function createCommanderChat(
   paseo: PaseoApi,
   settings: PersonalBotSettings,
@@ -188,19 +251,35 @@ export async function createCommanderChat(
     provider?: string;
     thinkingOptionId?: string;
     replaceEmptyAgentId?: string;
+    carryContext?: boolean;
   },
 ): Promise<{ workspaceId: string; agentId: string }> {
-  if (options?.replaceEmptyAgentId) {
-    try {
-      const oldHandle = paseo.agents.ref(options.replaceEmptyAgentId);
-      const tail = await oldHandle.timeline.refetch({ direction: "tail", limit: 2 });
-      if (tail.entries.length === 0) {
-        await oldHandle.archive();
-      }
-    } catch {
-      // Best-effort cleanup of empty unused thread
+  // Single-Thread Mode: collect all active commander sessions so we always keep strictly 1 thread.
+  const existingCommanders = await listCommanderAgents(paseo).catch(() => [] as PaseoAgent[]);
+  const sourceAgentId = options?.replaceEmptyAgentId || existingCommanders[0]?.id;
+
+  let handoffId: string | undefined;
+  if (options?.carryContext && sourceAgentId) {
+    const handoffText = await extractHandoffContext(paseo, sourceAgentId);
+    if (handoffText) {
+      prunePendingHandoffs();
+      handoffId = crypto.randomUUID();
+      pendingHandoffs.set(handoffId, { text: handoffText, createdAt: Date.now() });
     }
   }
+
+  // Soft-archive all prior active commander chats (running workers automatically reroute to the new active thread)
+  const idsToArchive = new Set<string>(existingCommanders.map((a) => a.id));
+  if (options?.replaceEmptyAgentId) idsToArchive.add(options.replaceEmptyAgentId);
+  await Promise.all(
+    [...idsToArchive].map((id) =>
+      paseo.agents
+        .ref(id)
+        .archive()
+        .catch(() => undefined),
+    ),
+  );
+
   const workspace = await ensureBotBackgroundWorkspace(paseo, settings);
   const provider = await resolvePreferredProvider(
     paseo,
@@ -216,6 +295,7 @@ export async function createCommanderChat(
     title: options?.title?.trim() || settings.botName || "Personal Bot",
     labels: {
       [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
+      ...(handoffId ? { [BOT_HANDOFF_ID_LABEL]: handoffId } : {}),
     },
   });
   return {
