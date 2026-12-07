@@ -1,5 +1,7 @@
 import { Platform } from "react-native";
 
+export type SendShortcutMode = "enter" | "mod-enter";
+
 export interface WebAppearanceOverrides {
   uiBaseFontSize?: number;
   contentFontSize?: number;
@@ -7,6 +9,7 @@ export interface WebAppearanceOverrides {
   uiFontFamily?: string;
   monoFontFamily?: string;
   contentWidth?: "default" | "wide" | "full" | number;
+  sendShortcut?: SendShortcutMode;
 }
 
 const APP_SETTINGS_STORAGE_KEY = "@paseo:app-settings";
@@ -57,6 +60,9 @@ export function readWebAppearanceOverrides(): WebAppearanceOverrides {
     ) {
       out.contentWidth = settings.contentWidth;
     }
+    if (settings.sendShortcut === "enter" || settings.sendShortcut === "mod-enter") {
+      out.sendShortcut = settings.sendShortcut;
+    }
     return out;
   } catch {
     return {};
@@ -78,5 +84,32 @@ export function subscribeWebAppearanceChanges(onChange: () => void): () => void 
   return () => {
     win.removeEventListener?.("storage", handler);
     win.removeEventListener?.("focus", handler);
+  };
+}
+
+/**
+ * Tracks web CJK/IME composition state globally (with a short post-compositionend
+ * grace window for macOS Safari/Chromium IMEs where compositionend fires right
+ * before the committing Enter keydown event).
+ */
+export function subscribeWebImeComposition(callbacks: {
+  onStart: () => void;
+  onEnd: () => void;
+}): () => void {
+  if (Platform.OS !== "web") return () => {};
+  const doc = (globalThis as {
+    document?: {
+      addEventListener?: (type: string, listener: () => void, capture?: boolean) => void;
+      removeEventListener?: (type: string, listener: () => void, capture?: boolean) => void;
+    };
+  }).document;
+  if (!doc?.addEventListener || !doc?.removeEventListener) return () => {};
+  const onStart = () => callbacks.onStart();
+  const onEnd = () => callbacks.onEnd();
+  doc.addEventListener("compositionstart", onStart, true);
+  doc.addEventListener("compositionend", onEnd, true);
+  return () => {
+    doc.removeEventListener?.("compositionstart", onStart, true);
+    doc.removeEventListener?.("compositionend", onEnd, true);
   };
 }

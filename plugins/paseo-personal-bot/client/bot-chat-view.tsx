@@ -23,6 +23,7 @@ import {
 import { messages } from "./translations";
 import { type PaseoTypography, usePaseoTypography } from "./typography";
 import type { BotChatEntry, BotChatState } from "./use-bot-chat";
+import { subscribeWebImeComposition } from "./web";
 
 type PluginTheme = PluginScreenProps["theme"];
 type TranslateFn = ReturnType<typeof useTranslation<typeof messages.resources.en>>["t"];
@@ -736,23 +737,83 @@ const BotComposer = memo(function BotComposer({
   const [prompt, setPrompt] = useState("");
   const [composerFocused, setComposerFocused] = useState(false);
   const [openMenu, setOpenMenu] = useState<"none" | "model" | "thinking">("none");
+  const baseMinHeight = hasMessages ? 40 : 64;
+  const [inputHeight, setInputHeight] = useState<number>(baseMinHeight);
+  const isComposingRef = useRef(false);
+  const lastCompositionEndRef = useRef(0);
+
+  useEffect(() => {
+    return subscribeWebImeComposition({
+      onStart: () => {
+        isComposingRef.current = true;
+      },
+      onEnd: () => {
+        isComposingRef.current = false;
+        lastCompositionEndRef.current = Date.now();
+      },
+    });
+  }, []);
+
+  useEffect(() => {
+    if (prompt.length === 0) {
+      setInputHeight(baseMinHeight);
+    }
+  }, [baseMinHeight, prompt.length]);
 
   const submit = useCallback(() => {
     const trimmed = prompt.trim();
     if (!trimmed || busy) return;
     setPrompt("");
+    setInputHeight(baseMinHeight);
     onSend(trimmed);
-  }, [busy, onSend, prompt]);
+  }, [baseMinHeight, busy, onSend, prompt]);
 
   const handleKeyPress = useCallback(
-    (event: { nativeEvent?: { key?: string; shiftKey?: boolean }; preventDefault?: () => void }) => {
+    (event: {
+      nativeEvent?: {
+        key?: string;
+        keyCode?: number;
+        shiftKey?: boolean;
+        metaKey?: boolean;
+        ctrlKey?: boolean;
+        altKey?: boolean;
+        isComposing?: boolean;
+      };
+      preventDefault?: () => void;
+    }) => {
       if (Platform.OS !== "web") return;
-      if (event.nativeEvent?.key === "Enter" && !event.nativeEvent?.shiftKey) {
+      const ne = event.nativeEvent;
+      if (!ne) return;
+
+      // Never intercept CJK/IME composition Enter (macOS Pinyin / Sogou / Rime / WeType)
+      if (
+        ne.isComposing ||
+        ne.keyCode === 229 ||
+        ne.key === "Process" ||
+        isComposingRef.current ||
+        Date.now() - lastCompositionEndRef.current < 120
+      ) {
+        return;
+      }
+
+      if (ne.key !== "Enter") return;
+
+      const hasMod = Boolean(ne.metaKey || ne.ctrlKey);
+      if (typography.sendShortcut === "mod-enter") {
+        if (hasMod && !ne.shiftKey && !ne.altKey) {
+          event.preventDefault?.();
+          submit();
+        }
+        return;
+      }
+
+      // Default "enter" mode: plain Enter or Cmd/Ctrl+Enter sends; Shift+Enter / Alt+Enter inserts newline
+      if (!ne.shiftKey && !ne.altKey) {
         event.preventDefault?.();
         submit();
       }
     },
-    [submit],
+    [submit, typography.sendShortcut],
   );
 
   const inputWebReset =
@@ -928,6 +989,12 @@ const BotComposer = memo(function BotComposer({
           onFocus={() => setComposerFocused(true)}
           onBlur={() => setComposerFocused(false)}
           onKeyPress={handleKeyPress as never}
+          onContentSizeChange={(e) => {
+            const nextH = e.nativeEvent?.contentSize?.height;
+            if (typeof nextH === "number" && Number.isFinite(nextH)) {
+              setInputHeight(Math.max(baseMinHeight, Math.min(180, Math.ceil(nextH))));
+            }
+          }}
           placeholder={t("quickDispatchPlaceholder")}
           placeholderTextColor={theme.colors.foregroundMuted}
           multiline
@@ -936,7 +1003,8 @@ const BotComposer = memo(function BotComposer({
             : {})}
           style={[
             {
-              minHeight: hasMessages ? 38 : 64,
+              height: inputHeight,
+              minHeight: baseMinHeight,
               maxHeight: 180,
               color: theme.colors.foreground,
               fontSize: typography.content,

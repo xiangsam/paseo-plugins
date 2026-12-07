@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Platform } from "react-native";
 import {
   readWebAppearanceOverrides,
+  type SendShortcutMode,
   subscribeWebAppearanceChanges,
   type WebAppearanceOverrides,
 } from "./web";
@@ -19,6 +20,7 @@ export interface PaseoTypography {
   uiFontFamily?: string;
   monoFontFamily: string;
   contentMaxWidth?: number;
+  sendShortcut: SendShortcutMode;
 }
 
 const DEFAULT_MONO_FONT =
@@ -84,6 +86,7 @@ export function resolvePaseoTypography(
     uiFontFamily: overrides.uiFontFamily,
     monoFontFamily: overrides.monoFontFamily || DEFAULT_MONO_FONT,
     contentMaxWidth,
+    sendShortcut: overrides.sendShortcut ?? "enter",
   };
 }
 
