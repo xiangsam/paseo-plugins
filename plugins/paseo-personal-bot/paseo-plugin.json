@@ -1,0 +1,8 @@
+{
+  "id": "paseo-personal-bot",
+  "name": "Personal Bot",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.19.3"
+  }
+}

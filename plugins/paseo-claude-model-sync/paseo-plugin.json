@@ -1,0 +1,8 @@
+{
+  "id": "paseo-claude-model-sync",
+  "name": "Claude Model Sync",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.19.3"
+  }
+}
