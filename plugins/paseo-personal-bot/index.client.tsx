@@ -18,10 +18,16 @@ export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
 
   // Keep a live multi-host bridge open so this single Personal Bot can command all app-connected hosts.
-  const bridgeSub = client.subscribe(hostBridgeSub, {}, (cmd) => {
-    void handleHostBridgeCommand(client, cmd);
-  });
-  cleanups.push(() => bridgeSub.release());
+  if (typeof client.subscribe === "function") {
+    try {
+      const bridgeSub = client.subscribe(hostBridgeSub, {}, (cmd) => {
+        void handleHostBridgeCommand(client, cmd);
+      });
+      cleanups.push(() => bridgeSub.release());
+    } catch {
+      // Do not block sidebar/screen registration on older mobile clients
+    }
+  }
 
   cleanups.push(
     client.addScreen({

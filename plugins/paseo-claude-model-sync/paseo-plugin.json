@@ -3,6 +3,6 @@
   "name": "Claude Model Sync",
   "media": [],
   "requirements": {
-    "paseo": ">=0.19.3"
+    "paseo": ">=0.19.0"
   }
 }

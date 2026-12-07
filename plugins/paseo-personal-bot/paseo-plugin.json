@@ -3,6 +3,6 @@
   "name": "Personal Bot",
   "media": [],
   "requirements": {
-    "paseo": ">=0.19.3"
+    "paseo": ">=0.19.0"
   }
 }

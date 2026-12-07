@@ -1,0 +1,117 @@
+import { defineRpc, defineSettings } from "@getpaseo/plugin";
+import { z } from "zod";
+
+export const TuiTargetSchema = z.enum(["paseo", "rex", "herdr"]);
+export type TuiTarget = z.infer<typeof TuiTargetSchema>;
+
+export const PaseoPlacementSchema = z.enum(["focused", "beside"]);
+export type PaseoPlacement = z.infer<typeof PaseoPlacementSchema>;
+
+export const tuiHandoffSettingsSchema = z.object({
+  defaultTarget: TuiTargetSchema.default("paseo"),
+  paseoPlacement: PaseoPlacementSchema.default("focused"),
+  cancelRunningBeforeHandoff: z.boolean().default(true),
+});
+
+export type TuiHandoffSettings = z.infer<typeof tuiHandoffSettingsSchema>;
+
+export const DEFAULT_TUI_HANDOFF_SETTINGS: TuiHandoffSettings = {
+  defaultTarget: "paseo",
+  paseoPlacement: "focused",
+  cancelRunningBeforeHandoff: true,
+};
+
+export const tuiHandoffSettings = defineSettings({
+  id: "tui-handoff-settings",
+  scope: "host",
+  version: 1,
+  schema: tuiHandoffSettingsSchema,
+});
+
+export const AgentTuiInfoSchema = z.object({
+  id: z.string(),
+  title: z.string(),
+  provider: z.string(),
+  providerFamily: z.string(),
+  model: z.string().nullable(),
+  status: z.string(),
+  cwd: z.string(),
+  sessionId: z.string().nullable(),
+  nativeHandle: z.string().nullable(),
+  supported: z.boolean(),
+  command: z.string().nullable(),
+  args: z.array(z.string()),
+  commandLine: z.string().nullable(),
+  unsupportedReason: z.string().nullable(),
+});
+
+export type AgentTuiInfo = z.infer<typeof AgentTuiInfoSchema>;
+
+export const inspectWorkspaceAgentsRpc = defineRpc({
+  name: "tui-handoff.inspect-workspace-agents",
+  input: z.object({
+    workspaceId: z.string().min(1),
+  }),
+  output: z.object({
+    hostPlatform: z.string(),
+    hasRex: z.boolean(),
+    hasHerdr: z.boolean(),
+    agents: z.array(AgentTuiInfoSchema),
+  }),
+});
+
+export const handoffToTuiRpc = defineRpc({
+  name: "tui-handoff.handoff",
+  input: z.object({
+    workspaceId: z.string().min(1),
+    agentId: z.string().min(1),
+    target: TuiTargetSchema.optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    target: TuiTargetSchema,
+    terminalId: z.string().optional(),
+    commandLine: z.string().optional(),
+    message: z.string().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const syncAgentFromTuiRpc = defineRpc({
+  name: "tui-handoff.sync-back",
+  input: z.object({
+    agentId: z.string().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().optional(),
+  }),
+});
+
+export const returnToChatRpc = defineRpc({
+  name: "tui-handoff.return-to-chat",
+  input: z.object({
+    terminalId: z.string().min(1),
+    agentId: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    agentId: z.string().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const listActiveHandoffsRpc = defineRpc({
+  name: "tui-handoff.list-active-handoffs",
+  input: z.object({
+    workspaceId: z.string().min(1),
+  }),
+  output: z.object({
+    mappings: z.array(
+      z.object({
+        terminalId: z.string(),
+        agentId: z.string(),
+      }),
+    ),
+  }),
+});

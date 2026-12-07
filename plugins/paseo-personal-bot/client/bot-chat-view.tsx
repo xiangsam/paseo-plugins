@@ -1,7 +1,7 @@
 import { type PluginScreenProps, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, ProviderIcon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { KeyboardAvoidingView, Platform, Pressable, Text, View } from "react-native";
 import {
   type DispatchCardData,
   DispatchCardDataSchema,
@@ -599,7 +599,7 @@ export function BotChatView({
                 maxWidth: "68%",
               })}
             >
-              {activeProvider ? (
+              {activeProvider && ProviderIcon ? (
                 <ProviderIcon provider={activeProvider} hostId={botHostId} size={12.5} />
               ) : null}
               <Text
@@ -701,13 +701,14 @@ export function BotChatView({
   // Clean Alma-style centered welcome state when conversation has no messages yet
   if (!hasMessages) {
     return (
-      <View
+      <KeyboardAvoidingView
+        behavior={Platform.OS === "ios" ? "padding" : undefined}
         style={{
           flex: 1,
           justifyContent: "center",
           alignItems: "center",
           paddingHorizontal: compact ? 16 : 32,
-          paddingBottom: 40,
+          paddingBottom: compact ? 20 : 40,
         }}
       >
         <View style={{ width: "100%", maxWidth: 680, gap: 22 }}>
@@ -846,15 +847,19 @@ export function BotChatView({
             </View>
           ) : null}
         </View>
-      </View>
+      </KeyboardAvoidingView>
     );
   }
 
   // Full-height native-aligned Workspace chat canvas with pinned bottom composer
   return (
-    <View style={{ flex: 1 }}>
+    <KeyboardAvoidingView
+      behavior={Platform.OS === "ios" ? "padding" : undefined}
+      style={{ flex: 1 }}
+    >
       <ScrollView
         ref={scrollRef as never}
+        keyboardShouldPersistTaps="handled"
         style={{ flex: 1 }}
         contentContainerStyle={{
           paddingHorizontal: compact ? 14 : 28,
@@ -988,6 +993,6 @@ export function BotChatView({
       >
         <View style={{ width: "100%", maxWidth: 760 }}>{composer}</View>
       </View>
-    </View>
+    </KeyboardAvoidingView>
   );
 }

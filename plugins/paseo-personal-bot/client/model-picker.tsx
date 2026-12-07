@@ -252,7 +252,7 @@ export function ModelPickerPanel({
                   backgroundColor: active ? theme.colors.surface2 : "transparent",
                 }}
               >
-                <ProviderIcon provider={p} hostId={hostId} size={11} />
+                {ProviderIcon ? <ProviderIcon provider={p} hostId={hostId} size={11} /> : null}
                 <Text
                   style={{
                     color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
@@ -268,7 +268,7 @@ export function ModelPickerPanel({
         </View>
       ) : null}
 
-      <ScrollView style={{ maxHeight: 240 }}>
+      <ScrollView style={{ maxHeight: 240 }} keyboardShouldPersistTaps="handled">
         <View style={{ gap: 1 }}>
           {loading ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, padding: 8 }}>
@@ -297,7 +297,7 @@ export function ModelPickerPanel({
                   })}
                 >
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
-                    <ProviderIcon provider={choice.provider} hostId={hostId} size={13} />
+                    {ProviderIcon ? <ProviderIcon provider={choice.provider} hostId={hostId} size={13} /> : null}
                     <View style={{ flex: 1, minWidth: 0 }}>
                       <Text
                         style={{
