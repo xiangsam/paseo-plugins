@@ -1,6 +1,7 @@
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { DispatchCardStatus, PersonalBotSettings } from "../shared/contracts";
 import { appendDispatchCard, inspectWorkerAcrossHosts } from "./bot-manager";
+import type { CommanderWaker } from "./commander-wake";
 import type { MultiHostBridge } from "./host-bridge";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -34,6 +35,7 @@ export class RemoteWorkerMonitor {
     private readonly readSettings: () => Promise<PersonalBotSettings>,
     private readonly bridge: MultiHostBridge,
     private readonly notifications: PluginServerContext["notifications"],
+    private readonly waker: CommanderWaker,
   ) {}
 
   attachPaseo(paseo: PaseoApi): void {
@@ -100,6 +102,7 @@ export class RemoteWorkerMonitor {
           .find((m) => m.type === "assistant_message" && typeof m.text === "string" && m.text.trim())
           ?.text?.trim();
         const summary = latestAssistant ? latestAssistant.slice(0, 260) : undefined;
+        const wakeSummary = latestAssistant ? latestAssistant.slice(0, 700) : undefined;
 
         const nextStatus: DispatchCardStatus =
           pendingPermissions > 0 || (requiresAttention && attentionReason === "permission")
@@ -154,6 +157,25 @@ export class RemoteWorkerMonitor {
                 open: { type: "agent", agentId: entry.agentId },
               })
               .catch(() => undefined);
+          }
+
+          if (settings.autoWakeCommander) {
+            void this.waker.wake(this.livePaseo, settings, {
+              botAgentId: entry.botAgentId,
+              workerAgentId: entry.agentId,
+              hostId: entry.hostId,
+              hostLabel: entry.hostLabel,
+              workspaceId: entry.workspaceId,
+              workspaceName: entry.workspaceName,
+              taskTitle: entry.taskTitle,
+              status: nextStatus,
+              summary:
+                wakeSummary ??
+                (nextStatus === "needs_input"
+                  ? `Waiting for permission (${pendingPermissions} pending)`
+                  : undefined),
+              provider: entry.provider,
+            });
           }
 
           if (nextStatus === "completed" || nextStatus === "failed") {

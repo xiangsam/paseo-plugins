@@ -94,6 +94,13 @@ export function PersonalBotSettingsScreen({ theme }: PluginSurfaceProps) {
             onValueChange={(autoReportWorkers) => update({ autoReportWorkers })}
           />
           <SettingsSwitch
+            label={t("settingAutoWakeLabel")}
+            hint={t("settingAutoWakeHint")}
+            value={values.autoWakeCommander}
+            disabled={state.saving}
+            onValueChange={(autoWakeCommander) => update({ autoWakeCommander })}
+          />
+          <SettingsSwitch
             label={t("settingNotifyLabel")}
             hint={t("settingNotifyHint")}
             value={values.notifyOnWorkerEvent}

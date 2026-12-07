@@ -21,12 +21,13 @@ import {
   sendToBotRpc,
 } from "../shared/contracts";
 import { BotChatView } from "./bot-chat-view";
+import { MemoryTab } from "./memory-tab";
 import type { ModelChoice, ThinkingChoice } from "./model-picker";
 import { RoutinesTab } from "./routines-tab";
 import { messages } from "./translations";
 import { useBotChat } from "./use-bot-chat";
 
-type HubTab = "chat" | "today" | "routines";
+type HubTab = "chat" | "today" | "routines" | "memory";
 
 interface HubData {
   bot: {
@@ -373,6 +374,7 @@ export function PersonalBotHubScreen({
               { id: "chat", label: t("tabChat") },
               { id: "today", label: t("tabToday") },
               { id: "routines", label: t("tabRoutines") },
+              { id: "memory", label: t("tabMemory") },
             ] as const
           ).map((item) => {
             const active = tab === item.id;
@@ -776,6 +778,7 @@ export function PersonalBotHubScreen({
       {tab === "routines" ? (
         <ScrollView
           style={{ flex: 1 }}
+          keyboardShouldPersistTaps="handled"
           contentContainerStyle={{
             padding: layout.compact ? 14 : 24,
             alignItems: "center",
@@ -792,6 +795,22 @@ export function PersonalBotHubScreen({
                 void chat.refresh();
               }}
             />
+          </View>
+        </ScrollView>
+      ) : null}
+
+      {/* Tab 4: Cross-Session Persistent Memory (MEMORY.md) */}
+      {tab === "memory" ? (
+        <ScrollView
+          style={{ flex: 1 }}
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={{
+            padding: layout.compact ? 14 : 24,
+            alignItems: "center",
+          }}
+        >
+          <View style={{ width: "100%", maxWidth: 740 }}>
+            <MemoryTab theme={theme} />
           </View>
         </ScrollView>
       ) : null}

@@ -10,6 +10,7 @@ import {
   deleteRoutineRpc,
   ensureBotRpc,
   getHubStateRpc,
+  getMemoryRpc,
   hostBridgeReplyRpc,
   hostBridgeSub,
   listRoutinesRpc,
@@ -17,6 +18,7 @@ import {
   personalBotSettings,
   registerAppHostsRpc,
   runRoutineNowRpc,
+  saveMemoryRpc,
   sendToBotRpc,
   toggleRoutineRpc,
   upsertRoutineRpc,
@@ -34,7 +36,9 @@ import {
   buildPersonalBotSystemPrompt,
   createPersonalBotTools,
 } from "./server/bot-tools";
+import { CommanderWaker } from "./server/commander-wake";
 import { MultiHostBridge } from "./server/host-bridge";
+import { readMemory, writeMemory } from "./server/memory-store";
 import { RoutineScheduler } from "./server/routine-scheduler";
 import { RemoteWorkerMonitor } from "./server/worker-monitor";
 
@@ -48,8 +52,9 @@ export default function contribute(server: PluginServerContext) {
     return state.status === "ready" ? state.values : DEFAULT_PERSONAL_BOT_SETTINGS;
   }
 
+  const waker = new CommanderWaker();
   const scheduler = new RoutineScheduler(readSettings, server.notifications);
-  const workerMonitor = new RemoteWorkerMonitor(readSettings, bridge, server.notifications);
+  const workerMonitor = new RemoteWorkerMonitor(readSettings, bridge, server.notifications, waker);
   const commanderTools = createPersonalBotTools(readSettings, bridge, workerMonitor);
 
   cleanups.push(
@@ -57,8 +62,11 @@ export default function contribute(server: PluginServerContext) {
       if (request.labels?.[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER) {
         return;
       }
-      const settings = await readSettings();
-      const prompt = buildPersonalBotSystemPrompt(settings);
+      const [settings, memory] = await Promise.all([
+        readSettings(),
+        readMemory().catch(() => null),
+      ]);
+      const prompt = buildPersonalBotSystemPrompt(settings, memory?.content);
       return {
         ...request,
         appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt],
@@ -70,7 +78,13 @@ export default function contribute(server: PluginServerContext) {
   cleanups.push(
     server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
       const settings = await readSettings();
-      if (!settings.autoReportWorkers && !settings.notifyOnWorkerEvent) return;
+      if (
+        !settings.autoReportWorkers &&
+        !settings.notifyOnWorkerEvent &&
+        !settings.autoWakeCommander
+      ) {
+        return;
+      }
 
       const refreshed = await paseo.agents.ref(agent.id).refresh().catch(() => null);
       const snapshot = refreshed?.agent;
@@ -95,7 +109,7 @@ export default function contribute(server: PluginServerContext) {
             ? "completed"
             : "idle";
 
-      let latestReply: string | undefined;
+      let latestReplyFull: string | undefined;
       if (outcome.kind === "completed") {
         const tail = await paseo.agents
           .ref(agent.id)
@@ -111,7 +125,7 @@ export default function contribute(server: PluginServerContext) {
               e.item.text.trim(),
           );
         if (lastMsg && "text" in lastMsg.item && typeof lastMsg.item.text === "string") {
-          latestReply = lastMsg.item.text.trim().slice(0, 260);
+          latestReplyFull = lastMsg.item.text.trim();
         }
       }
 
@@ -120,7 +134,14 @@ export default function contribute(server: PluginServerContext) {
           ? outcome.error.message
           : outcome.kind === "canceled"
             ? outcome.reason
-            : latestReply;
+            : latestReplyFull?.slice(0, 260);
+
+      const wakeDetail =
+        outcome.kind === "failed"
+          ? outcome.error.message
+          : outcome.kind === "canceled"
+            ? outcome.reason
+            : latestReplyFull?.slice(0, 700);
 
       if (settings.autoReportWorkers) {
         await appendDispatchCard(paseo, botAgentId, {
@@ -151,13 +172,40 @@ export default function contribute(server: PluginServerContext) {
           })
           .catch(() => undefined);
       }
+
+      if (
+        settings.autoWakeCommander &&
+        snapshot?.labels?.[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER &&
+        (outcome.kind === "completed" || outcome.kind === "failed")
+      ) {
+        void waker.wake(paseo, settings, {
+          botAgentId,
+          workerAgentId: agent.id,
+          hostId,
+          hostLabel,
+          workspaceId,
+          workspaceName,
+          taskTitle,
+          status,
+          summary: wakeDetail,
+          provider: snapshot?.model
+            ? `${snapshot.provider}/${snapshot.model}`
+            : agent.provider,
+        });
+      }
     }),
   );
 
   cleanups.push(
     server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
       const settings = await readSettings();
-      if (!settings.autoReportWorkers && !settings.notifyOnWorkerEvent) return;
+      if (
+        !settings.autoReportWorkers &&
+        !settings.notifyOnWorkerEvent &&
+        !settings.autoWakeCommander
+      ) {
+        return;
+      }
 
       const refreshed = await paseo.agents.ref(agent.id).refresh().catch(() => null);
       const snapshot = refreshed?.agent;
@@ -194,6 +242,26 @@ export default function contribute(server: PluginServerContext) {
             open: { type: "agent", agentId: agent.id },
           })
           .catch(() => undefined);
+      }
+
+      if (
+        settings.autoWakeCommander &&
+        snapshot?.labels?.[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER
+      ) {
+        void waker.wake(paseo, settings, {
+          botAgentId,
+          workerAgentId: agent.id,
+          hostId: dir?.self.serverId,
+          hostLabel: dir?.self.label,
+          workspaceId,
+          workspaceName,
+          taskTitle,
+          status: "needs_input",
+          summary: request.title || request.name,
+          provider: snapshot?.model
+            ? `${snapshot.provider}/${snapshot.model}`
+            : agent.provider,
+        });
       }
     }),
   );
@@ -250,6 +318,24 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(runRoutineNowRpc, async ({ id, agentId }, { paseo }) => {
     return scheduler.runNow(id, paseo, agentId);
+  });
+
+  server.handle(getMemoryRpc, async () => {
+    try {
+      const snap = await readMemory();
+      return { ok: true, ...snap };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+
+  server.handle(saveMemoryRpc, async ({ content }) => {
+    try {
+      const snap = await writeMemory(content);
+      return { ok: true, ...snap };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
   });
 
   server.handle(ensureBotRpc, async (_input, { paseo }) => {
@@ -325,6 +411,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    waker.dispose();
     workerMonitor.dispose();
     scheduler.dispose();
     bridge.dispose();

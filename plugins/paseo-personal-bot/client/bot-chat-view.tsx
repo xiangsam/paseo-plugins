@@ -62,6 +62,10 @@ function formatToolDisplay(
       return { label: t("toolArchiveAgent"), icon: "Archive" };
     case "personal_bot_archive_workspace":
       return { label: t("toolArchiveWorkspace"), icon: "Trash2" };
+    case "personal_bot_memory_read":
+      return { label: t("toolMemoryRead"), icon: "BookOpen" };
+    case "personal_bot_memory_update":
+      return { label: t("toolMemoryUpdate"), icon: "Bookmark" };
     default:
       return { label: name, icon: "Wrench" };
   }
@@ -179,6 +183,41 @@ function renderEntry(
   if (item.type === "user_message") {
     const text = "text" in item && typeof item.text === "string" ? item.text : "";
     if (!text.trim()) return null;
+
+    // Render auto-wake system prompts as a sleek compact event strip instead of a user bubble
+    if (text.startsWith("[Worker Event · Auto-Report]")) {
+      const firstLine = text.split("\n")[0]?.replace("[Worker Event · Auto-Report]", "").trim();
+      return (
+        <View
+          key={`wake-${entry.seqStart}-${index}`}
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 8,
+            paddingHorizontal: 11,
+            paddingVertical: 7,
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+            opacity: 0.88,
+          }}
+        >
+          <Icon name="Bell" size={12.5} color={theme.colors.accent} />
+          <Text
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: 12,
+              flex: 1,
+            }}
+            numberOfLines={1}
+          >
+            {t("autoWakeBannerLabel")} · {firstLine}
+          </Text>
+        </View>
+      );
+    }
+
     // Match native Paseo Workspace full-width left-aligned user prompt card
     return (
       <View

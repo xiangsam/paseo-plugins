@@ -15,6 +15,7 @@ export const PersonalBotSettingsSchema = z.object({
   workerProvider: z.string().default(""),
   botDirectory: z.string().default(""),
   autoReportWorkers: z.boolean().default(true),
+  autoWakeCommander: z.boolean().default(true),
   notifyOnWorkerEvent: z.boolean().default(true),
   staleWorkspaceHours: z.number().int().min(1).max(720).default(24),
   customInstructions: z.string().default(""),
@@ -350,6 +351,34 @@ export const runRoutineNowRpc = defineRpc({
     ok: z.boolean(),
     agentId: z.string().optional(),
     routine: RoutineItemSchema.optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const getMemoryRpc = defineRpc({
+  name: "personal-bot.get-memory",
+  input: z.object({}),
+  output: z.object({
+    ok: z.boolean(),
+    content: z.string().optional(),
+    updatedAt: z.string().optional(),
+    filePath: z.string().optional(),
+    charCount: z.number().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const saveMemoryRpc = defineRpc({
+  name: "personal-bot.save-memory",
+  input: z.object({
+    content: z.string(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    content: z.string().optional(),
+    updatedAt: z.string().optional(),
+    filePath: z.string().optional(),
+    charCount: z.number().optional(),
     error: z.string().optional(),
   }),
 });

@@ -10,17 +10,30 @@ import {
   messageWorkerAcrossHosts,
 } from "./bot-manager";
 import type { MultiHostBridge } from "./host-bridge";
+import { appendMemory, readMemory, writeMemory } from "./memory-store";
 import type { RemoteWorkerMonitor } from "./worker-monitor";
 
-export function buildPersonalBotSystemPrompt(settings: PersonalBotSettings): string {
+export function buildPersonalBotSystemPrompt(
+  settings: PersonalBotSettings,
+  memoryContent?: string,
+): string {
   const base = [
     `You are "${settings.botName || "Personal Bot"}", the user's single persistent personal engineering commander across ALL connected Paseo hosts.`,
     "Your job is to orchestrate the full lifecycle of workspaces and worker agent sessions across every host (local Mac, remote dev machines, etc.):",
     "1. Always inspect all connected hosts, projects, workspaces, and active workers with `personal_bot_overview` first before guessing paths or host names.",
     "2. Do NOT edit project source code blindly from your own home folder. Dispatch a dedicated worker agent with `personal_bot_dispatch` — you can either pass `workspaceId` to create the worker inside an existing workspace, or pass `project` (and optional `host`) to open/create the matching project workspace.",
-    "3. Manage the full worker lifecycle across all hosts: check progress with `personal_bot_inspect_worker`, send follow-up steering instructions with `personal_bot_message_worker`, archive finished agent sessions with `personal_bot_archive_agent`, and archive stale/completed workspaces with `personal_bot_archive_workspace` (confirm before archiving workspaces with active work). Dispatched workers on both local and remote hosts are automatically monitored and proactively report completions, failures, and permission waits back into this conversation and via Paseo notifications.",
-    "4. Keep replies crisp, high-signal, and explicitly name the target host and workspace in your updates.",
+    "3. Manage the full worker lifecycle across all hosts: check progress with `personal_bot_inspect_worker`, send follow-up steering instructions with `personal_bot_message_worker`, archive finished agent sessions with `personal_bot_archive_agent`, and archive stale/completed workspaces with `personal_bot_archive_workspace` (confirm before archiving workspaces with active work). Dispatched workers on both local and remote hosts are automatically monitored and wake you up with `[Worker Event · Auto-Report]` messages when they complete, fail, or wait for approval.",
+    "4. Maintain cross-session persistent memory in `~/.paseo/personal-bot/MEMORY.md` using `personal_bot_memory_read` and `personal_bot_memory_update`. Save durable project aliases, host mappings, user preferences, and active multi-step goals so new chats never lose context; prune completed clutter to keep memory crisp.",
+    "5. Keep replies crisp, high-signal, and explicitly name the target host and workspace in your updates.",
   ];
+  if (memoryContent?.trim()) {
+    base.push(
+      "",
+      "--- Persistent Cross-Session Memory (MEMORY.md) ---",
+      memoryContent.trim(),
+      "--- End of Memory ---",
+    );
+  }
   if (settings.customInstructions.trim()) {
     base.push("", "User custom instructions:", settings.customInstructions.trim());
   }
@@ -229,6 +242,54 @@ export function createPersonalBotTools(
     },
   });
 
+  const memoryReadTool = defineAgentTool({
+    name: "personal_bot_memory_read",
+    title: "Read persistent cross-session MEMORY.md",
+    description:
+      "Reads Personal Bot's persistent cross-session memory file (~/.paseo/personal-bot/MEMORY.md) containing durable project aliases, host preferences, and ongoing milestones.",
+    input: z.object({}),
+    async execute() {
+      const snap = await readMemory();
+      return {
+        text: JSON.stringify(snap, null, 2),
+      };
+    },
+  });
+
+  const memoryUpdateTool = defineAgentTool({
+    name: "personal_bot_memory_update",
+    title: "Update persistent cross-session MEMORY.md",
+    description:
+      "Persists durable facts into ~/.paseo/personal-bot/MEMORY.md across chats. Use mode='append' to add a dated bullet under a section (e.g. 'Projects & Hosts', 'Preferences', 'Active Goals & Milestones'), or mode='replace' to rewrite/prune the full Markdown cleanly.",
+    input: z.object({
+      mode: z.enum(["append", "replace"]).default("append"),
+      content: z.string().min(1).describe("Bullet text to append or full Markdown content to replace"),
+      section: z
+        .string()
+        .optional()
+        .describe("Optional ## heading name when mode='append' (e.g. 'Active Goals & Milestones')"),
+    }),
+    async execute(input) {
+      const snap =
+        input.mode === "replace"
+          ? await writeMemory(input.content)
+          : await appendMemory(input.content, input.section);
+      return {
+        text: JSON.stringify(
+          {
+            saved: true,
+            mode: input.mode,
+            charCount: snap.charCount,
+            updatedAt: snap.updatedAt,
+            filePath: snap.filePath,
+          },
+          null,
+          2,
+        ),
+      };
+    },
+  });
+
   return [
     overviewTool,
     dispatchTool,
@@ -236,5 +297,7 @@ export function createPersonalBotTools(
     messageWorkerTool,
     archiveAgentTool,
     archiveWorkspaceTool,
+    memoryReadTool,
+    memoryUpdateTool,
   ];
 }
