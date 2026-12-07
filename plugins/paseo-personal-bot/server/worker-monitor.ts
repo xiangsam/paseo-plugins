@@ -177,6 +177,8 @@ export class RemoteWorkerMonitor {
         const detail = await inspectWorkerAcrossHosts(this.livePaseo, this.bridge, {
           hostQuery: entry.hostId,
           agentId: entry.agentId,
+          maxChars: 1_200,
+          messageLimit: 4,
         }).catch(() => null);
 
         if (!detail) continue;

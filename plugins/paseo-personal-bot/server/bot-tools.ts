@@ -154,18 +154,39 @@ export function createPersonalBotTools(
     name: "personal_bot_inspect_worker",
     title: "Inspect a worker agent on any host",
     description:
-      "Reads a worker agent's current lifecycle state, pending permissions, and latest messages on any connected host.",
+      "Reads a worker agent's current lifecycle state, pending permissions, and latest messages (default up to 8,000 chars for the latest reply; pass fullText: true or maxChars up to 32,000 for complete long plans/reports).",
     input: z.object({
       host: z
         .string()
         .optional()
         .describe("Optional host serverId or label; omit to search across all online hosts"),
       agentId: z.string().min(1).describe("Worker agent ID"),
+      maxChars: z
+        .number()
+        .int()
+        .min(400)
+        .max(32_000)
+        .optional()
+        .describe("Max characters to return for the latest worker message (default 8000, max 32000)"),
+      fullText: z
+        .boolean()
+        .optional()
+        .describe("Set true to read up to 32,000 chars of the latest worker message without truncating long plans"),
+      messageLimit: z
+        .number()
+        .int()
+        .min(2)
+        .max(30)
+        .optional()
+        .describe("Number of tail timeline entries to inspect (default 8)"),
     }),
-    async execute({ host, agentId }, { paseo }) {
+    async execute({ host, agentId, maxChars, fullText, messageLimit }, { paseo }) {
       const detail = await inspectWorkerAcrossHosts(paseo, bridge, {
         hostQuery: host,
         agentId,
+        maxChars,
+        fullText,
+        messageLimit,
       });
       if (!detail) {
         return { isError: true, text: `Worker agent "${agentId}" not found on any online host.` };

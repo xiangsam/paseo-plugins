@@ -21,6 +21,7 @@ import {
   useHostModels,
 } from "./model-picker";
 import { messages } from "./translations";
+import { type PaseoTypography, usePaseoTypography } from "./typography";
 import type { BotChatEntry, BotChatState } from "./use-bot-chat";
 
 type PluginTheme = PluginScreenProps["theme"];
@@ -508,10 +509,12 @@ const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
 const UserMessageBlock = memo(function UserMessageBlock({
   text,
   theme,
+  typography,
   t,
 }: {
   text: string;
   theme: PluginTheme;
+  typography: PaseoTypography;
   t: TranslateFn;
 }) {
   if (text.startsWith("[Worker Event · Auto-Report]")) {
@@ -561,11 +564,14 @@ const UserMessageBlock = memo(function UserMessageBlock({
     >
       <Text
         selectable
-        style={{
-          color: theme.colors.foreground,
-          fontSize: 14,
-          lineHeight: 22,
-        }}
+        style={[
+          {
+            color: theme.colors.foreground,
+            fontSize: typography.content,
+            lineHeight: typography.contentLineHeight,
+          },
+          typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
+        ]}
       >
         {text}
       </Text>
@@ -576,9 +582,11 @@ const UserMessageBlock = memo(function UserMessageBlock({
 const AssistantMessageBlock = memo(function AssistantMessageBlock({
   text,
   theme,
+  typography,
 }: {
   text: string;
   theme: PluginTheme;
+  typography: PaseoTypography;
 }) {
   return (
     <View
@@ -589,7 +597,7 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
         paddingVertical: 2,
       }}
     >
-      <MarkdownView text={text} theme={theme} />
+      <MarkdownView text={text} theme={theme} typography={typography} />
     </View>
   );
 });
@@ -687,6 +695,7 @@ function groupTimelineEntries(entries: BotChatEntry[]): RenderBlock[] {
  */
 const BotComposer = memo(function BotComposer({
   theme,
+  typography,
   compact,
   botHostId,
   hasMessages,
@@ -705,6 +714,7 @@ const BotComposer = memo(function BotComposer({
   onSelectThinking,
 }: {
   theme: PluginTheme;
+  typography: PaseoTypography;
   compact: boolean;
   botHostId: string;
   hasMessages: boolean;
@@ -929,8 +939,9 @@ const BotComposer = memo(function BotComposer({
               minHeight: hasMessages ? 38 : 64,
               maxHeight: 180,
               color: theme.colors.foreground,
-              fontSize: 14,
-              lineHeight: 21,
+              fontSize: typography.content,
+              lineHeight: typography.contentLineHeight,
+              ...(typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : {}),
               textAlignVertical: "top",
               borderWidth: 0,
               backgroundColor: "transparent",
@@ -1106,6 +1117,7 @@ export function BotChatView({
   onOpenWorker,
 }: BotChatViewProps) {
   const { t } = useTranslation(messages);
+  const typography = usePaseoTypography(compact);
   const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
   const isNearBottomRef = useRef(true);
   const initialSnappedAgentRef = useRef<string | null>(null);
@@ -1234,6 +1246,7 @@ export function BotChatView({
   const composerElement = (
     <BotComposer
       theme={theme}
+      typography={typography}
       compact={compact}
       botHostId={botHostId}
       hasMessages={hasMessages}
@@ -1424,7 +1437,7 @@ export function BotChatView({
           alignItems: "center",
         }}
       >
-        <View style={{ width: "100%", maxWidth: 760, gap: 12 }}>
+        <View style={{ width: "100%", maxWidth: typography.contentMaxWidth, gap: 14 }}>
           {blocks.map((block) => {
             if (block.kind === "user") {
               return (
@@ -1432,6 +1445,7 @@ export function BotChatView({
                   key={block.key}
                   text={block.text}
                   theme={theme}
+                  typography={typography}
                   t={t}
                 />
               );
@@ -1442,6 +1456,7 @@ export function BotChatView({
                   key={block.key}
                   text={block.text}
                   theme={theme}
+                  typography={typography}
                 />
               );
             }
@@ -1498,11 +1513,14 @@ export function BotChatView({
               }}
             >
               <Text
-                style={{
-                  color: theme.colors.foreground,
-                  fontSize: 14,
-                  lineHeight: 22,
-                }}
+                style={[
+                  {
+                    color: theme.colors.foreground,
+                    fontSize: typography.content,
+                    lineHeight: typography.contentLineHeight,
+                  },
+                  typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
+                ]}
               >
                 {pendingUserText}
               </Text>
@@ -1597,7 +1615,7 @@ export function BotChatView({
           overflow: "visible",
         }}
       >
-        <View style={{ width: "100%", maxWidth: 760 }}>{composerElement}</View>
+        <View style={{ width: "100%", maxWidth: typography.contentMaxWidth }}>{composerElement}</View>
       </View>
     </KeyboardAvoidingView>
   );

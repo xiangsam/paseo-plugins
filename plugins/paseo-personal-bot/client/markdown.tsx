@@ -4,7 +4,12 @@ import {
 } from "@getpaseo/plugin/client";
 import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { Fragment, memo, useMemo, type ReactNode } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
+import {
+  resolvePaseoTypography,
+  type PaseoTypography,
+  usePaseoTypography,
+} from "./typography";
 
 type PluginTheme = PluginScreenProps["theme"];
 
@@ -17,11 +22,7 @@ type Block =
   | { type: "table"; headers: string[]; rows: string[][] }
   | { type: "paragraph"; text: string };
 
-const MONO_FONT = Platform.select({
-  ios: "Menlo",
-  android: "monospace",
-  default: 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace',
-});
+
 
 function splitTableRow(line: string): string[] {
   return line
@@ -154,7 +155,12 @@ function parseBlocks(raw: string): Block[] {
 const INLINE_PATTERN =
   /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\))/g;
 
-function renderInline(text: string, theme: PluginTheme, keyPrefix: string): ReactNode[] {
+function renderInline(
+  text: string,
+  theme: PluginTheme,
+  typo: PaseoTypography,
+  keyPrefix: string,
+): ReactNode[] {
   const parts: ReactNode[] = [];
   let lastIndex = 0;
   let idx = 0;
@@ -174,8 +180,8 @@ function renderInline(text: string, theme: PluginTheme, keyPrefix: string): Reac
         <Text
           key={`${keyPrefix}-c-${idx++}`}
           style={{
-            fontFamily: MONO_FONT,
-            fontSize: 12.5,
+            fontFamily: typo.monoFontFamily,
+            fontSize: typo.code,
             backgroundColor: theme.colors.surface2,
             color: theme.colors.foreground,
             paddingHorizontal: 4,
@@ -250,31 +256,43 @@ function renderInline(text: string, theme: PluginTheme, keyPrefix: string): Reac
 export const MarkdownView = memo(function MarkdownView({
   text,
   theme,
+  typography: explicitTypography,
 }: {
   text: string;
   theme: PluginTheme;
+  typography?: PaseoTypography;
 }) {
   const toast = useToast();
+  const defaultTypo = usePaseoTypography(false);
+  const typo = explicitTypography ?? defaultTypo ?? resolvePaseoTypography(false);
   const blocks = useMemo(() => parseBlocks(text), [text]);
+  const uiFont = typo.uiFontFamily ? { fontFamily: typo.uiFontFamily } : undefined;
 
   return (
-    <View style={{ gap: 8, width: "100%" }}>
+    <View style={{ gap: 10, width: "100%" }}>
       {blocks.map((block, bi) => {
         if (block.type === "heading") {
-          const size = block.level === 1 ? 16.5 : block.level === 2 ? 15 : 14;
+          const size = typo.headingSize(block.level);
+          const lineHeight = typo.headingLineHeight(block.level);
           return (
             <Text
               key={`h-${bi}`}
               selectable
-              style={{
-                color: theme.colors.foreground,
-                fontSize: size,
-                fontWeight: "700",
-                lineHeight: size * 1.4,
-                marginTop: bi > 0 ? 4 : 0,
-              }}
+              style={[
+                {
+                  color:
+                    block.level === 6
+                      ? theme.colors.foregroundMuted
+                      : theme.colors.foreground,
+                  fontSize: size,
+                  fontWeight: "700",
+                  lineHeight,
+                  marginTop: bi > 0 ? 6 : 0,
+                },
+                uiFont,
+              ]}
             >
-              {renderInline(block.text, theme, `h-${bi}`)}
+              {renderInline(block.text, theme, typo, `h-${bi}`)}
             </Text>
           );
         }
@@ -319,8 +337,8 @@ export const MarkdownView = memo(function MarkdownView({
                 <Text
                   style={{
                     color: theme.colors.foregroundMuted,
-                    fontSize: 11,
-                    fontFamily: MONO_FONT,
+                    fontSize: typo.xs,
+                    fontFamily: typo.monoFontFamily,
                   }}
                 >
                   {block.lang || "code"}
@@ -332,16 +350,16 @@ export const MarkdownView = memo(function MarkdownView({
                   }}
                   style={{ flexDirection: "row", alignItems: "center", gap: 4, padding: 2 }}
                 >
-                  <Icon name="Copy" size={11} color={theme.colors.foregroundMuted} />
+                  <Icon name="Copy" size={12} color={theme.colors.foregroundMuted} />
                 </Pressable>
               </View>
               <Text
                 selectable
                 style={{
-                  padding: 10,
-                  fontFamily: MONO_FONT,
-                  fontSize: 12,
-                  lineHeight: 18,
+                  padding: 12,
+                  fontFamily: typo.monoFontFamily,
+                  fontSize: typo.code,
+                  lineHeight: typo.codeLineHeight,
                   color: theme.colors.foreground,
                 }}
               >
@@ -367,13 +385,16 @@ export const MarkdownView = memo(function MarkdownView({
                 <Text
                   key={`ql-${qi}`}
                   selectable
-                  style={{
-                    color: theme.colors.foregroundMuted,
-                    fontSize: 13,
-                    lineHeight: 19,
-                  }}
+                  style={[
+                    {
+                      color: theme.colors.foregroundMuted,
+                      fontSize: typo.content,
+                      lineHeight: typo.contentLineHeight,
+                    },
+                    uiFont,
+                  ]}
                 >
-                  {renderInline(line, theme, `q-${bi}-${qi}`)}
+                  {renderInline(line, theme, typo, `q-${bi}-${qi}`)}
                 </Text>
               ))}
             </View>
@@ -389,25 +410,31 @@ export const MarkdownView = memo(function MarkdownView({
                   style={{ flexDirection: "row", alignItems: "flex-start", gap: 7 }}
                 >
                   <Text
-                    style={{
-                      color: theme.colors.foregroundMuted,
-                      fontSize: 13,
-                      lineHeight: 20,
-                      minWidth: block.ordered ? 18 : 10,
-                    }}
+                    style={[
+                      {
+                        color: theme.colors.foregroundMuted,
+                        fontSize: typo.content,
+                        lineHeight: typo.contentLineHeight,
+                        minWidth: block.ordered ? 20 : 12,
+                      },
+                      uiFont,
+                    ]}
                   >
                     {block.ordered ? `${li + 1}.` : "•"}
                   </Text>
                   <Text
                     selectable
-                    style={{
-                      flex: 1,
-                      color: theme.colors.foreground,
-                      fontSize: 13.5,
-                      lineHeight: 20,
-                    }}
+                    style={[
+                      {
+                        flex: 1,
+                        color: theme.colors.foreground,
+                        fontSize: typo.content,
+                        lineHeight: typo.contentLineHeight,
+                      },
+                      uiFont,
+                    ]}
                   >
-                    {renderInline(item, theme, `l-${bi}-${li}`)}
+                    {renderInline(item, theme, typo, `l-${bi}-${li}`)}
                   </Text>
                 </View>
               ))}
@@ -440,14 +467,18 @@ export const MarkdownView = memo(function MarkdownView({
                 {block.headers.map((h, hi) => (
                   <Text
                     key={`th-${hi}`}
-                    style={{
-                      flex: 1,
-                      color: theme.colors.foreground,
-                      fontSize: 12,
-                      fontWeight: "600",
-                    }}
+                    style={[
+                      {
+                        flex: 1,
+                        color: theme.colors.foreground,
+                        fontSize: typo.base,
+                        lineHeight: Math.round(typo.base * 1.4),
+                        fontWeight: "600",
+                      },
+                      uiFont,
+                    ]}
                   >
-                    {renderInline(h, theme, `th-${bi}-${hi}`)}
+                    {renderInline(h, theme, typo, `th-${bi}-${hi}`)}
                   </Text>
                 ))}
               </View>
@@ -458,8 +489,8 @@ export const MarkdownView = memo(function MarkdownView({
                     flexDirection: "row",
                     borderTopWidth: ri > 0 ? 1 : 0,
                     borderTopColor: theme.colors.border,
-                    paddingHorizontal: 8,
-                    paddingVertical: 6,
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
                     gap: 8,
                   }}
                 >
@@ -467,14 +498,17 @@ export const MarkdownView = memo(function MarkdownView({
                     <Text
                       key={`td-${ci}`}
                       selectable
-                      style={{
-                        flex: 1,
-                        color: theme.colors.foreground,
-                        fontSize: 12,
-                        lineHeight: 17,
-                      }}
+                      style={[
+                        {
+                          flex: 1,
+                          color: theme.colors.foreground,
+                          fontSize: typo.base,
+                          lineHeight: Math.round(typo.base * 1.4),
+                        },
+                        uiFont,
+                      ]}
                     >
-                      {renderInline(row[ci] ?? "", theme, `td-${bi}-${ri}-${ci}`)}
+                      {renderInline(row[ci] ?? "", theme, typo, `td-${bi}-${ri}-${ci}`)}
                     </Text>
                   ))}
                 </View>
@@ -487,13 +521,16 @@ export const MarkdownView = memo(function MarkdownView({
           <Text
             key={`p-${bi}`}
             selectable
-            style={{
-              color: theme.colors.foreground,
-              fontSize: 13.5,
-              lineHeight: 21,
-            }}
+            style={[
+              {
+                color: theme.colors.foreground,
+                fontSize: typo.content,
+                lineHeight: typo.contentLineHeight,
+              },
+              uiFont,
+            ]}
           >
-            {renderInline(block.text, theme, `p-${bi}`)}
+            {renderInline(block.text, theme, typo, `p-${bi}`)}
           </Text>
         );
       })}

@@ -826,17 +826,66 @@ export async function dispatchWorkerAcrossHosts(input: {
   };
 }
 
-async function inspectDirectOnApi(api: PaseoApi, agentId: string) {
+const DEFAULT_INSPECT_MAX_CHARS = 8_000;
+const FULL_TEXT_MAX_CHARS = 32_000;
+const MAX_INSPECT_TOTAL_CHARS = 40_000;
+
+function formatInspectMessages(
+  entries: Array<{ item: { type: string; text?: unknown } }>,
+  options?: { maxChars?: number; fullText?: boolean },
+) {
+  const rawMax = options?.fullText
+    ? FULL_TEXT_MAX_CHARS
+    : typeof options?.maxChars === "number" && Number.isFinite(options.maxChars)
+      ? Math.max(400, Math.min(FULL_TEXT_MAX_CHARS, Math.floor(options.maxChars)))
+      : DEFAULT_INSPECT_MAX_CHARS;
+
+  const filtered = entries.filter(
+    (e) => e.item.type === "assistant_message" || e.item.type === "user_message",
+  );
+
+  // Allocate budget from newest to oldest so the latest assistant report is always preserved first
+  let remainingTotal = MAX_INSPECT_TOTAL_CHARS;
+  const formattedReversed = [...filtered].reverse().map((e, revIdx) => {
+    const full = typeof e.item.text === "string" ? e.item.text : "";
+    const perMsgCap = revIdx === 0 ? rawMax : Math.min(rawMax, 4_000);
+    const budget = Math.max(0, Math.min(perMsgCap, remainingTotal));
+    const truncated = full.length > budget;
+    const sliced = truncated ? full.slice(0, budget) : full;
+    remainingTotal = Math.max(0, remainingTotal - sliced.length);
+    const omitted = full.length - sliced.length;
+    return {
+      type: e.item.type,
+      text: truncated
+        ? `${sliced}\n… [truncated, ${omitted} chars omitted — call personal_bot_inspect_worker with fullText: true or higher maxChars]`
+        : sliced,
+      totalChars: full.length,
+      truncated,
+    };
+  });
+
+  return formattedReversed.reverse();
+}
+
+async function inspectDirectOnApi(
+  api: PaseoApi,
+  agentId: string,
+  options?: { maxChars?: number; fullText?: boolean; messageLimit?: number },
+) {
   const handle = api.agents.ref(agentId);
   const refreshed = await handle.refresh();
   if (!refreshed?.agent) return null;
-  const tail = await handle.timeline.refetch({ direction: "tail", limit: 6 }).catch(() => null);
-  const recentMessages = (tail?.entries ?? [])
-    .filter((e) => e.item.type === "assistant_message" || e.item.type === "user_message")
-    .map((e) => ({
-      type: e.item.type,
-      text: "text" in e.item && typeof e.item.text === "string" ? e.item.text.slice(0, 600) : "",
-    }));
+  const tailLimit =
+    typeof options?.messageLimit === "number" && Number.isFinite(options.messageLimit)
+      ? Math.max(2, Math.min(30, Math.floor(options.messageLimit)))
+      : 8;
+  const tail = await handle.timeline
+    .refetch({ direction: "tail", limit: tailLimit })
+    .catch(() => null);
+  const recentMessages = formatInspectMessages(
+    (tail?.entries ?? []) as Array<{ item: { type: string; text?: unknown } }>,
+    options,
+  );
 
   return {
     agentId: refreshed.agent.id,
@@ -853,7 +902,13 @@ async function inspectDirectOnApi(api: PaseoApi, agentId: string) {
 export async function inspectWorkerAcrossHosts(
   paseo: PaseoApi,
   bridge: MultiHostBridge,
-  input: { hostQuery?: string; agentId: string },
+  input: {
+    hostQuery?: string;
+    agentId: string;
+    maxChars?: number;
+    fullText?: boolean;
+    messageLimit?: number;
+  },
 ) {
   const { hosts } = await bridge.listKnownHosts(paseo);
   const candidates = input.hostQuery?.trim()
@@ -862,20 +917,31 @@ export async function inspectWorkerAcrossHosts(
       )
     : hosts.filter((h) => h.status === "online");
 
+  const inspectOpts = {
+    maxChars: input.maxChars,
+    fullText: input.fullText,
+    messageLimit: input.messageLimit,
+  };
+
   for (const host of candidates) {
     if (host.status !== "online") continue;
     try {
       let detail: Record<string, unknown> | null = null;
       if (host.transport === "self") {
-        detail = await inspectDirectOnApi(paseo, input.agentId);
+        detail = await inspectDirectOnApi(paseo, input.agentId, inspectOpts);
       } else if (host.transport === "daemon") {
         const remoteApi = await paseo.hosts.client(host.serverId);
-        detail = await inspectDirectOnApi(remoteApi, input.agentId);
+        detail = await inspectDirectOnApi(remoteApi, input.agentId, inspectOpts);
       } else {
         detail = await bridge.callClientBridge<Record<string, unknown> | null>(
           host.serverId,
           "inspect-worker",
-          { agentId: input.agentId },
+          {
+            agentId: input.agentId,
+            ...(input.maxChars !== undefined ? { maxChars: input.maxChars } : {}),
+            ...(input.fullText !== undefined ? { fullText: input.fullText } : {}),
+            ...(input.messageLimit !== undefined ? { messageLimit: input.messageLimit } : {}),
+          },
         );
       }
       if (detail) {

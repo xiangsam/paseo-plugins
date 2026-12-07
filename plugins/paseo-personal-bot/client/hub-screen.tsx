@@ -25,6 +25,7 @@ import { MemoryTab } from "./memory-tab";
 import type { ModelChoice, ThinkingChoice } from "./model-picker";
 import { RoutinesTab } from "./routines-tab";
 import { messages } from "./translations";
+import { usePaseoTypography } from "./typography";
 import { useBotChat } from "./use-bot-chat";
 
 type HubTab = "chat" | "today" | "routines" | "memory";
@@ -75,6 +76,7 @@ export function PersonalBotHubScreen({
   navigation,
 }: PluginScreenProps) {
   const { t } = useTranslation(messages);
+  const typography = usePaseoTypography(layout.compact);
   const toast = useToast();
   const appHosts = useHosts();
   const registerAppHosts = useRpc(registerAppHostsRpc);
@@ -411,7 +413,7 @@ export function PersonalBotHubScreen({
                 <Text
                   style={{
                     color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                    fontSize: 13,
+                    fontSize: typography.base,
                     fontWeight: active ? "600" : "400",
                   }}
                 >
@@ -796,7 +798,7 @@ export function PersonalBotHubScreen({
             alignItems: "center",
           }}
         >
-          <View style={{ width: "100%", maxWidth: 740 }}>
+          <View style={{ width: "100%", maxWidth: typography.contentMaxWidth }}>
             <RoutinesTab
               theme={theme}
               activeBotAgentId={activeBotAgentId}
@@ -821,7 +823,7 @@ export function PersonalBotHubScreen({
             alignItems: "center",
           }}
         >
-          <View style={{ width: "100%", maxWidth: 740 }}>
+          <View style={{ width: "100%", maxWidth: typography.contentMaxWidth }}>
             <MemoryTab theme={theme} />
           </View>
         </ScrollView>

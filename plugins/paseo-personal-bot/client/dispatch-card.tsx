@@ -7,6 +7,7 @@ import { Text, View } from "react-native";
 import type { DispatchCardData, DispatchCardStatus } from "../shared/contracts";
 import { useLiveWorkerStatus } from "./live-worker-status";
 import { messages } from "./translations";
+import { usePaseoTypography } from "./typography";
 
 export function formatStatusLabel(
   status: DispatchCardStatus,
@@ -50,8 +51,10 @@ export function DispatchCard({
   item,
   theme,
   host,
+  layout,
 }: PluginTimelineItemProps<DispatchCardData>) {
   const { t } = useTranslation(messages);
+  const typography = usePaseoTypography(layout.compact);
   const data = item.data;
   const effectiveStatus = useLiveWorkerStatus(
     data.hostId || host.id,
@@ -99,7 +102,7 @@ export function DispatchCard({
       <Text
         style={{
           color: theme.colors.foreground,
-          fontSize: 14,
+          fontSize: typography.base,
           fontWeight: "600",
         }}
         numberOfLines={2}
@@ -175,8 +178,8 @@ export function DispatchCard({
         <Text
           style={{
             color: theme.colors.foregroundMuted,
-            fontSize: 12,
-            lineHeight: 18,
+            fontSize: typography.sm,
+            lineHeight: Math.round(typography.sm * 1.45),
           }}
           numberOfLines={3}
         >
