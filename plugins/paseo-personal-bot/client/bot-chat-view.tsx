@@ -1,6 +1,6 @@
 import { type PluginScreenProps, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, ProviderIcon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { KeyboardAvoidingView, Platform, Pressable, Text, View } from "react-native";
 import {
   type DispatchCardData,
@@ -10,6 +10,7 @@ import {
   PERSONAL_BOT_CARD_KIND,
 } from "../shared/contracts";
 import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
+import { useLiveWorkerStatus } from "./live-worker-status";
 import { MarkdownView } from "./markdown";
 import {
   formatShortModelLabel,
@@ -30,488 +31,719 @@ interface BotChatViewProps {
   compact: boolean;
   botName: string;
   botHostId: string;
+  activeBotAgentId: string | null;
   configuredProvider: string;
   configuredThinkingOptionId: string;
   pendingUserText: string | null;
   hosts: HubHostItem[];
   dispatchedWorkers: HubWorkerItem[];
   chat: BotChatState;
-  prompt: string;
   busy: boolean;
-  onChangePrompt: (text: string) => void;
-  onSend: (overrideText?: string) => void;
+  onSend: (text: string) => void;
   onSelectModel: (choice: ModelChoice) => void;
   onSelectThinking: (choice: ThinkingChoice) => void;
   onOpenWorker: (hostId: string, agentId: string) => void;
 }
 
+function normalizeToolName(raw: string): string {
+  // Strip MCP server namespaces like "mcp__paseo__personal_bot_overview"
+  if (raw.startsWith("mcp__")) {
+    const parts = raw.split("__");
+    return parts[parts.length - 1] || raw;
+  }
+  return raw;
+}
+
 function formatToolDisplay(
-  name: string,
+  rawName: string,
   t: TranslateFn,
-): { label: string; icon: string } {
+): { label: string; shortKey: string; icon: string } {
+  const name = normalizeToolName(rawName);
   switch (name) {
     case "personal_bot_overview":
-      return { label: t("toolInspectOverview"), icon: "Globe" };
+      return { label: t("toolInspectOverview"), shortKey: "overview", icon: "Globe" };
     case "personal_bot_dispatch":
-      return { label: t("toolDispatchWorker"), icon: "Rocket" };
+      return { label: t("toolDispatchWorker"), shortKey: "dispatch", icon: "Rocket" };
     case "personal_bot_inspect_worker":
-      return { label: t("toolInspectWorker"), icon: "Search" };
+      return { label: t("toolInspectWorker"), shortKey: "inspect", icon: "Search" };
     case "personal_bot_message_worker":
-      return { label: t("toolMessageWorker"), icon: "MessageSquare" };
-    case "personal_bot_archive_agent":
-      return { label: t("toolArchiveAgent"), icon: "Archive" };
-    case "personal_bot_archive_workspace":
-      return { label: t("toolArchiveWorkspace"), icon: "Trash2" };
+      return { label: t("toolMessageWorker"), shortKey: "message", icon: "MessageSquare" };
     case "personal_bot_approve_worker":
-      return { label: t("toolApproveWorker"), icon: "ShieldCheck" };
+      return { label: t("toolApproveWorker"), shortKey: "approve", icon: "ShieldCheck" };
+    case "personal_bot_archive_agent":
+      return { label: t("toolArchiveAgent"), shortKey: "archive", icon: "Archive" };
+    case "personal_bot_archive_workspace":
+      return { label: t("toolArchiveWorkspace"), shortKey: "archive", icon: "Trash2" };
     case "personal_bot_memory_read":
-      return { label: t("toolMemoryRead"), icon: "BookOpen" };
+      return { label: t("toolMemoryRead"), shortKey: "memory", icon: "BookOpen" };
     case "personal_bot_memory_update":
-      return { label: t("toolMemoryUpdate"), icon: "Bookmark" };
+      return { label: t("toolMemoryUpdate"), shortKey: "memory", icon: "Bookmark" };
+    case "bash":
+      return { label: "bash", shortKey: "bash", icon: "Terminal" };
+    case "read":
+      return { label: "read", shortKey: "read", icon: "FileText" };
+    case "edit":
+    case "write":
+      return { label: name, shortKey: name, icon: "Pencil" };
+    case "codemode":
+      return { label: "codemode", shortKey: "codemode", icon: "Cpu" };
     default:
-      return { label: name, icon: "Wrench" };
+      return { label: name, shortKey: name, icon: "Wrench" };
   }
 }
 
-function ReasoningRow({ text, theme }: { text: string; theme: PluginTheme }) {
+/**
+ * Obsidian Prism–native Thinking block:
+ * - Reuses Prism's exact testIDs ("op-thinking-streaming" / "op-thinking-done",
+ *   "op-thinking-line", "op-thinking-label") so Prism's left-to-right shimmer
+ *   sweep automatically activates during streaming.
+ */
+const PrismReasoningBlock = memo(function PrismReasoningBlock({
+  text,
+  isStreaming,
+  theme,
+  t,
+}: {
+  text: string;
+  isStreaming: boolean;
+  theme: PluginTheme;
+  t: TranslateFn;
+}) {
   const [expanded, setExpanded] = useState(false);
-  const lines = text
-    .split("\n")
-    .map((l) => l.trim())
-    .filter(Boolean);
-  const preview = lines[lines.length - 1] ?? text;
+  const preview = useMemo(() => {
+    const lines = text
+      .split("\n")
+      .map((l) => l.trim())
+      .filter(Boolean);
+    return lines[lines.length - 1] ?? "";
+  }, [text]);
 
   return (
-    <Pressable
-      onPress={() => setExpanded((v) => !v)}
+    <View
+      testID={isStreaming ? "op-thinking-streaming" : "op-thinking-done"}
       style={{
         alignSelf: "stretch",
         paddingVertical: 2,
-        gap: 4,
+        gap: 6,
       }}
+    >
+      <Pressable
+        onPress={() => setExpanded((v) => !v)}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          paddingVertical: 2,
+        }}
+      >
+        <View
+          style={{
+            width: 14,
+            height: 14,
+            flexShrink: 0,
+            alignItems: "center",
+            justifyContent: "center",
+            opacity: isStreaming ? 0.92 : 0.62,
+          }}
+        >
+          <Icon
+            name={isStreaming ? "Sparkles" : expanded ? "ChevronDown" : "ChevronRight"}
+            size={12.5}
+            color={isStreaming ? theme.colors.accent : theme.colors.foregroundMuted}
+          />
+        </View>
+        {expanded ? (
+          <Text
+            testID="op-thinking-label"
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: 12.5,
+              fontWeight: "500",
+              opacity: isStreaming ? 0.9 : 0.72,
+            }}
+          >
+            {isStreaming ? t("thinkingStreamingLabel") : t("thinkingDoneLabel")}
+          </Text>
+        ) : (
+          <Text
+            testID="op-thinking-line"
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={{
+              flex: 1,
+              fontSize: 12.5,
+              lineHeight: 18,
+              color: theme.colors.foregroundMuted,
+              opacity: isStreaming ? 0.88 : 0.6,
+            }}
+          >
+            <Text style={{ fontWeight: "500" }}>
+              {isStreaming ? t("thinkingStreamingLabel") : t("thinkingDoneLabel")}
+            </Text>
+            {preview ? <Text style={{ opacity: 0.78 }}>{`  ${preview}`}</Text> : null}
+          </Text>
+        )}
+      </Pressable>
+
+      {expanded ? (
+        <View
+          style={{
+            marginLeft: 6,
+            paddingLeft: 12,
+            borderLeftWidth: 1.5,
+            borderLeftColor: theme.colors.border,
+          }}
+        >
+          <Text
+            selectable
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: 12.5,
+              lineHeight: 19,
+              opacity: 0.84,
+            }}
+          >
+            {text}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+});
+
+interface ToolCallItem {
+  key: string;
+  name: string;
+  status: string;
+}
+
+/**
+ * Obsidian Prism–styled collapsible tool-call group:
+ * Collapses consecutive tool invocations (e.g., 8 reads + bash + overview) into one
+ * calm glass-tinted bar instead of 12 noisy vertical rows.
+ */
+const PrismToolGroupBlock = memo(function PrismToolGroupBlock({
+  items,
+  theme,
+  t,
+}: {
+  items: ToolCallItem[];
+  theme: PluginTheme;
+  t: TranslateFn;
+}) {
+  const [expanded, setExpanded] = useState(false);
+
+  const runningItem = items.find((i) => i.status === "running");
+  const hasError = items.some((i) => i.status === "failed" || i.status === "canceled");
+
+  const summaryText = useMemo(() => {
+    if (runningItem) {
+      const active = formatToolDisplay(runningItem.name, t);
+      return items.length > 1
+        ? `${active.label} · ${items.length} ${t("toolStepsUnit")}`
+        : active.label;
+    }
+    if (items.length === 1) {
+      return formatToolDisplay(items[0].name, t).label;
+    }
+    const counts = new Map<string, number>();
+    for (const item of items) {
+      const disp = formatToolDisplay(item.name, t);
+      counts.set(disp.shortKey, (counts.get(disp.shortKey) ?? 0) + 1);
+    }
+    const breakdown = [...counts.entries()]
+      .slice(0, 3)
+      .map(([k, n]) => (n > 1 ? `${k} ×${n}` : k))
+      .join(", ");
+    return `${t("toolGroupDonePrefix")} ${items.length} ${t("toolStepsUnit")} · ${breakdown}`;
+  }, [items, runningItem, t]);
+
+  const leadingIcon = runningItem
+    ? formatToolDisplay(runningItem.name, t).icon
+    : hasError
+      ? "AlertCircle"
+      : items.length === 1
+        ? formatToolDisplay(items[0].name, t).icon
+        : "Layers";
+
+  return (
+    <View
+      testID={runningItem ? "op-thinking-streaming" : undefined}
+      style={{ alignSelf: "stretch", gap: 6 }}
+    >
+      <Pressable
+        onPress={() => setExpanded((v) => !v)}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 7,
+          paddingHorizontal: 9,
+          paddingVertical: 5,
+          borderRadius: 9,
+          alignSelf: "flex-start",
+          maxWidth: "100%",
+          backgroundColor: expanded || pressed ? theme.colors.surface2 : theme.colors.surface1,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          opacity: runningItem ? 0.94 : 0.78,
+        })}
+      >
+        <View style={{ width: 14, height: 14, flexShrink: 0, alignItems: "center", justifyContent: "center" }}>
+          <Icon
+            name={leadingIcon}
+            size={12.5}
+            color={
+              runningItem
+                ? theme.colors.accent
+                : hasError
+                  ? theme.colors.statusDanger
+                  : theme.colors.foregroundMuted
+            }
+          />
+        </View>
+        <Text
+          testID={runningItem ? "op-thinking-line" : undefined}
+          numberOfLines={1}
+          style={{
+            color: hasError ? theme.colors.statusDanger : theme.colors.foregroundMuted,
+            fontSize: 12,
+            fontWeight: "500",
+            flexShrink: 1,
+          }}
+        >
+          {summaryText}
+        </Text>
+        {!runningItem && !hasError ? (
+          <Icon name="Check" size={11.5} color={theme.colors.statusSuccess} />
+        ) : null}
+        {items.length > 1 ? (
+          <Icon
+            name={expanded ? "ChevronDown" : "ChevronRight"}
+            size={11.5}
+            color={theme.colors.foregroundMuted}
+          />
+        ) : null}
+      </Pressable>
+
+      {expanded && items.length > 1 ? (
+        <View
+          testID="tool-call-group-sheet"
+          style={{
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+            paddingHorizontal: 10,
+            paddingVertical: 7,
+            gap: 5,
+          }}
+        >
+          {items.map((item) => {
+            const disp = formatToolDisplay(item.name, t);
+            const itemRunning = item.status === "running";
+            const itemError = item.status === "failed" || item.status === "canceled";
+            return (
+              <View
+                key={item.key}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 7,
+                  paddingVertical: 1,
+                }}
+              >
+                <Icon
+                  name={itemError ? "AlertCircle" : disp.icon}
+                  size={12}
+                  color={
+                    itemRunning
+                      ? theme.colors.accent
+                      : itemError
+                        ? theme.colors.statusDanger
+                        : theme.colors.foregroundMuted
+                  }
+                />
+                <Text
+                  style={{
+                    color: itemError ? theme.colors.statusDanger : theme.colors.foregroundMuted,
+                    fontSize: 12,
+                    flex: 1,
+                  }}
+                  numberOfLines={1}
+                >
+                  {disp.label}
+                </Text>
+                {!itemRunning && !itemError ? (
+                  <Icon name="Check" size={11} color={theme.colors.statusSuccess} />
+                ) : null}
+              </View>
+            );
+          })}
+        </View>
+      ) : null}
+    </View>
+  );
+});
+
+/**
+ * Live-updating inline DispatchCard: subscribes to the worker's real-time status
+ * across local & remote hosts so historical cards update in-place to "已完成".
+ */
+const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
+  data,
+  botHostId,
+  theme,
+  t,
+  onOpenWorker,
+}: {
+  data: DispatchCardData;
+  botHostId: string;
+  theme: PluginTheme;
+  t: TranslateFn;
+  onOpenWorker: (hostId: string, agentId: string) => void;
+}) {
+  const targetHostId = data.hostId || botHostId;
+  const liveStatus = useLiveWorkerStatus(targetHostId, data.agentId, data.status);
+  const statusColor = resolveStatusColor(liveStatus, theme.colors);
+
+  return (
+    <Pressable
+      onPress={() => onOpenWorker(targetHostId, data.agentId)}
+      style={({ pressed }) => ({
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+        padding: 12,
+        gap: 8,
+      })}
     >
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: 5,
-          opacity: expanded ? 0.82 : 0.58,
+          justifyContent: "space-between",
         }}
       >
-        <Icon
-          name={expanded ? "ChevronDown" : "ChevronRight"}
-          size={12}
-          color={theme.colors.foregroundMuted}
-        />
-        <Text
-          numberOfLines={expanded ? undefined : 1}
-          style={{
-            color: theme.colors.foregroundMuted,
-            fontSize: 12.5,
-            lineHeight: 18,
-            flex: 1,
-          }}
-        >
-          {expanded ? text : preview}
-        </Text>
-      </View>
-    </Pressable>
-  );
-}
-
-function ToolCallRow({
-  name,
-  status,
-  theme,
-  t,
-}: {
-  name: string;
-  status: string;
-  theme: PluginTheme;
-  t: TranslateFn;
-}) {
-  const isRunning = status === "running";
-  const isError = status === "failed" || status === "canceled";
-  const { label, icon } = formatToolDisplay(name, t);
-  const statusColor = isRunning
-    ? theme.colors.accent
-    : isError
-      ? theme.colors.statusDanger
-      : theme.colors.foregroundMuted;
-
-  return (
-    <View
-      style={{
-        flexDirection: "row",
-        alignItems: "center",
-        gap: 7,
-        paddingVertical: 2,
-        alignSelf: "flex-start",
-        opacity: isRunning ? 0.92 : 0.72,
-      }}
-    >
-      <Icon
-        name={isError ? "AlertCircle" : icon}
-        size={12.5}
-        color={statusColor}
-      />
-      <Text
-        style={{
-          color: isError ? theme.colors.statusDanger : theme.colors.foregroundMuted,
-          fontSize: 12.5,
-          fontWeight: "500",
-        }}
-        numberOfLines={1}
-      >
-        {label}
-      </Text>
-      {!isRunning && !isError ? (
-        <Icon name="Check" size={11} color={theme.colors.statusSuccess} />
-      ) : null}
-    </View>
-  );
-}
-
-function renderEntry(
-  entry: BotChatEntry,
-  index: number,
-  theme: PluginTheme,
-  botHostId: string,
-  t: TranslateFn,
-  onOpenWorker: (hostId: string, agentId: string) => void,
-) {
-  const item = entry.item;
-
-  if (item.type === "user_message") {
-    const text = "text" in item && typeof item.text === "string" ? item.text : "";
-    if (!text.trim()) return null;
-
-    // Render auto-wake system prompts as a sleek compact event strip instead of a user bubble
-    if (text.startsWith("[Worker Event · Auto-Report]")) {
-      const firstLine = text.split("\n")[0]?.replace("[Worker Event · Auto-Report]", "").trim();
-      return (
-        <View
-          key={`wake-${entry.seqStart}-${index}`}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 8,
-            paddingHorizontal: 11,
-            paddingVertical: 7,
-            borderRadius: 10,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            backgroundColor: theme.colors.surface1,
-            opacity: 0.88,
-          }}
-        >
-          <Icon name="Bell" size={12.5} color={theme.colors.accent} />
-          <Text
-            style={{
-              color: theme.colors.foregroundMuted,
-              fontSize: 12,
-              flex: 1,
-            }}
-            numberOfLines={1}
-          >
-            {t("autoWakeBannerLabel")} · {firstLine}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
+            {t("cardHeader")}
           </Text>
         </View>
-      );
-    }
-
-    // Match native Paseo Workspace full-width left-aligned user prompt card
-    return (
-      <View
-        key={`u-${entry.seqStart}-${index}`}
-        style={{
-          width: "100%",
-          borderRadius: 12,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          paddingHorizontal: 14,
-          paddingVertical: 11,
-        }}
-      >
-        <Text
-          selectable
-          style={{
-            color: theme.colors.foreground,
-            fontSize: 14,
-            lineHeight: 22,
-          }}
-        >
-          {text}
-        </Text>
+        <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />
       </View>
-    );
-  }
-
-  if (item.type === "assistant_message") {
-    const text = "text" in item && typeof item.text === "string" ? item.text : "";
-    if (!text.trim()) return null;
-    return (
-      <View
-        key={`a-${entry.seqStart}-${index}`}
-        style={{
-          alignSelf: "flex-start",
-          width: "100%",
-          paddingVertical: 2,
-        }}
+      <Text
+        style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}
+        numberOfLines={2}
       >
-        <MarkdownView text={text} theme={theme} />
-      </View>
-    );
-  }
-
-  if (item.type === "reasoning") {
-    const text = "text" in item && typeof item.text === "string" ? item.text.trim() : "";
-    if (!text) return null;
-    return <ReasoningRow key={`r-${entry.seqStart}-${index}`} text={text} theme={theme} />;
-  }
-
-  if (item.type === "tool_call") {
-    const name = "name" in item && typeof item.name === "string" ? item.name : "tool";
-    const status = "status" in item && typeof item.status === "string" ? item.status : "completed";
-    return (
-      <ToolCallRow
-        key={`t-${entry.seqStart}-${index}`}
-        name={name}
-        status={status}
-        theme={theme}
-        t={t}
-      />
-    );
-  }
-
-  if (item.type === "plugin" && "kind" in item && item.kind === PERSONAL_BOT_CARD_KIND) {
-    const parsed = DispatchCardDataSchema.safeParse("data" in item ? item.data : null);
-    if (!parsed.success) return null;
-    const data: DispatchCardData = parsed.data;
-    const statusColor = resolveStatusColor(data.status, theme.colors);
-    return (
-      <Pressable
-        key={`p-${entry.seqStart}-${index}`}
-        onPress={() => onOpenWorker(data.hostId || botHostId, data.agentId)}
-        style={({ pressed }) => ({
-          borderRadius: 12,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-          padding: 12,
-          gap: 8,
-        })}
-      >
+        {data.taskTitle}
+      </Text>
+      <View style={{ flexDirection: "row", gap: 8 }}>
         <View
           style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
+            flex: 1,
+            borderRadius: 8,
+            backgroundColor: theme.colors.surface2,
+            paddingHorizontal: 10,
+            paddingVertical: 6,
           }}
         >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <Icon name="Sparkles" size={12} color={theme.colors.accent} />
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
-              {t("cardHeader")}
-            </Text>
-          </View>
-          <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />
-        </View>
-        <Text
-          style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}
-          numberOfLines={2}
-        >
-          {data.taskTitle}
-        </Text>
-        <View style={{ flexDirection: "row", gap: 8 }}>
-          <View
-            style={{
-              flex: 1,
-              borderRadius: 8,
-              backgroundColor: theme.colors.surface2,
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-            }}
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5 }}>
+            {t("workspaceLabel")}
+          </Text>
+          <Text
+            style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}
+            numberOfLines={1}
           >
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5 }}>
-              {t("workspaceLabel")}
-            </Text>
+            {data.hostLabel ? `${data.hostLabel} · ${data.workspaceName}` : data.workspaceName}
+          </Text>
+        </View>
+        <View
+          style={{
+            flex: 1,
+            borderRadius: 8,
+            backgroundColor: theme.colors.surface2,
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+          }}
+        >
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5 }}>
+            {t("statusLabel")}
+          </Text>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <View
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: 999,
+                backgroundColor: statusColor,
+              }}
+            />
             <Text
               style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}
               numberOfLines={1}
             >
-              {data.hostLabel ? `${data.hostLabel} · ${data.workspaceName}` : data.workspaceName}
+              {formatStatusLabel(liveStatus, t)}
             </Text>
-          </View>
-          <View
-            style={{
-              flex: 1,
-              borderRadius: 8,
-              backgroundColor: theme.colors.surface2,
-              paddingHorizontal: 10,
-              paddingVertical: 6,
-            }}
-          >
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5 }}>
-              {t("statusLabel")}
-            </Text>
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-              <View
-                style={{
-                  width: 7,
-                  height: 7,
-                  borderRadius: 999,
-                  backgroundColor: statusColor,
-                }}
-              />
-              <Text
-                style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}
-                numberOfLines={1}
-              >
-                {formatStatusLabel(data.status, t)}
-              </Text>
-            </View>
           </View>
         </View>
-        {data.summary ? (
-          <Text
-            style={{
-              color: theme.colors.foregroundMuted,
-              fontSize: 12,
-              lineHeight: 18,
-            }}
-            numberOfLines={3}
-          >
-            {data.summary}
-          </Text>
-        ) : null}
-      </Pressable>
+      </View>
+      {data.summary ? (
+        <Text
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: 12,
+            lineHeight: 18,
+          }}
+          numberOfLines={3}
+        >
+          {data.summary}
+        </Text>
+      ) : null}
+    </Pressable>
+  );
+});
+
+const UserMessageBlock = memo(function UserMessageBlock({
+  text,
+  theme,
+  t,
+}: {
+  text: string;
+  theme: PluginTheme;
+  t: TranslateFn;
+}) {
+  if (text.startsWith("[Worker Event · Auto-Report]")) {
+    const firstLine = text.split("\n")[0]?.replace("[Worker Event · Auto-Report]", "").trim();
+    return (
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          paddingHorizontal: 11,
+          paddingVertical: 7,
+          borderRadius: 10,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+          opacity: 0.88,
+        }}
+      >
+        <Icon name="Bell" size={12.5} color={theme.colors.accent} />
+        <Text
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: 12,
+            flex: 1,
+          }}
+          numberOfLines={1}
+        >
+          {t("autoWakeBannerLabel")} · {firstLine}
+        </Text>
+      </View>
     );
   }
 
-  return null;
+  return (
+    <View
+      testID="user-message"
+      style={{
+        width: "100%",
+        borderRadius: 12,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        paddingHorizontal: 14,
+        paddingVertical: 11,
+      }}
+    >
+      <Text
+        selectable
+        style={{
+          color: theme.colors.foreground,
+          fontSize: 14,
+          lineHeight: 22,
+        }}
+      >
+        {text}
+      </Text>
+    </View>
+  );
+});
+
+const AssistantMessageBlock = memo(function AssistantMessageBlock({
+  text,
+  theme,
+}: {
+  text: string;
+  theme: PluginTheme;
+}) {
+  return (
+    <View
+      testID="assistant-message"
+      style={{
+        alignSelf: "flex-start",
+        width: "100%",
+        paddingVertical: 2,
+      }}
+    >
+      <MarkdownView text={text} theme={theme} />
+    </View>
+  );
+});
+
+type RenderBlock =
+  | { kind: "user"; key: string; text: string }
+  | { kind: "assistant"; key: string; text: string }
+  | { kind: "reasoning"; key: string; text: string; isLast: boolean }
+  | { kind: "tool_group"; key: string; items: ToolCallItem[] }
+  | { kind: "dispatch"; key: string; data: DispatchCardData };
+
+function groupTimelineEntries(entries: BotChatEntry[]): RenderBlock[] {
+  const blocks: RenderBlock[] = [];
+  let pendingTools: ToolCallItem[] = [];
+  let pendingToolKey = "";
+
+  const flushTools = () => {
+    if (pendingTools.length > 0) {
+      blocks.push({
+        kind: "tool_group",
+        key: pendingToolKey,
+        items: pendingTools,
+      });
+      pendingTools = [];
+      pendingToolKey = "";
+    }
+  };
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const item = entry.item;
+
+    if (item.type === "tool_call") {
+      const name = "name" in item && typeof item.name === "string" ? item.name : "tool";
+      const status =
+        "status" in item && typeof item.status === "string" ? item.status : "completed";
+      if (!pendingToolKey) pendingToolKey = `tg-${entry.seqStart}`;
+      pendingTools.push({
+        key: `tc-${entry.seqStart}-${i}`,
+        name,
+        status,
+      });
+      continue;
+    }
+
+    flushTools();
+
+    if (item.type === "user_message") {
+      const text = "text" in item && typeof item.text === "string" ? item.text : "";
+      if (text.trim()) {
+        blocks.push({ kind: "user", key: `u-${entry.seqStart}`, text });
+      }
+      continue;
+    }
+
+    if (item.type === "assistant_message") {
+      const text = "text" in item && typeof item.text === "string" ? item.text : "";
+      if (text.trim()) {
+        blocks.push({ kind: "assistant", key: `a-${entry.seqStart}`, text });
+      }
+      continue;
+    }
+
+    if (item.type === "reasoning") {
+      const text = "text" in item && typeof item.text === "string" ? item.text.trim() : "";
+      if (text) {
+        blocks.push({
+          kind: "reasoning",
+          key: `r-${entry.seqStart}`,
+          text,
+          isLast: i === entries.length - 1,
+        });
+      }
+      continue;
+    }
+
+    if (item.type === "plugin" && "kind" in item && item.kind === PERSONAL_BOT_CARD_KIND) {
+      const parsed = DispatchCardDataSchema.safeParse("data" in item ? item.data : null);
+      if (parsed.success) {
+        blocks.push({
+          kind: "dispatch",
+          key: `p-${entry.seqStart}`,
+          data: parsed.data,
+        });
+      }
+    }
+  }
+
+  flushTools();
+  return blocks;
 }
 
-export function BotChatView({
+/**
+ * Isolated composer so typing keystrokes NEVER re-render the chat timeline or hub screen.
+ */
+const BotComposer = memo(function BotComposer({
   theme,
   compact,
-  botName,
   botHostId,
-  configuredProvider,
-  configuredThinkingOptionId,
-  pendingUserText,
-  hosts,
-  dispatchedWorkers,
-  chat,
-  prompt,
+  hasMessages,
+  isRunning,
   busy,
-  onChangePrompt,
+  activeProvider,
+  currentModelSpec,
+  currentModelLabel,
+  currentThinkingId,
+  currentThinkingLabel,
+  thinkingOptions,
+  hostModels,
   onSend,
+  onStop,
   onSelectModel,
   onSelectThinking,
-  onOpenWorker,
-}: BotChatViewProps) {
+}: {
+  theme: PluginTheme;
+  compact: boolean;
+  botHostId: string;
+  hasMessages: boolean;
+  isRunning: boolean;
+  busy: boolean;
+  activeProvider: string;
+  currentModelSpec: string;
+  currentModelLabel: string;
+  currentThinkingId: string;
+  currentThinkingLabel: string;
+  thinkingOptions: ThinkingChoice[];
+  hostModels: ReturnType<typeof useHostModels>;
+  onSend: (text: string) => void;
+  onStop: () => void;
+  onSelectModel: (choice: ModelChoice) => void;
+  onSelectThinking: (choice: ThinkingChoice) => void;
+}) {
   const { t } = useTranslation(messages);
+  const [prompt, setPrompt] = useState("");
   const [composerFocused, setComposerFocused] = useState(false);
   const [openMenu, setOpenMenu] = useState<"none" | "model" | "thinking">("none");
-  const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
-  const hostModels = useHostModels(botHostId);
 
-  const isRunning =
-    chat.agent?.status === "running" || chat.agent?.status === "initializing";
-  const pendingPermissions = chat.agent?.pendingPermissions ?? [];
-  const hasMessages =
-    chat.entries.length > 0 ||
-    Boolean(pendingUserText) ||
-    isRunning ||
-    pendingPermissions.length > 0;
-
-  const activeProvider =
-    chat.agent?.provider ||
-    (configuredProvider.includes("/")
-      ? configuredProvider.slice(0, configuredProvider.indexOf("/"))
-      : configuredProvider) ||
-    "";
-  const activeModelId =
-    chat.agent?.model ||
-    (configuredProvider.includes("/")
-      ? configuredProvider.slice(configuredProvider.indexOf("/") + 1)
-      : "");
-  const currentModelSpec = activeModelId
-    ? `${activeProvider}/${activeModelId}`
-    : activeProvider;
-
-  const matchedModelChoice = useMemo(
-    () =>
-      hostModels.choices.find(
-        (c) =>
-          c.fullSpec === currentModelSpec ||
-          (c.provider === activeProvider && c.modelId === activeModelId),
-      ) ?? null,
-    [activeModelId, activeProvider, currentModelSpec, hostModels.choices],
-  );
-
-  const rawModelLabel =
-    matchedModelChoice?.label || formatShortModelLabel(activeProvider, activeModelId || null);
-  const currentModelLabel = rawModelLabel.includes(" · ")
-    ? rawModelLabel.slice(0, rawModelLabel.indexOf(" · ")).trim()
-    : rawModelLabel;
-
-  const thinkingOptions = matchedModelChoice?.thinkingOptions ?? [];
-  const currentThinkingId =
-    chat.agent?.thinkingOptionId ||
-    configuredThinkingOptionId ||
-    matchedModelChoice?.defaultThinkingOptionId ||
-    thinkingOptions.find((o) => o.isDefault)?.id ||
-    "";
-  const currentThinkingLabel =
-    thinkingOptions.find((o) => o.id === currentThinkingId)?.label ||
-    currentThinkingId ||
-    t("defaultThinkingLabel");
-
-  useEffect(() => {
-    if (chat.entries.length > 0) {
-      const timer = setTimeout(() => {
-        scrollRef.current?.scrollToEnd?.({ animated: true });
-      }, 60);
-      return () => clearTimeout(timer);
-    }
-  }, [chat.entries.length, isRunning]);
+  const submit = useCallback(() => {
+    const trimmed = prompt.trim();
+    if (!trimmed || busy) return;
+    setPrompt("");
+    onSend(trimmed);
+  }, [busy, onSend, prompt]);
 
   const handleKeyPress = useCallback(
     (event: { nativeEvent?: { key?: string; shiftKey?: boolean }; preventDefault?: () => void }) => {
       if (Platform.OS !== "web") return;
       if (event.nativeEvent?.key === "Enter" && !event.nativeEvent?.shiftKey) {
         event.preventDefault?.();
-        if (!busy && prompt.trim().length > 0) {
-          onSend();
-        }
+        submit();
       }
     },
-    [busy, onSend, prompt],
+    [submit],
   );
-
-  const starters = [
-    {
-      label: t("chipOverview"),
-      icon: "Globe",
-      prompt:
-        "Call personal_bot_overview and give me a crisp Markdown overview grouped by host covering all active workspaces, running workers, and pending approvals.",
-    },
-    {
-      label: t("chipCleanup"),
-      icon: "Trash2",
-      prompt:
-        "Call personal_bot_overview and list all stale/idle workspaces across all hosts in a clean Markdown table so I can decide which ones to archive.",
-    },
-    {
-      label: t("chipWorkers"),
-      icon: "Rocket",
-      prompt:
-        "Inspect my hosts and projects with personal_bot_overview first, then ask me which project/workspace and task you should dispatch a worker agent to.",
-    },
-  ];
 
   const inputWebReset =
     Platform.OS === "web"
@@ -523,73 +755,9 @@ export function BotChatView({
         } as Record<string, unknown>)
       : null;
 
-  // Desktop/Web: native-style floating 2-column popover anchored directly above the composer pill (zero layout shift!)
-  // Compact/Mobile: native Paseo bottom sheet Modal filling 100% height with zero dead space
   const useFloatingPopover = Platform.OS === "web" && !compact;
 
-  const pickerModals = !useFloatingPopover ? (
-    <>
-      <Modal
-        title={t("modelModalTitle")}
-        icon={<Icon name="Sparkles" size={16} color={theme.colors.accent} />}
-        open={openMenu === "model"}
-        onOpenChange={(open) => {
-          if (!open) setOpenMenu("none");
-        }}
-      >
-        <Modal.Content
-          scrollable={false}
-          style={{ flex: 1, padding: 0 }}
-          contentContainerStyle={{ flex: 1, padding: 0, gap: 0 }}
-        >
-          <ModelPickerPanel
-            theme={theme}
-            hostId={botHostId}
-            loading={hostModels.loading}
-            choices={hostModels.choices}
-            providers={hostModels.providers}
-            currentSpec={currentModelSpec}
-            compact={compact}
-            variant="modal"
-            onClose={() => setOpenMenu("none")}
-            onSelect={(choice) => {
-              setOpenMenu("none");
-              onSelectModel(choice);
-            }}
-          />
-        </Modal.Content>
-      </Modal>
-
-      <Modal
-        title={t("thinkingModalTitle")}
-        icon={<Icon name="Sparkles" size={16} color={theme.colors.accent} />}
-        open={openMenu === "thinking" && thinkingOptions.length > 0}
-        onOpenChange={(open) => {
-          if (!open) setOpenMenu("none");
-        }}
-      >
-        <Modal.Content
-          scrollable={false}
-          style={{ padding: 0 }}
-          contentContainerStyle={{ padding: 0, gap: 0 }}
-        >
-          <ThinkingPickerPanel
-            theme={theme}
-            options={thinkingOptions}
-            currentId={currentThinkingId}
-            variant="modal"
-            onClose={() => setOpenMenu("none")}
-            onSelect={(opt) => {
-              setOpenMenu("none");
-              onSelectThinking(opt);
-            }}
-          />
-        </Modal.Content>
-      </Modal>
-    </>
-  ) : null;
-
-  const composer = (
+  return (
     <View style={{ width: "100%", position: "relative", zIndex: 30 }}>
       {useFloatingPopover && openMenu !== "none" ? (
         <Pressable
@@ -660,6 +828,68 @@ export function BotChatView({
         </View>
       ) : null}
 
+      {!useFloatingPopover ? (
+        <>
+          <Modal
+            title={t("modelModalTitle")}
+            icon={<Icon name="Sparkles" size={16} color={theme.colors.accent} />}
+            open={openMenu === "model"}
+            onOpenChange={(open) => {
+              if (!open) setOpenMenu("none");
+            }}
+          >
+            <Modal.Content
+              scrollable={false}
+              style={{ flex: 1, padding: 0 }}
+              contentContainerStyle={{ flex: 1, padding: 0, gap: 0 }}
+            >
+              <ModelPickerPanel
+                theme={theme}
+                hostId={botHostId}
+                loading={hostModels.loading}
+                choices={hostModels.choices}
+                providers={hostModels.providers}
+                currentSpec={currentModelSpec}
+                compact={compact}
+                variant="modal"
+                onClose={() => setOpenMenu("none")}
+                onSelect={(choice) => {
+                  setOpenMenu("none");
+                  onSelectModel(choice);
+                }}
+              />
+            </Modal.Content>
+          </Modal>
+
+          <Modal
+            title={t("thinkingModalTitle")}
+            icon={<Icon name="Sparkles" size={16} color={theme.colors.accent} />}
+            open={openMenu === "thinking" && thinkingOptions.length > 0}
+            onOpenChange={(open) => {
+              if (!open) setOpenMenu("none");
+            }}
+          >
+            <Modal.Content
+              scrollable={false}
+              style={{ padding: 0 }}
+              contentContainerStyle={{ padding: 0, gap: 0 }}
+            >
+              <ThinkingPickerPanel
+                theme={theme}
+                options={thinkingOptions}
+                currentId={currentThinkingId}
+                variant="modal"
+                onClose={() => setOpenMenu("none")}
+                onSelect={(opt) => {
+                  setOpenMenu("none");
+                  onSelectThinking(opt);
+                }}
+              />
+            </Modal.Content>
+          </Modal>
+        </>
+      ) : null}
+
       <View
         testID="personal-bot-composer-card"
         {...(Platform.OS === "web"
@@ -684,7 +914,7 @@ export function BotChatView({
       >
         <TextInput
           value={prompt}
-          onChangeText={onChangePrompt}
+          onChangeText={setPrompt}
           onFocus={() => setComposerFocused(true)}
           onBlur={() => setComposerFocused(false)}
           onKeyPress={handleKeyPress as never}
@@ -718,7 +948,6 @@ export function BotChatView({
             gap: 8,
           }}
         >
-          {/* Left native-style glass pills: Provider/Model + Thinking effort */}
           <View
             style={{
               flexDirection: "row",
@@ -730,6 +959,7 @@ export function BotChatView({
             }}
           >
             <Pressable
+              testID="combined-model-selector"
               disabled={busy}
               onPress={() => setOpenMenu((m) => (m === "model" ? "none" : "model"))}
               style={({ pressed }) => ({
@@ -750,12 +980,14 @@ export function BotChatView({
               })}
             >
               {activeProvider && ProviderIcon ? (
-                <ProviderIcon
-                  provider={activeProvider}
-                  hostId={botHostId}
-                  size={13}
-                  color={theme.colors.foreground}
-                />
+                <View style={{ width: 14, height: 14, flexShrink: 0, alignItems: "center", justifyContent: "center" }}>
+                  <ProviderIcon
+                    provider={activeProvider}
+                    hostId={botHostId}
+                    size={13}
+                    color={theme.colors.foreground}
+                  />
+                </View>
               ) : null}
               <Text
                 style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}
@@ -768,6 +1000,7 @@ export function BotChatView({
 
             {thinkingOptions.length > 0 ? (
               <Pressable
+                testID="agent-thinking-selector"
                 disabled={busy}
                 onPress={() =>
                   setOpenMenu((m) => (m === "thinking" ? "none" : "thinking"))
@@ -803,7 +1036,7 @@ export function BotChatView({
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             {isRunning ? (
               <Pressable
-                onPress={() => void chat.stop()}
+                onPress={onStop}
                 {...(Platform.OS === "web"
                   ? ({ dataSet: { opStopCircle: "1" } } as Record<string, unknown>)
                   : {})}
@@ -822,7 +1055,7 @@ export function BotChatView({
             ) : (
               <Pressable
                 disabled={busy || prompt.trim().length === 0}
-                onPress={() => onSend()}
+                onPress={submit}
                 style={({ pressed }) => ({
                   width: 30,
                   height: 30,
@@ -852,8 +1085,174 @@ export function BotChatView({
       </View>
     </View>
   );
+});
 
-  // Clean Alma-style centered welcome state when conversation has no messages yet
+export function BotChatView({
+  theme,
+  compact,
+  botName,
+  botHostId,
+  activeBotAgentId,
+  configuredProvider,
+  configuredThinkingOptionId,
+  pendingUserText,
+  hosts,
+  dispatchedWorkers,
+  chat,
+  busy,
+  onSend,
+  onSelectModel,
+  onSelectThinking,
+  onOpenWorker,
+}: BotChatViewProps) {
+  const { t } = useTranslation(messages);
+  const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
+  const isNearBottomRef = useRef(true);
+  const initialSnappedAgentRef = useRef<string | null>(null);
+  const hostModels = useHostModels(botHostId);
+
+  const isRunning =
+    chat.agent?.status === "running" || chat.agent?.status === "initializing";
+  const pendingPermissions = chat.agent?.pendingPermissions ?? [];
+  const hasMessages =
+    chat.entries.length > 0 ||
+    Boolean(pendingUserText) ||
+    isRunning ||
+    pendingPermissions.length > 0;
+
+  const blocks = useMemo(() => groupTimelineEntries(chat.entries), [chat.entries]);
+
+  const activeProvider =
+    chat.agent?.provider ||
+    (configuredProvider.includes("/")
+      ? configuredProvider.slice(0, configuredProvider.indexOf("/"))
+      : configuredProvider) ||
+    "";
+  const activeModelId =
+    chat.agent?.model ||
+    (configuredProvider.includes("/")
+      ? configuredProvider.slice(configuredProvider.indexOf("/") + 1)
+      : "");
+  const currentModelSpec = activeModelId
+    ? `${activeProvider}/${activeModelId}`
+    : activeProvider;
+
+  const matchedModelChoice = useMemo(
+    () =>
+      hostModels.choices.find(
+        (c) =>
+          c.fullSpec === currentModelSpec ||
+          (c.provider === activeProvider && c.modelId === activeModelId),
+      ) ?? null,
+    [activeModelId, activeProvider, currentModelSpec, hostModels.choices],
+  );
+
+  const rawModelLabel =
+    matchedModelChoice?.label || formatShortModelLabel(activeProvider, activeModelId || null);
+  const currentModelLabel = rawModelLabel.includes(" · ")
+    ? rawModelLabel.slice(0, rawModelLabel.indexOf(" · ")).trim()
+    : rawModelLabel;
+
+  const thinkingOptions = matchedModelChoice?.thinkingOptions ?? [];
+  const currentThinkingId =
+    chat.agent?.thinkingOptionId ||
+    configuredThinkingOptionId ||
+    matchedModelChoice?.defaultThinkingOptionId ||
+    thinkingOptions.find((o) => o.isDefault)?.id ||
+    "";
+  const currentThinkingLabel =
+    thinkingOptions.find((o) => o.id === currentThinkingId)?.label ||
+    currentThinkingId ||
+    t("defaultThinkingLabel");
+
+  // Reset sticky-bottom snap flag only when switching to a different bot thread
+  useEffect(() => {
+    if (initialSnappedAgentRef.current !== activeBotAgentId) {
+      initialSnappedAgentRef.current = null;
+      isNearBottomRef.current = true;
+    }
+  }, [activeBotAgentId]);
+
+  const handleScroll = useCallback(
+    (event: {
+      nativeEvent?: {
+        contentOffset?: { y: number };
+        contentSize?: { height: number };
+        layoutMeasurement?: { height: number };
+      };
+    }) => {
+      const ne = event.nativeEvent;
+      if (!ne?.contentOffset || !ne.contentSize || !ne.layoutMeasurement) return;
+      const distFromBottom =
+        ne.contentSize.height - (ne.contentOffset.y + ne.layoutMeasurement.height);
+      isNearBottomRef.current = distFromBottom < 96;
+    },
+    [],
+  );
+
+  // Instant non-animated snap to bottom on initial load & live streaming (zero top-to-bottom sweep!)
+  const handleContentSizeChange = useCallback(() => {
+    if (!hasMessages) return;
+    if (initialSnappedAgentRef.current !== activeBotAgentId) {
+      initialSnappedAgentRef.current = activeBotAgentId;
+      scrollRef.current?.scrollToEnd?.({ animated: false });
+      return;
+    }
+    if (isNearBottomRef.current) {
+      scrollRef.current?.scrollToEnd?.({ animated: false });
+    }
+  }, [activeBotAgentId, hasMessages]);
+
+  const handleStop = useCallback(() => {
+    void chat.stop();
+  }, [chat]);
+
+  const starters = useMemo(
+    () => [
+      {
+        label: t("chipOverview"),
+        icon: "Globe",
+        prompt:
+          "Call personal_bot_overview and give me a crisp Markdown overview grouped by host covering all active workspaces, running workers, and pending approvals.",
+      },
+      {
+        label: t("chipCleanup"),
+        icon: "Trash2",
+        prompt:
+          "Call personal_bot_overview and list all stale/idle workspaces across all hosts in a clean Markdown table so I can decide which ones to archive.",
+      },
+      {
+        label: t("chipWorkers"),
+        icon: "Rocket",
+        prompt:
+          "Inspect my hosts and projects with personal_bot_overview first, then ask me which project/workspace and task you should dispatch a worker agent to.",
+      },
+    ],
+    [t],
+  );
+
+  const composerElement = (
+    <BotComposer
+      theme={theme}
+      compact={compact}
+      botHostId={botHostId}
+      hasMessages={hasMessages}
+      isRunning={isRunning}
+      busy={busy}
+      activeProvider={activeProvider}
+      currentModelSpec={currentModelSpec}
+      currentModelLabel={currentModelLabel}
+      currentThinkingId={currentThinkingId}
+      currentThinkingLabel={currentThinkingLabel}
+      thinkingOptions={thinkingOptions}
+      hostModels={hostModels}
+      onSend={onSend}
+      onStop={handleStop}
+      onSelectModel={onSelectModel}
+      onSelectThinking={onSelectThinking}
+    />
+  );
+
   if (!hasMessages) {
     return (
       <KeyboardAvoidingView
@@ -911,7 +1310,7 @@ export function BotChatView({
             </View>
           </View>
 
-          {composer}
+          {composerElement}
 
           <View
             style={{
@@ -1002,12 +1401,10 @@ export function BotChatView({
             </View>
           ) : null}
         </View>
-        {pickerModals}
       </KeyboardAvoidingView>
     );
   }
 
-  // Full-height native-aligned Workspace chat canvas with pinned bottom composer
   return (
     <KeyboardAvoidingView
       behavior={Platform.OS === "ios" ? "padding" : undefined}
@@ -1016,6 +1413,9 @@ export function BotChatView({
       <ScrollView
         ref={scrollRef as never}
         keyboardShouldPersistTaps="handled"
+        scrollEventThrottle={120}
+        onScroll={handleScroll as never}
+        onContentSizeChange={handleContentSizeChange}
         style={{ flex: 1 }}
         contentContainerStyle={{
           paddingHorizontal: compact ? 14 : 28,
@@ -1025,9 +1425,58 @@ export function BotChatView({
         }}
       >
         <View style={{ width: "100%", maxWidth: 760, gap: 12 }}>
-          {chat.entries.map((entry, idx) =>
-            renderEntry(entry, idx, theme, botHostId, t, onOpenWorker),
-          )}
+          {blocks.map((block) => {
+            if (block.kind === "user") {
+              return (
+                <UserMessageBlock
+                  key={block.key}
+                  text={block.text}
+                  theme={theme}
+                  t={t}
+                />
+              );
+            }
+            if (block.kind === "assistant") {
+              return (
+                <AssistantMessageBlock
+                  key={block.key}
+                  text={block.text}
+                  theme={theme}
+                />
+              );
+            }
+            if (block.kind === "reasoning") {
+              return (
+                <PrismReasoningBlock
+                  key={block.key}
+                  text={block.text}
+                  isStreaming={isRunning && block.isLast}
+                  theme={theme}
+                  t={t}
+                />
+              );
+            }
+            if (block.kind === "tool_group") {
+              return (
+                <PrismToolGroupBlock
+                  key={block.key}
+                  items={block.items}
+                  theme={theme}
+                  t={t}
+                />
+              );
+            }
+            return (
+              <LiveDispatchCardBlock
+                key={block.key}
+                data={block.data}
+                botHostId={botHostId}
+                theme={theme}
+                t={t}
+                onOpenWorker={onOpenWorker}
+              />
+            );
+          })}
 
           {pendingUserText &&
           !chat.entries.some(
@@ -1061,16 +1510,15 @@ export function BotChatView({
           ) : null}
 
           {isRunning || pendingUserText ? (
-            <View style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingTop: 2 }}>
-              <View
-                style={{
-                  width: 7,
-                  height: 7,
-                  borderRadius: 999,
-                  backgroundColor: theme.colors.accent,
-                }}
-              />
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
+            <View
+              testID="op-thinking-streaming"
+              style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingTop: 2 }}
+            >
+              <Icon name="Sparkles" size={12.5} color={theme.colors.accent} />
+              <Text
+                testID="op-thinking-line"
+                style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}
+              >
                 {t("thinkingLabel")}
               </Text>
             </View>
@@ -1149,9 +1597,8 @@ export function BotChatView({
           overflow: "visible",
         }}
       >
-        <View style={{ width: "100%", maxWidth: 760 }}>{composer}</View>
+        <View style={{ width: "100%", maxWidth: 760 }}>{composerElement}</View>
       </View>
-      {pickerModals}
     </KeyboardAvoidingView>
   );
 }

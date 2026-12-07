@@ -64,6 +64,10 @@ function formatAge(iso: string | null): string {
   return `${Math.floor(hours / 24)}d`;
 }
 
+// Module-level warm cache so switching back into Personal Bot never flashes empty or re-scrolls from top
+const hubStateCache = new Map<string, HubData>();
+const selectedBotCache = new Map<string, string>();
+
 export function PersonalBotHubScreen({
   theme,
   host,
@@ -87,11 +91,14 @@ export function PersonalBotHubScreen({
 
   const [tab, setTab] = useState<HubTab>("chat");
   const [selectedHostId, setSelectedHostId] = useState<string>("all");
-  const [selectedBotAgentId, setSelectedBotAgentId] = useState<string | null>(null);
+  const [selectedBotAgentId, setSelectedBotAgentId] = useState<string | null>(
+    () => selectedBotCache.get(host.id) ?? null,
+  );
   const [busy, setBusy] = useState(false);
-  const [prompt, setPrompt] = useState("");
   const [pendingUserText, setPendingUserText] = useState<string | null>(null);
-  const [data, setData] = useState<HubData | null>(null);
+  const [data, setData] = useState<HubData | null>(
+    () => hubStateCache.get(host.id) ?? null,
+  );
 
   const appHostsSig = useMemo(
     () => appHosts.map((h) => `${h.serverId}:${h.label}:${h.status}`).join("|"),
@@ -110,17 +117,23 @@ export function PersonalBotHubScreen({
         }).catch(() => undefined);
       }
       const res = await fetchHub({});
-      setData({
+      const nextHub: HubData = {
         bot: res.bot,
         botChats: res.botChats,
         hosts: res.hosts,
         summary: res.summary,
         dispatchedWorkers: res.dispatchedWorkers,
         workspaces: res.workspaces,
-      });
+      };
+      hubStateCache.set(host.id, nextHub);
+      setData(nextHub);
       setSelectedBotAgentId((prev) => {
-        if (prev && res.botChats.some((c) => c.agentId === prev)) return prev;
-        return res.bot?.agentId ?? res.botChats[0]?.agentId ?? null;
+        const chosen =
+          prev && res.botChats.some((c) => c.agentId === prev)
+            ? prev
+            : res.bot?.agentId ?? res.botChats[0]?.agentId ?? null;
+        if (chosen) selectedBotCache.set(host.id, chosen);
+        return chosen;
       });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -299,11 +312,10 @@ export function PersonalBotHubScreen({
   );
 
   const handleSendPrompt = useCallback(
-    async (textOverride?: string) => {
-      const text = (textOverride ?? prompt).trim();
+    async (rawText: string) => {
+      const text = rawText.trim();
       if (!text) return;
       setBusy(true);
-      if (!textOverride) setPrompt("");
       setPendingUserText(text);
       setTab("chat");
       try {
@@ -316,6 +328,7 @@ export function PersonalBotHubScreen({
           toast.error(res.error ?? "Failed to send prompt");
           return;
         }
+        selectedBotCache.set(host.id, res.agentId);
         setSelectedBotAgentId(res.agentId);
         await loadHub();
         await chat.refresh();
@@ -326,7 +339,7 @@ export function PersonalBotHubScreen({
         setBusy(false);
       }
     },
-    [activeBotAgentId, chat, loadHub, prompt, sendToBot, toast],
+    [activeBotAgentId, chat, host.id, loadHub, sendToBot, toast],
   );
 
   const handleArchiveWorkspace = useCallback(
@@ -483,6 +496,7 @@ export function PersonalBotHubScreen({
           compact={layout.compact}
           botName={botName}
           botHostId={host.id}
+          activeBotAgentId={activeBotAgentId}
           configuredProvider={
             settingsState.status === "ready" ? settingsState.values.provider : ""
           }
@@ -493,10 +507,8 @@ export function PersonalBotHubScreen({
           hosts={hosts}
           dispatchedWorkers={data?.dispatchedWorkers ?? []}
           chat={chat}
-          prompt={prompt}
           busy={busy}
-          onChangePrompt={setPrompt}
-          onSend={(override) => void handleSendPrompt(override)}
+          onSend={(text) => void handleSendPrompt(text)}
           onSelectModel={(choice) => void handleSelectModel(choice)}
           onSelectThinking={(choice) => void handleSelectThinking(choice)}
           onOpenWorker={openWorkerPreservingSidebar}

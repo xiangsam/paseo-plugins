@@ -273,7 +273,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(hostBridgeSub, async (_input, { paseo, push, signal }) => {
     scheduler.attachPaseo(paseo);
-    workerMonitor.attachPaseo(paseo);
+    workerMonitor.onBridgeConnected(paseo);
     await bridge.addSubscriber(push, signal);
   });
 
@@ -284,6 +284,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(getHubStateRpc, async (_input, { paseo }) => {
     scheduler.attachPaseo(paseo);
+    workerMonitor.attachPaseo(paseo);
     const settings = await readSettings();
     return buildMultiHostHubState(paseo, bridge, settings);
   });

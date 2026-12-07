@@ -5,6 +5,7 @@ import {
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
 import type { DispatchCardData, DispatchCardStatus } from "../shared/contracts";
+import { useLiveWorkerStatus } from "./live-worker-status";
 import { messages } from "./translations";
 
 export function formatStatusLabel(
@@ -48,11 +49,17 @@ export function resolveStatusColor(
 export function DispatchCard({
   item,
   theme,
+  host,
 }: PluginTimelineItemProps<DispatchCardData>) {
   const { t } = useTranslation(messages);
   const data = item.data;
-  const statusColor = resolveStatusColor(data.status, theme.colors);
-  const statusText = formatStatusLabel(data.status, t);
+  const effectiveStatus = useLiveWorkerStatus(
+    data.hostId || host.id,
+    data.agentId,
+    data.status,
+  );
+  const statusColor = resolveStatusColor(effectiveStatus, theme.colors);
+  const statusText = formatStatusLabel(effectiveStatus, t);
 
   return (
     <View

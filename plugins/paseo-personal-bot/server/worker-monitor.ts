@@ -1,3 +1,7 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import type { DispatchCardStatus, PersonalBotSettings } from "../shared/contracts";
 import { appendDispatchCard, inspectWorkerAcrossHosts } from "./bot-manager";
@@ -5,6 +9,14 @@ import type { CommanderWaker } from "./commander-wake";
 import type { MultiHostBridge } from "./host-bridge";
 
 type PaseoApi = PluginHandlerContext["paseo"];
+
+const TRACKED_WORKERS_PATH = path.join(
+  os.homedir(),
+  ".paseo",
+  "personal-bot",
+  "tracked-workers.json",
+);
+const TRACK_EXPIRE_MS = 12 * 3_600_000;
 
 export interface TrackedRemoteWorker {
   hostId: string;
@@ -23,13 +35,18 @@ export interface TrackedRemoteWorker {
 /**
  * Watches workers dispatched to remote hosts (where this plugin is NOT installed)
  * and proactively reports completions, failures, and permission waits back into
- * Personal Bot's timeline + Paseo notifications.
+ * Personal Bot's timeline + Paseo notifications + CommanderWaker.
+ *
+ * Persists tracked workers to ~/.paseo/personal-bot/tracked-workers.json so
+ * plugin reloads or daemon restarts never drop active remote workers.
  */
 export class RemoteWorkerMonitor {
   private tracked = new Map<string, TrackedRemoteWorker>();
   private livePaseo: PaseoApi | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private polling = false;
+  private loadedFromDisk = false;
 
   constructor(
     private readonly readSettings: () => Promise<PersonalBotSettings>,
@@ -38,11 +55,84 @@ export class RemoteWorkerMonitor {
     private readonly waker: CommanderWaker,
   ) {}
 
-  attachPaseo(paseo: PaseoApi): void {
-    this.livePaseo = paseo;
+  private async ensureLoaded(): Promise<void> {
+    if (this.loadedFromDisk) return;
+    this.loadedFromDisk = true;
+    try {
+      const raw = await fs.readFile(TRACKED_WORKERS_PATH, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      if (!Array.isArray(parsed)) return;
+      const now = Date.now();
+      for (const item of parsed) {
+        if (!item || typeof item !== "object") continue;
+        const entry = item as Partial<TrackedRemoteWorker>;
+        if (!entry.hostId || !entry.agentId || !entry.botAgentId) continue;
+        if (entry.startedAt && now - entry.startedAt > TRACK_EXPIRE_MS) continue;
+        const key = `${entry.hostId}:${entry.agentId}`;
+        if (!this.tracked.has(key)) {
+          this.tracked.set(key, {
+            hostId: entry.hostId,
+            hostLabel: entry.hostLabel || entry.hostId,
+            workspaceId: entry.workspaceId || "",
+            workspaceName: entry.workspaceName || entry.workspaceId || "workspace",
+            agentId: entry.agentId,
+            botAgentId: entry.botAgentId,
+            taskTitle: entry.taskTitle || `Task ${entry.agentId.slice(0, 7)}`,
+            provider: entry.provider || "",
+            lastStatus: entry.lastStatus || "running",
+            lastPermissionCount: entry.lastPermissionCount ?? 0,
+            startedAt: entry.startedAt || now,
+          });
+        }
+      }
+      this.ensureTimer();
+    } catch {
+      // No persisted tracked workers yet
+    }
   }
 
-  track(worker: Omit<TrackedRemoteWorker, "lastStatus" | "lastPermissionCount" | "startedAt">): void {
+  private async persist(): Promise<void> {
+    try {
+      await fs.mkdir(path.dirname(TRACKED_WORKERS_PATH), { recursive: true });
+      const data = JSON.stringify([...this.tracked.values()], null, 2);
+      const tmp = `${TRACKED_WORKERS_PATH}.${crypto.randomUUID()}.tmp`;
+      await fs.writeFile(tmp, data, "utf8");
+      await fs.rename(tmp, TRACKED_WORKERS_PATH);
+    } catch {
+      // Best-effort persistence
+    }
+  }
+
+  attachPaseo(paseo: PaseoApi): void {
+    this.livePaseo = paseo;
+    void this.ensureLoaded().then(() => {
+      if (this.tracked.size > 0) {
+        this.ensureTimer();
+      }
+    });
+  }
+
+  /**
+   * Called whenever a client host-bridge subscribes/reconnects so any remote worker
+   * that completed while the bridge or plugin was restarting gets reconciled right away.
+   */
+  onBridgeConnected(paseo: PaseoApi): void {
+    this.attachPaseo(paseo);
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      void this.ensureLoaded().then(() => {
+        if (this.tracked.size > 0) {
+          this.ensureTimer();
+          void this.poll();
+        }
+      });
+    }, 650);
+  }
+
+  track(
+    worker: Omit<TrackedRemoteWorker, "lastStatus" | "lastPermissionCount" | "startedAt">,
+  ): void {
     const key = `${worker.hostId}:${worker.agentId}`;
     this.tracked.set(key, {
       ...worker,
@@ -51,6 +141,7 @@ export class RemoteWorkerMonitor {
       startedAt: Date.now(),
     });
     this.ensureTimer();
+    void this.persist();
   }
 
   private ensureTimer(): void {
@@ -68,16 +159,18 @@ export class RemoteWorkerMonitor {
   }
 
   private async poll(): Promise<void> {
+    await this.ensureLoaded();
     if (this.polling || !this.livePaseo || this.tracked.size === 0) return;
     this.polling = true;
+    let mutated = false;
     try {
       const settings = await this.readSettings();
       const now = Date.now();
 
       for (const [key, entry] of [...this.tracked.entries()]) {
-        // Expire stale trackers after 6 hours
-        if (now - entry.startedAt > 6 * 3_600_000) {
+        if (now - entry.startedAt > TRACK_EXPIRE_MS) {
           this.tracked.delete(key);
+          mutated = true;
           continue;
         }
 
@@ -99,13 +192,17 @@ export class RemoteWorkerMonitor {
 
         const latestAssistant = [...recentMessages]
           .reverse()
-          .find((m) => m.type === "assistant_message" && typeof m.text === "string" && m.text.trim())
+          .find(
+            (m) =>
+              m.type === "assistant_message" && typeof m.text === "string" && m.text.trim(),
+          )
           ?.text?.trim();
         const summary = latestAssistant ? latestAssistant.slice(0, 260) : undefined;
         const wakeSummary = latestAssistant ? latestAssistant.slice(0, 700) : undefined;
 
         const nextStatus: DispatchCardStatus =
-          pendingPermissions > 0 || (requiresAttention && attentionReason === "permission")
+          pendingPermissions > 0 ||
+          (requiresAttention && attentionReason === "permission")
             ? "needs_input"
             : rawStatus === "running" || rawStatus === "initializing"
               ? "running"
@@ -114,14 +211,21 @@ export class RemoteWorkerMonitor {
                 : "completed";
 
         const statusChanged = nextStatus !== entry.lastStatus;
-        const permChanged = nextStatus === "needs_input" && pendingPermissions !== entry.lastPermissionCount;
+        const permChanged =
+          nextStatus === "needs_input" &&
+          pendingPermissions !== entry.lastPermissionCount;
 
         if (!statusChanged && !permChanged) continue;
 
         entry.lastStatus = nextStatus;
         entry.lastPermissionCount = pendingPermissions;
+        mutated = true;
 
-        if (nextStatus === "completed" || nextStatus === "failed" || nextStatus === "needs_input") {
+        if (
+          nextStatus === "completed" ||
+          nextStatus === "failed" ||
+          nextStatus === "needs_input"
+        ) {
           if (settings.autoReportWorkers) {
             await appendDispatchCard(this.livePaseo, entry.botAgentId, {
               taskTitle: entry.taskTitle,
@@ -180,6 +284,7 @@ export class RemoteWorkerMonitor {
 
           if (nextStatus === "completed" || nextStatus === "failed") {
             this.tracked.delete(key);
+            mutated = true;
           }
         }
       }
@@ -187,6 +292,9 @@ export class RemoteWorkerMonitor {
       // Best-effort monitor
     } finally {
       this.polling = false;
+      if (mutated) {
+        void this.persist();
+      }
       this.stopTimerIfEmpty();
     }
   }
@@ -195,6 +303,10 @@ export class RemoteWorkerMonitor {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
     }
     this.tracked.clear();
     this.livePaseo = null;
