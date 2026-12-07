@@ -165,3 +165,41 @@ export function subscribeWebImeComposition(callbacks: {
     doc.removeEventListener?.("compositionend", onEnd, true);
   };
 }
+
+const BUTTERFLY_STYLE_ID = "paseo-personal-bot-butterfly-style";
+
+/**
+ * Ensures the GPU-composited Paseo butterfly wing-flutter keyframes exist on Web
+ * even if the user hasn't installed paseo-obsidian-prism.
+ */
+export function ensureWebButterflyStyles(): void {
+  if (Platform.OS !== "web") return;
+  const doc = (globalThis as {
+    document?: {
+      getElementById?: (id: string) => unknown;
+      createElement?: (tag: string) => { id: string; textContent: string };
+      head?: { appendChild?: (node: unknown) => void };
+    };
+  }).document;
+  if (!doc?.createElement || !doc?.head?.appendChild) return;
+  if (doc.getElementById?.(BUTTERFLY_STYLE_ID)) return;
+  const style = doc.createElement("style");
+  style.id = BUTTERFLY_STYLE_ID;
+  style.textContent = `
+@keyframes pb-butterfly-flutter {
+  0%, 100% { transform: perspective(64px) rotateY(0deg) rotateZ(0deg) scaleX(1) scaleY(1) translateY(0px); }
+  22% { transform: perspective(64px) rotateY(46deg) rotateZ(-6deg) scaleX(0.76) scaleY(1.06) translateY(-1.1px); }
+  42% { transform: perspective(64px) rotateY(8deg) rotateZ(2deg) scaleX(0.96) scaleY(0.98) translateY(0.2px); }
+  64% { transform: perspective(64px) rotateY(54deg) rotateZ(-8deg) scaleX(0.70) scaleY(1.08) translateY(-1.5px); }
+  84% { transform: perspective(64px) rotateY(12deg) rotateZ(1deg) scaleX(0.95) scaleY(0.99) translateY(-0.2px); }
+}
+@media (prefers-reduced-motion: no-preference) {
+  [data-testid="op-butterfly-flap"] {
+    transform-origin: 48% 58%;
+    will-change: transform;
+    animation: pb-butterfly-flutter 1.35s ease-in-out infinite;
+  }
+}
+`;
+  doc.head.appendChild(style);
+}
