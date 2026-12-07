@@ -21,7 +21,6 @@ import {
   sendToBotRpc,
 } from "../shared/contracts";
 import { BotChatView } from "./bot-chat-view";
-import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
 import { RoutinesTab } from "./routines-tab";
 import { messages } from "./translations";
 import { useBotChat } from "./use-bot-chat";
@@ -87,7 +86,6 @@ export function PersonalBotHubScreen({
   const [tab, setTab] = useState<HubTab>("chat");
   const [selectedHostId, setSelectedHostId] = useState<string>("all");
   const [selectedBotAgentId, setSelectedBotAgentId] = useState<string | null>(null);
-  const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [data, setData] = useState<HubData | null>(null);
@@ -98,7 +96,6 @@ export function PersonalBotHubScreen({
   );
 
   const loadHub = useCallback(async () => {
-    setLoading(true);
     try {
       if (appHosts.length > 0) {
         await registerAppHosts({
@@ -124,8 +121,6 @@ export function PersonalBotHubScreen({
       });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setLoading(false);
     }
   }, [appHosts, fetchHub, registerAppHosts, toast]);
 
@@ -138,12 +133,7 @@ export function PersonalBotHubScreen({
 
   const hosts = data?.hosts ?? [];
   const multiHost = hosts.length > 1;
-
-  const filteredWorkers = useMemo(() => {
-    const list = data?.dispatchedWorkers ?? [];
-    if (selectedHostId === "all") return list;
-    return list.filter((w) => w.hostId === selectedHostId);
-  }, [data?.dispatchedWorkers, selectedHostId]);
+  const threads = data?.botChats ?? [];
 
   const filteredWorkspaces = useMemo(() => {
     const list = data?.workspaces ?? [];
@@ -187,13 +177,9 @@ export function PersonalBotHubScreen({
     };
   }, [data?.summary, filteredWorkspaces, hosts, selectedHostId]);
 
-  // Never pass focusHost: true so opening a worker or workspace preserves the user's multi-host sidebar filter.
-  const openWorkerInPlace = useCallback(
+  const openWorkerPreservingSidebar = useCallback(
     (serverId: string, agentId: string) => {
-      navigation?.openAgent({
-        agentId,
-        serverId,
-      });
+      navigation?.openAgent({ agentId, serverId });
     },
     [navigation],
   );
@@ -216,7 +202,6 @@ export function PersonalBotHubScreen({
     }
   }, [createNewChat, loadHub, toast]);
 
-  // Stays right inside the Personal Bot screen — never navigates away or opens extra tabs.
   const handleSendPrompt = useCallback(
     async (textOverride?: string) => {
       const text = (textOverride ?? prompt).trim();
@@ -265,603 +250,444 @@ export function PersonalBotHubScreen({
     [archiveWorkspace, loadHub, t, toast],
   );
 
-  const routines = [
-    {
-      id: "daily-brief",
-      icon: "Sun",
-      title: t("routineDailyBriefTitle"),
-      desc: t("routineDailyBriefDesc"),
-      prompt:
-        "Call personal_bot_overview and give me a crisp daily briefing grouped by host (local + remote) covering all active workspaces, running agents, items needing attention, and recommended next actions.",
-    },
-    {
-      id: "stale-cleanup",
-      icon: "Trash2",
-      title: t("routineStaleCleanupTitle"),
-      desc: t("routineStaleCleanupDesc"),
-      prompt:
-        "Call personal_bot_overview, inspect all stale/idle workspaces across all hosts, and present a clear list grouped by host of workspaces safe to archive (ask for my confirmation before archiving).",
-    },
-    {
-      id: "monitor-workers",
-      icon: "Activity",
-      title: t("routineMonitorTitle"),
-      desc: t("routineMonitorDesc"),
-      prompt:
-        "Call personal_bot_overview and inspect every running or recently dispatched worker across all hosts using personal_bot_inspect_worker, then summarize each worker's progress.",
-    },
-  ] as const;
+  const dailyBriefPrompt =
+    "Call personal_bot_overview and give me a crisp Markdown daily briefing grouped by host covering all active workspaces, running agents, items needing attention, and recommended next actions.";
 
   return (
-    <ScrollView
-      style={{ flex: 1, backgroundColor: theme.colors.surface0 }}
-      contentContainerStyle={{
-        padding: layout.compact ? 14 : 24,
-        alignItems: "center",
-      }}
-    >
-      <View style={{ width: "100%", maxWidth: 780, gap: 16 }}>
-        {/* Centered commander header & segmented switcher */}
-        <View style={{ alignItems: "center", gap: 10, paddingTop: 2 }}>
-          <View
-            style={{
-              width: 40,
-              height: 40,
-              borderRadius: 999,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface1,
-              alignItems: "center",
-              justifyContent: "center",
-            }}
-          >
-            <Icon name="Sparkles" size={18} color={theme.colors.accent} />
-          </View>
-
-          <View style={{ alignItems: "center", gap: 3 }}>
-            <Text
-              style={{
-                color: theme.colors.foreground,
-                fontSize: 19,
-                fontWeight: "600",
-              }}
-            >
-              {botName}
-            </Text>
-            <Text
-              style={{
-                color: theme.colors.foregroundMuted,
-                fontSize: 12,
-                textAlign: "center",
-              }}
-            >
-              {t("botReadyHint")}
-            </Text>
-          </View>
-
-          {/* Segmented tabs: 对话 / 今日 / 例行任务 */}
-          <View
-            style={{
-              flexDirection: "row",
-              padding: 3,
-              borderRadius: 999,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface1,
-              gap: 4,
-            }}
-          >
-            {(
-              [
-                { id: "chat", label: t("tabChat") },
-                { id: "today", label: t("tabToday") },
-                { id: "routines", label: t("tabRoutines") },
-              ] as const
-            ).map((item) => {
-              const active = tab === item.id;
-              return (
-                <Pressable
-                  key={item.id}
-                  accessibilityRole="tab"
-                  accessibilityState={{ selected: active }}
-                  onPress={() => setTab(item.id)}
-                  style={{
-                    paddingHorizontal: 16,
-                    paddingVertical: 6,
-                    borderRadius: 999,
-                    backgroundColor: active ? theme.colors.surface2 : "transparent",
-                  }}
-                >
-                  <Text
-                    style={{
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                      fontSize: 13,
-                      fontWeight: active ? "600" : "400",
-                    }}
-                  >
-                    {item.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </View>
-
-          {/* Multi-host filter bar */}
-          {multiHost && tab !== "routines" ? (
-            <View
-              style={{
-                flexDirection: "row",
-                flexWrap: "wrap",
-                justifyContent: "center",
-                gap: 6,
-              }}
-            >
+    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+      {/* Slim, calm single-row top bar */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          paddingHorizontal: layout.compact ? 14 : 22,
+          paddingVertical: 10,
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border,
+          gap: 12,
+        }}
+      >
+        {/* Left: Quiet segmented view tabs */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+          {(
+            [
+              { id: "chat", label: t("tabChat") },
+              { id: "today", label: t("tabToday") },
+              { id: "routines", label: t("tabRoutines") },
+            ] as const
+          ).map((item) => {
+            const active = tab === item.id;
+            return (
               <Pressable
-                onPress={() => setSelectedHostId("all")}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 5,
-                  paddingHorizontal: 10,
-                  paddingVertical: 4,
-                  borderRadius: 999,
-                  borderWidth: 1,
-                  borderColor:
-                    selectedHostId === "all" ? theme.colors.accent : theme.colors.border,
-                  backgroundColor:
-                    selectedHostId === "all" ? theme.colors.surface2 : theme.colors.surface1,
-                }}
+                key={item.id}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: active }}
+                onPress={() => setTab(item.id)}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 12,
+                  paddingVertical: 5,
+                  borderRadius: 8,
+                  backgroundColor: active
+                    ? theme.colors.surface2
+                    : pressed
+                      ? theme.colors.surface1
+                      : "transparent",
+                })}
               >
                 <Text
                   style={{
-                    color:
-                      selectedHostId === "all"
-                        ? theme.colors.foreground
-                        : theme.colors.foregroundMuted,
-                    fontSize: 11.5,
-                    fontWeight: selectedHostId === "all" ? "600" : "400",
+                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    fontSize: 13,
+                    fontWeight: active ? "600" : "400",
                   }}
                 >
-                  {t("allHostsFilter")} ({hosts.length})
+                  {item.label}
                 </Text>
               </Pressable>
-              {hosts.map((h) => {
-                const active = selectedHostId === h.serverId;
-                const online = h.status === "online";
+            );
+          })}
+        </View>
+
+        {/* Right: Context actions (compact thread pills + New Chat on Chat tab; refresh on Today) */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          {tab === "chat" && threads.length > 1 ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+              {threads.slice(0, 4).map((thread, idx) => {
+                const active = thread.agentId === activeBotAgentId;
                 return (
                   <Pressable
-                    key={h.serverId}
-                    onPress={() => setSelectedHostId(h.serverId)}
+                    key={thread.agentId}
+                    onPress={() => setSelectedBotAgentId(thread.agentId)}
                     style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 5,
-                      paddingHorizontal: 10,
+                      paddingHorizontal: 8,
                       paddingVertical: 4,
-                      borderRadius: 999,
-                      borderWidth: 1,
-                      borderColor: active ? theme.colors.accent : theme.colors.border,
-                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                      opacity: online ? 1 : 0.6,
+                      borderRadius: 6,
+                      backgroundColor: active ? theme.colors.surface2 : "transparent",
                     }}
                   >
-                    <View
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: 999,
-                        backgroundColor: online
-                          ? theme.colors.statusSuccess
-                          : theme.colors.foregroundMuted,
-                      }}
-                    />
                     <Text
                       style={{
                         color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        fontSize: 11.5,
+                        fontSize: 12,
                         fontWeight: active ? "600" : "400",
                       }}
                     >
-                      {h.label}
+                      #{idx + 1}
                     </Text>
                   </Pressable>
                 );
               })}
             </View>
           ) : null}
+
+          {tab === "chat" ? (
+            <Pressable
+              disabled={busy}
+              onPress={() => void handleNewThread()}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: 10,
+                paddingVertical: 5,
+                borderRadius: 8,
+                backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                opacity: busy ? 0.5 : 1,
+              })}
+            >
+              <Icon name="SquarePen" size={13} color={theme.colors.foregroundMuted} />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
+                {t("newChat")}
+              </Text>
+            </Pressable>
+          ) : (
+            <Pressable
+              onPress={() => void loadHub()}
+              style={({ pressed }) => ({
+                padding: 6,
+                borderRadius: 8,
+                backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+              })}
+            >
+              <Icon name="RefreshCw" size={13} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          )}
         </View>
+      </View>
 
-        {/* Tab 1: 对话 / Full In-Page Embedded Commander Chat + Dispatched Workers */}
-        {tab === "chat" ? (
-          <View style={{ gap: 18 }}>
-            <BotChatView
-              theme={theme}
-              botHostId={host.id}
-              threads={data?.botChats ?? []}
-              activeAgentId={activeBotAgentId}
-              chat={chat}
-              prompt={prompt}
-              busy={busy}
-              onChangePrompt={setPrompt}
-              onSend={() => void handleSendPrompt()}
-              onSelectThread={(id) => setSelectedBotAgentId(id)}
-              onNewThread={() => void handleNewThread()}
-              onOpenWorker={openWorkerInPlace}
-            />
+      {/* Tab 1: Full-height embedded chat */}
+      {tab === "chat" ? (
+        <BotChatView
+          theme={theme}
+          compact={layout.compact}
+          botName={botName}
+          botHostId={host.id}
+          hosts={hosts}
+          dispatchedWorkers={data?.dispatchedWorkers ?? []}
+          chat={chat}
+          prompt={prompt}
+          busy={busy}
+          onChangePrompt={setPrompt}
+          onSend={(override) => void handleSendPrompt(override)}
+          onOpenWorker={openWorkerPreservingSidebar}
+        />
+      ) : null}
 
-            {/* Dispatched Worker Cards across all hosts */}
-            <View style={{ gap: 10 }}>
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                }}
-              >
-                <Text
-                  style={{
-                    color: theme.colors.foregroundMuted,
-                    fontSize: 12,
-                    fontWeight: "600",
-                  }}
-                >
-                  {t("dispatchedSection")}
-                </Text>
-                <Pressable onPress={() => void loadHub()} style={{ padding: 4 }}>
-                  <Icon name="RefreshCw" size={13} color={theme.colors.foregroundMuted} />
-                </Pressable>
-              </View>
-
-              {!loading && filteredWorkers.length === 0 ? (
-                <View
-                  style={{
-                    padding: 16,
-                    borderRadius: 12,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface1,
-                  }}
-                >
-                  <Text
-                    style={{
-                      color: theme.colors.foregroundMuted,
-                      fontSize: 12.5,
-                      lineHeight: 19,
-                    }}
-                  >
-                    {t("noDispatchedWorkers")}
-                  </Text>
-                </View>
-              ) : (
-                filteredWorkers.map((worker) => {
-                  const statusColor = resolveStatusColor(worker.status, theme.colors);
-                  return (
-                    <Pressable
-                      key={`${worker.hostId}:${worker.agentId}`}
-                      onPress={() => openWorkerInPlace(worker.hostId, worker.agentId)}
-                      style={({ pressed }) => ({
-                        borderRadius: 12,
-                        borderWidth: 1,
-                        borderColor: theme.colors.border,
-                        backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-                        padding: 12,
-                        gap: 10,
-                      })}
-                    >
-                      <View
-                        style={{
-                          flexDirection: "row",
-                          alignItems: "center",
-                          justifyContent: "space-between",
-                        }}
-                      >
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                          <Icon name="Sparkles" size={13} color={theme.colors.accent} />
-                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                            {t("cardHeader")}
-                          </Text>
-                          {multiHost ? (
-                            <View
-                              style={{
-                                paddingHorizontal: 6,
-                                paddingVertical: 1,
-                                borderRadius: 999,
-                                backgroundColor: theme.colors.surface2,
-                              }}
-                            >
-                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5 }}>
-                                {worker.hostLabel}
-                              </Text>
-                            </View>
-                          ) : null}
-                        </View>
-                        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                            {formatAge(worker.updatedAt)}
-                          </Text>
-                          <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />
-                        </View>
-                      </View>
-
-                      <Text
-                        style={{
-                          color: theme.colors.foreground,
-                          fontSize: 14,
-                          fontWeight: "600",
-                        }}
-                        numberOfLines={1}
-                      >
-                        {worker.taskTitle}
-                      </Text>
-
-                      <View style={{ flexDirection: "row", gap: 8 }}>
-                        <View
-                          style={{
-                            flex: 1,
-                            borderRadius: 8,
-                            backgroundColor: theme.colors.surface2,
-                            paddingHorizontal: 10,
-                            paddingVertical: 7,
-                            gap: 2,
-                          }}
-                        >
-                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                            {t("workspaceLabel")}
-                          </Text>
-                          <Text
-                            style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500" }}
-                            numberOfLines={1}
-                          >
-                            {worker.workspaceName}
-                          </Text>
-                        </View>
-                        <View
-                          style={{
-                            flex: 1,
-                            borderRadius: 8,
-                            backgroundColor: theme.colors.surface2,
-                            paddingHorizontal: 10,
-                            paddingVertical: 7,
-                            gap: 2,
-                          }}
-                        >
-                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                            {t("statusLabel")}
-                          </Text>
-                          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                            <View
-                              style={{
-                                width: 7,
-                                height: 7,
-                                borderRadius: 999,
-                                backgroundColor: statusColor,
-                              }}
-                            />
-                            <Text
-                              style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500" }}
-                              numberOfLines={1}
-                            >
-                              {formatStatusLabel(worker.status, t)}
-                            </Text>
-                          </View>
-                        </View>
-                      </View>
-                    </Pressable>
-                  );
-                })
-              )}
-            </View>
-          </View>
-        ) : null}
-
-        {/* Tab 2: 今日 / Workspace Lifecycle Dashboard */}
-        {tab === "today" ? (
-          <View style={{ gap: 14 }}>
-            <View style={{ flexDirection: "row", gap: 8 }}>
+      {/* Tab 2: Today / Multi-Host Workspace Lifecycle Dashboard */}
+      {tab === "today" ? (
+        <ScrollView
+          style={{ flex: 1 }}
+          contentContainerStyle={{
+            padding: layout.compact ? 14 : 24,
+            alignItems: "center",
+          }}
+        >
+          <View style={{ width: "100%", maxWidth: 740, gap: 16 }}>
+            {/* Unified 4-metric bar (single clean card, no boxy tile grid) */}
+            <View
+              style={{
+                flexDirection: "row",
+                borderRadius: 12,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                paddingVertical: 12,
+              }}
+            >
               {[
                 { label: t("kpiRunning"), value: filteredSummary.running, color: theme.colors.accent },
                 { label: t("kpiAttention"), value: filteredSummary.attention, color: theme.colors.statusWarning },
-                { label: t("kpiIdle"), value: filteredSummary.idle, color: theme.colors.foregroundMuted },
+                { label: t("kpiIdle"), value: filteredSummary.idle, color: theme.colors.foreground },
                 { label: t("kpiStale"), value: filteredSummary.stale, color: theme.colors.statusDanger },
-              ].map((kpi) => (
+              ].map((kpi, idx) => (
                 <View
                   key={kpi.label}
                   style={{
                     flex: 1,
-                    borderRadius: 10,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface1,
-                    padding: 10,
-                    gap: 4,
+                    paddingHorizontal: 14,
+                    borderLeftWidth: idx > 0 ? 1 : 0,
+                    borderLeftColor: theme.colors.border,
+                    gap: 2,
                   }}
                 >
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
                     {kpi.label}
                   </Text>
-                  <Text style={{ color: kpi.color, fontSize: 18, fontWeight: "600" }}>
+                  <Text style={{ color: kpi.color, fontSize: 20, fontWeight: "600" }}>
                     {kpi.value}
                   </Text>
                 </View>
               ))}
             </View>
 
+            {/* Host filter + Sweep button */}
             <View
               style={{
                 flexDirection: "row",
                 alignItems: "center",
                 justifyContent: "space-between",
+                flexWrap: "wrap",
+                gap: 8,
               }}
             >
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
-                {t("workspacesSection")} ({filteredWorkspaces.length})
-              </Text>
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                <Pressable
-                  disabled={busy}
-                  onPress={() => void handleSendPrompt(routines[0].prompt)}
-                  style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 5,
-                    paddingHorizontal: 10,
-                    paddingVertical: 5,
-                    borderRadius: 999,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-                  })}
-                >
-                  <Icon name="Sparkles" size={12} color={theme.colors.accent} />
-                  <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                    {t("sweepButton")}
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {multiHost ? (
+                  <>
+                    <Pressable
+                      onPress={() => setSelectedHostId("all")}
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 4,
+                        borderRadius: 999,
+                        backgroundColor:
+                          selectedHostId === "all" ? theme.colors.surface2 : "transparent",
+                      }}
+                    >
+                      <Text
+                        style={{
+                          color:
+                            selectedHostId === "all"
+                              ? theme.colors.foreground
+                              : theme.colors.foregroundMuted,
+                          fontSize: 12,
+                          fontWeight: selectedHostId === "all" ? "600" : "400",
+                        }}
+                      >
+                        {t("allHostsFilter")} ({hosts.length})
+                      </Text>
+                    </Pressable>
+                    {hosts.map((h) => {
+                      const active = selectedHostId === h.serverId;
+                      return (
+                        <Pressable
+                          key={h.serverId}
+                          onPress={() => setSelectedHostId(h.serverId)}
+                          style={{
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 5,
+                            paddingHorizontal: 10,
+                            paddingVertical: 4,
+                            borderRadius: 999,
+                            backgroundColor: active ? theme.colors.surface2 : "transparent",
+                          }}
+                        >
+                          <View
+                            style={{
+                              width: 6,
+                              height: 6,
+                              borderRadius: 999,
+                              backgroundColor:
+                                h.status === "online"
+                                  ? theme.colors.statusSuccess
+                                  : theme.colors.foregroundMuted,
+                            }}
+                          />
+                          <Text
+                            style={{
+                              color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                              fontSize: 12,
+                              fontWeight: active ? "600" : "400",
+                            }}
+                          >
+                            {h.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </>
+                ) : (
+                  <Text
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}
+                  >
+                    {t("workspacesSection")} ({filteredWorkspaces.length})
                   </Text>
-                </Pressable>
-                <Pressable onPress={() => void loadHub()} style={{ padding: 4 }}>
-                  <Icon name="RefreshCw" size={13} color={theme.colors.foregroundMuted} />
-                </Pressable>
+                )}
               </View>
+
+              <Pressable
+                disabled={busy}
+                onPress={() => void handleSendPrompt(dailyBriefPrompt)}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: 11,
+                  paddingVertical: 5,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+                })}
+              >
+                <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                  {t("sweepButton")}
+                </Text>
+              </Pressable>
             </View>
 
+            {/* Unified workspace list card with subtle row hairlines */}
             {filteredWorkspaces.length === 0 ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, paddingVertical: 12 }}>
+                {t("noWorkspaces")}
+              </Text>
+            ) : (
               <View
                 style={{
-                  padding: 18,
                   borderRadius: 12,
                   borderWidth: 1,
                   borderColor: theme.colors.border,
                   backgroundColor: theme.colors.surface1,
+                  overflow: "hidden",
                 }}
               >
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-                  {t("noWorkspaces")}
-                </Text>
-              </View>
-            ) : (
-              filteredWorkspaces.map((ws) => (
-                <View
-                  key={`${ws.hostId}:${ws.id}`}
-                  style={{
-                    borderRadius: 12,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface1,
-                    padding: 12,
-                    flexDirection: "row",
-                    alignItems: "center",
-                    justifyContent: "space-between",
-                    gap: 10,
-                  }}
-                >
-                  <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
-                      <Text
-                        style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}
-                        numberOfLines={1}
-                      >
-                        {ws.title}
-                      </Text>
-                      {multiHost ? (
+                {filteredWorkspaces.map((ws, idx) => (
+                  <View
+                    key={`${ws.hostId}:${ws.id}`}
+                    style={{
+                      paddingHorizontal: 14,
+                      paddingVertical: 11,
+                      borderTopWidth: idx > 0 ? 1 : 0,
+                      borderTopColor: theme.colors.border,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                    }}
+                  >
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
                         <View
                           style={{
-                            paddingHorizontal: 6,
-                            paddingVertical: 1.5,
+                            width: 6,
+                            height: 6,
                             borderRadius: 999,
-                            backgroundColor: theme.colors.surface2,
+                            backgroundColor:
+                              ws.attentionCount > 0
+                                ? theme.colors.statusWarning
+                                : ws.runningCount > 0
+                                  ? theme.colors.accent
+                                  : theme.colors.foregroundMuted,
                           }}
+                        />
+                        <Text
+                          style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "500" }}
+                          numberOfLines={1}
                         >
-                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5 }}>
+                          {ws.title}
+                        </Text>
+                        {multiHost ? (
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
                             {ws.hostLabel}
                           </Text>
-                        </View>
-                      ) : null}
-                      {ws.isStale ? (
-                        <View
-                          style={{
-                            paddingHorizontal: 6,
-                            paddingVertical: 1.5,
-                            borderRadius: 999,
-                            backgroundColor: theme.colors.surface2,
-                          }}
-                        >
-                          <Text style={{ color: theme.colors.statusWarning, fontSize: 10.5 }}>
-                            {t("staleBadge")}
+                        ) : null}
+                        {ws.isStale ? (
+                          <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
+                            · {t("staleBadge")}
                           </Text>
-                        </View>
-                      ) : null}
+                        ) : null}
+                      </View>
+                      <Text
+                        style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, paddingLeft: 13 }}
+                        numberOfLines={1}
+                      >
+                        {ws.projectName} · {ws.agentCount} {t("agentsCount")} · {formatAge(ws.lastActivityAt)}
+                      </Text>
                     </View>
-                    <Text
-                      style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}
-                      numberOfLines={1}
-                    >
-                      {ws.projectName} · {ws.agentCount} {t("agentsCount")} · {formatAge(ws.lastActivityAt)}
-                    </Text>
-                  </View>
 
-                  <View style={{ flexDirection: "row", gap: 6 }}>
-                    <Pressable
-                      onPress={() =>
-                        ws.primaryAgentId
-                          ? navigation?.openAgent({
-                              agentId: ws.primaryAgentId,
-                              serverId: ws.hostId,
-                            })
-                          : navigation?.openWorkspace({
-                              workspaceId: ws.id,
-                              serverId: ws.hostId,
-                            })
-                      }
-                      style={({ pressed }) => ({
-                        paddingHorizontal: 10,
-                        paddingVertical: 5,
-                        borderRadius: 999,
-                        borderWidth: 1,
-                        borderColor: theme.colors.border,
-                        backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
-                      })}
-                    >
-                      <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                        {t("openAction")}
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      disabled={busy}
-                      onPress={() => void handleArchiveWorkspace(ws.hostId, ws.id)}
-                      style={({ pressed }) => ({
-                        paddingHorizontal: 10,
-                        paddingVertical: 5,
-                        borderRadius: 999,
-                        borderWidth: 1,
-                        borderColor: theme.colors.border,
-                        backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
-                        opacity: busy ? 0.5 : 1,
-                      })}
-                    >
-                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                        {t("archiveAction")}
-                      </Text>
-                    </Pressable>
+                    <View style={{ flexDirection: "row", gap: 6 }}>
+                      <Pressable
+                        onPress={() =>
+                          ws.primaryAgentId
+                            ? navigation?.openAgent({
+                                agentId: ws.primaryAgentId,
+                                serverId: ws.hostId,
+                              })
+                            : navigation?.openWorkspace({
+                                workspaceId: ws.id,
+                                serverId: ws.hostId,
+                              })
+                        }
+                        style={({ pressed }) => ({
+                          paddingHorizontal: 10,
+                          paddingVertical: 5,
+                          borderRadius: 8,
+                          backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                        })}
+                      >
+                        <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                          {t("openAction")}
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        disabled={busy}
+                        onPress={() => void handleArchiveWorkspace(ws.hostId, ws.id)}
+                        style={({ pressed }) => ({
+                          paddingHorizontal: 10,
+                          paddingVertical: 5,
+                          borderRadius: 8,
+                          backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                          opacity: busy ? 0.5 : 1,
+                        })}
+                      >
+                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                          {t("archiveAction")}
+                        </Text>
+                      </Pressable>
+                    </View>
                   </View>
-                </View>
-              ))
+                ))}
+              </View>
             )}
           </View>
-        ) : null}
+        </ScrollView>
+      ) : null}
 
-        {/* Tab 3: 例行任务 / Scheduled Routines */}
-        {tab === "routines" ? (
-          <RoutinesTab
-            theme={theme}
-            activeBotAgentId={activeBotAgentId}
-            onRoutineStarted={(agentId) => {
-              setSelectedBotAgentId(agentId);
-              setTab("chat");
-              void loadHub();
-              void chat.refresh();
-            }}
-          />
-        ) : null}
-      </View>
-    </ScrollView>
+      {/* Tab 3: Scheduled Routines */}
+      {tab === "routines" ? (
+        <ScrollView
+          style={{ flex: 1 }}
+          contentContainerStyle={{
+            padding: layout.compact ? 14 : 24,
+            alignItems: "center",
+          }}
+        >
+          <View style={{ width: "100%", maxWidth: 740 }}>
+            <RoutinesTab
+              theme={theme}
+              activeBotAgentId={activeBotAgentId}
+              onRoutineStarted={(agentId) => {
+                setSelectedBotAgentId(agentId);
+                setTab("chat");
+                void loadHub();
+                void chat.refresh();
+              }}
+            />
+          </View>
+        </ScrollView>
+      ) : null}
+    </View>
   );
 }

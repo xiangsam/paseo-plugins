@@ -2,34 +2,35 @@ import {
   type PluginScreenProps,
   useTranslation,
 } from "@getpaseo/plugin/client";
-
-type PluginTheme = PluginScreenProps["theme"];
-import { Icon, TextInput } from "@getpaseo/plugin/client/ui";
-import { useCallback, useState } from "react";
+import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
   DispatchCardDataSchema,
   PERSONAL_BOT_CARD_KIND,
-  type BotChatThread,
   type DispatchCardData,
+  type HubHostItem,
+  type HubWorkerItem,
 } from "../shared/contracts";
 import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
 import { MarkdownView } from "./markdown";
 import { messages } from "./translations";
 import type { BotChatEntry, BotChatState } from "./use-bot-chat";
 
+type PluginTheme = PluginScreenProps["theme"];
+
 interface BotChatViewProps {
   theme: PluginTheme;
+  compact: boolean;
+  botName: string;
   botHostId: string;
-  threads: BotChatThread[];
-  activeAgentId: string | null;
+  hosts: HubHostItem[];
+  dispatchedWorkers: HubWorkerItem[];
   chat: BotChatState;
   prompt: string;
   busy: boolean;
   onChangePrompt: (text: string) => void;
-  onSend: () => void;
-  onSelectThread: (agentId: string) => void;
-  onNewThread: () => void;
+  onSend: (overrideText?: string) => void;
   onOpenWorker: (hostId: string, agentId: string) => void;
 }
 
@@ -51,22 +52,20 @@ function renderEntry(
         key={`u-${entry.seqStart}-${index}`}
         style={{
           alignSelf: "flex-end",
-          maxWidth: "85%",
-          borderRadius: 14,
+          maxWidth: "82%",
+          borderRadius: 16,
           borderBottomRightRadius: 4,
           backgroundColor: theme.colors.surface2,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          paddingHorizontal: 13,
-          paddingVertical: 9,
+          paddingHorizontal: 14,
+          paddingVertical: 10,
         }}
       >
         <Text
           selectable
           style={{
             color: theme.colors.foreground,
-            fontSize: 13.5,
-            lineHeight: 20,
+            fontSize: 14,
+            lineHeight: 21,
           }}
         >
           {text}
@@ -95,7 +94,7 @@ function renderEntry(
   if (item.type === "reasoning") {
     const text = "text" in item && typeof item.text === "string" ? item.text.trim() : "";
     if (!text) return null;
-    const firstLine = text.split("\n").filter((l) => l.trim()).pop() ?? text;
+    const lastLine = text.split("\n").filter((l) => l.trim()).pop() ?? text;
     return (
       <View
         key={`r-${entry.seqStart}-${index}`}
@@ -103,20 +102,19 @@ function renderEntry(
           flexDirection: "row",
           alignItems: "center",
           gap: 6,
-          opacity: 0.72,
+          opacity: 0.62,
           paddingVertical: 1,
         }}
       >
-        <Icon name="Sparkles" size={11} color={theme.colors.foregroundMuted} />
         <Text
           numberOfLines={1}
           style={{
             color: theme.colors.foregroundMuted,
-            fontSize: 12,
+            fontSize: 12.5,
             flex: 1,
           }}
         >
-          {firstLine}
+          {lastLine}
         </Text>
       </View>
     );
@@ -139,12 +137,7 @@ function renderEntry(
           flexDirection: "row",
           alignItems: "center",
           gap: 7,
-          paddingHorizontal: 10,
-          paddingVertical: 5,
-          borderRadius: 8,
-          backgroundColor: theme.colors.surface1,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
+          paddingVertical: 2,
           alignSelf: "flex-start",
         }}
       >
@@ -268,24 +261,35 @@ function renderEntry(
 
 export function BotChatView({
   theme,
+  compact,
+  botName,
   botHostId,
-  threads,
-  activeAgentId,
+  hosts,
+  dispatchedWorkers,
   chat,
   prompt,
   busy,
   onChangePrompt,
   onSend,
-  onSelectThread,
-  onNewThread,
   onOpenWorker,
 }: BotChatViewProps) {
   const { t } = useTranslation(messages);
   const [composerFocused, setComposerFocused] = useState(false);
+  const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
 
   const isRunning =
     chat.agent?.status === "running" || chat.agent?.status === "initializing";
   const pendingPermissions = chat.agent?.pendingPermissions ?? [];
+  const hasMessages = chat.entries.length > 0 || isRunning || pendingPermissions.length > 0;
+
+  useEffect(() => {
+    if (chat.entries.length > 0) {
+      const timer = setTimeout(() => {
+        scrollRef.current?.scrollToEnd?.({ animated: true });
+      }, 60);
+      return () => clearTimeout(timer);
+    }
+  }, [chat.entries.length, isRunning]);
 
   const handleKeyPress = useCallback(
     (event: { nativeEvent?: { key?: string; shiftKey?: boolean }; preventDefault?: () => void }) => {
@@ -300,314 +304,436 @@ export function BotChatView({
     [busy, onSend, prompt],
   );
 
-  return (
-    <View style={{ gap: 12 }}>
-      {/* In-page thread switcher bar (no extra tabs in Paseo's tab bar) */}
+  const starters = [
+    {
+      label: t("chipOverview"),
+      icon: "Globe",
+      prompt:
+        "Call personal_bot_overview and give me a crisp Markdown overview grouped by host covering all active workspaces, running workers, and pending approvals.",
+    },
+    {
+      label: t("chipCleanup"),
+      icon: "Trash2",
+      prompt:
+        "Call personal_bot_overview and list all stale/idle workspaces across all hosts in a clean Markdown table so I can decide which ones to archive.",
+    },
+    {
+      label: t("chipWorkers"),
+      icon: "Activity",
+      prompt:
+        "Call personal_bot_overview and inspect every active worker across all hosts with personal_bot_inspect_worker, then report their current status.",
+    },
+  ] as const;
+
+  const composer = (
+    <View
+      testID="personal-bot-composer-card"
+      {...(Platform.OS === "web"
+        ? ({
+            dataSet: {
+              opComposerCard: "1",
+              ...(composerFocused ? { opComposerFocused: "1" } : {}),
+            },
+          } as Record<string, unknown>)
+        : {})}
+      style={{
+        width: "100%",
+        borderRadius: 16,
+        borderWidth: 1,
+        borderColor: composerFocused ? theme.colors.accent : theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        paddingHorizontal: 14,
+        paddingTop: 12,
+        paddingBottom: 10,
+        gap: 8,
+      }}
+    >
+      <TextInput
+        value={prompt}
+        onChangeText={onChangePrompt}
+        onFocus={() => setComposerFocused(true)}
+        onBlur={() => setComposerFocused(false)}
+        onKeyPress={handleKeyPress as never}
+        placeholder={t("quickDispatchPlaceholder")}
+        placeholderTextColor={theme.colors.foregroundMuted}
+        multiline
+        {...(Platform.OS === "web"
+          ? ({
+              dataSet: { composerInput: "1" },
+            } as Record<string, unknown>)
+          : {})}
+        style={[
+          {
+            minHeight: hasMessages ? 44 : 58,
+            maxHeight: 180,
+            color: theme.colors.foreground,
+            fontSize: 14,
+            lineHeight: 20,
+            borderWidth: 0,
+            backgroundColor: "transparent",
+          },
+          Platform.OS === "web"
+            ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as Record<string, unknown>)
+            : null,
+        ]}
+      />
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
           gap: 8,
-          flexWrap: "wrap",
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap", flex: 1 }}>
-          {threads.slice(0, 5).map((thread, idx) => {
-            const active = thread.agentId === activeAgentId;
-            return (
-              <Pressable
-                key={thread.agentId}
-                onPress={() => onSelectThread(thread.agentId)}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 5,
-                  paddingHorizontal: 10,
-                  paddingVertical: 4,
-                  borderRadius: 999,
-                  borderWidth: 1,
-                  borderColor: active ? theme.colors.accent : theme.colors.border,
-                  backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
-                }}
-              >
-                <View
-                  style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: 999,
-                    backgroundColor:
-                      thread.status === "running"
-                        ? theme.colors.accent
-                        : theme.colors.foregroundMuted,
-                  }}
-                />
-                <Text
-                  style={{
-                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                    fontSize: 11.5,
-                    fontWeight: active ? "600" : "400",
-                    maxWidth: 130,
-                  }}
-                  numberOfLines={1}
-                >
-                  {threads.length > 1 ? `#${idx + 1} ${thread.title}` : thread.title}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </View>
-
-        <Pressable
-          disabled={busy}
-          onPress={onNewThread}
-          style={({ pressed }) => ({
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 5,
-            paddingHorizontal: 10,
-            paddingVertical: 5,
-            borderRadius: 999,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-            opacity: busy ? 0.5 : 1,
-          })}
+        <Text
+          style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, opacity: 0.78 }}
+          numberOfLines={1}
         >
-          <Icon name="Plus" size={12} color={theme.colors.foreground} />
-          <Text style={{ color: theme.colors.foreground, fontSize: 11.5, fontWeight: "500" }}>
-            {t("newChat")}
-          </Text>
-        </Pressable>
-      </View>
+          {chat.agent?.model
+            ? `${chat.agent.provider} / ${chat.agent.model}`
+            : chat.agent?.provider ?? ""}
+        </Text>
 
-      {/* Embedded Live Chat Stream */}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+          {isRunning ? (
+            <Pressable
+              onPress={() => void chat.stop()}
+              style={({ pressed }) => ({
+                width: 30,
+                height: 30,
+                borderRadius: 999,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: theme.colors.statusDanger,
+                opacity: pressed ? 0.75 : 0.88,
+              })}
+            >
+              <Icon name="Square" size={11} color="#ffffff" />
+            </Pressable>
+          ) : null}
+
+          <Pressable
+            disabled={busy || prompt.trim().length === 0}
+            onPress={() => onSend()}
+            style={({ pressed }) => ({
+              width: 30,
+              height: 30,
+              borderRadius: 999,
+              alignItems: "center",
+              justifyContent: "center",
+              backgroundColor:
+                prompt.trim().length > 0 ? theme.colors.accent : theme.colors.surface2,
+              opacity: busy ? 0.5 : pressed ? 0.85 : 1,
+            })}
+          >
+            <Icon
+              name="ArrowUp"
+              size={14}
+              color={
+                prompt.trim().length > 0
+                  ? theme.colors.accentForeground
+                  : theme.colors.foregroundMuted
+              }
+            />
+          </Pressable>
+        </View>
+      </View>
+    </View>
+  );
+
+  // Quiet Alma-style centered welcome canvas when the thread is empty (ZERO empty bordered boxes!)
+  if (!hasMessages) {
+    return (
       <View
         style={{
-          borderRadius: 14,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          padding: 14,
-          minHeight: 220,
-          gap: 10,
+          flex: 1,
+          alignItems: "center",
+          justifyContent: "center",
+          paddingHorizontal: compact ? 16 : 28,
+          paddingBottom: 36,
         }}
       >
-        {chat.loading && chat.entries.length === 0 ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>
-            Loading...
-          </Text>
-        ) : chat.entries.length === 0 ? (
-          <Text
-            style={{
-              color: theme.colors.foregroundMuted,
-              fontSize: 13,
-              lineHeight: 20,
-            }}
-          >
-            {t("emptyChatHint")}
-          </Text>
-        ) : (
-          chat.entries.map((entry, idx) =>
-            renderEntry(entry, idx, theme, botHostId, t, onOpenWorker),
-          )
-        )}
-
-        {isRunning ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, paddingTop: 2 }}>
+        <View style={{ width: "100%", maxWidth: 680, alignItems: "center", gap: 22 }}>
+          <View style={{ alignItems: "center", gap: 8 }}>
             <View
               style={{
-                width: 7,
-                height: 7,
+                width: 44,
+                height: 44,
                 borderRadius: 999,
-                backgroundColor: theme.colors.accent,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                alignItems: "center",
+                justifyContent: "center",
               }}
-            />
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-              {t("thinkingLabel")}
+            >
+              <Icon name="Sparkles" size={19} color={theme.colors.accent} />
+            </View>
+            <Text
+              style={{
+                color: theme.colors.foreground,
+                fontSize: 22,
+                fontWeight: "600",
+                letterSpacing: -0.3,
+              }}
+            >
+              {botName}
             </Text>
+            <Text
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: 13,
+                textAlign: "center",
+              }}
+            >
+              {t("emptyChatHint")}
+            </Text>
+
+            {/* Quiet inline host status line (no heavy borders) */}
+            {hosts.length > 0 ? (
+              <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  justifyContent: "center",
+                  alignItems: "center",
+                  gap: 12,
+                  marginTop: 2,
+                }}
+              >
+                {hosts.map((h) => (
+                  <View
+                    key={h.serverId}
+                    style={{ flexDirection: "row", alignItems: "center", gap: 5 }}
+                  >
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 999,
+                        backgroundColor:
+                          h.status === "online"
+                            ? theme.colors.statusSuccess
+                            : theme.colors.foregroundMuted,
+                      }}
+                    />
+                    <Text
+                      style={{
+                        color: theme.colors.foregroundMuted,
+                        fontSize: 11.5,
+                        opacity: h.status === "online" ? 0.9 : 0.5,
+                      }}
+                    >
+                      {h.label}
+                    </Text>
+                  </View>
+                ))}
+              </View>
+            ) : null}
           </View>
-        ) : null}
 
-        {chat.error ? (
-          <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>
-            {chat.error}
-          </Text>
-        ) : null}
+          {composer}
 
-        {/* Inline permission approvals right inside the Personal Bot screen */}
-        {pendingPermissions.map((perm) => (
+          {/* Subtle quick-starter chips directly below composer */}
           <View
-            key={perm.id}
             style={{
-              borderRadius: 10,
-              borderWidth: 1,
-              borderColor: theme.colors.statusWarning,
-              backgroundColor: theme.colors.surface2,
-              padding: 10,
+              flexDirection: "row",
+              flexWrap: "wrap",
+              justifyContent: "center",
               gap: 8,
             }}
           >
-            <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
-              {t("permissionRequired")}: {perm.title || perm.name}
-            </Text>
-            <View style={{ flexDirection: "row", gap: 8 }}>
+            {starters.map((item) => (
               <Pressable
-                onPress={() => void chat.respondPermission(perm.id, true)}
-                style={{
-                  paddingHorizontal: 12,
-                  paddingVertical: 5,
-                  borderRadius: 999,
-                  backgroundColor: theme.colors.accent,
-                }}
-              >
-                <Text
-                  style={{
-                    color: theme.colors.accentForeground,
-                    fontSize: 12,
-                    fontWeight: "600",
-                  }}
-                >
-                  {t("allow")}
-                </Text>
-              </Pressable>
-              <Pressable
-                onPress={() => void chat.respondPermission(perm.id, false)}
-                style={{
-                  paddingHorizontal: 12,
-                  paddingVertical: 5,
-                  borderRadius: 999,
-                  borderWidth: 1,
-                  borderColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface1,
-                }}
-              >
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  {t("deny")}
-                </Text>
-              </Pressable>
-            </View>
-          </View>
-        ))}
-      </View>
-
-      {/* Embedded Sculpted Composer Card (outer prism focus glow, zero inner rectangle) */}
-      <View
-        testID="personal-bot-composer-card"
-        {...(Platform.OS === "web"
-          ? ({
-              dataSet: {
-                opComposerCard: "1",
-                ...(composerFocused ? { opComposerFocused: "1" } : {}),
-              },
-            } as Record<string, unknown>)
-          : {})}
-        style={{
-          borderRadius: 14,
-          borderWidth: 1,
-          borderColor: composerFocused ? theme.colors.accent : theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          padding: 14,
-          gap: 10,
-        }}
-      >
-        <TextInput
-          value={prompt}
-          onChangeText={onChangePrompt}
-          onFocus={() => setComposerFocused(true)}
-          onBlur={() => setComposerFocused(false)}
-          onKeyPress={handleKeyPress as never}
-          placeholder={t("quickDispatchPlaceholder")}
-          placeholderTextColor={theme.colors.foregroundMuted}
-          multiline
-          {...(Platform.OS === "web"
-            ? ({
-                dataSet: { composerInput: "1" },
-              } as Record<string, unknown>)
-            : {})}
-          style={[
-            {
-              minHeight: 56,
-              color: theme.colors.foreground,
-              fontSize: 14,
-              borderWidth: 0,
-              backgroundColor: "transparent",
-            },
-            Platform.OS === "web"
-              ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as Record<string, unknown>)
-              : null,
-          ]}
-        />
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-          }}
-        >
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
-            {chat.agent?.model
-              ? `${chat.agent.provider}/${chat.agent.model}`
-              : chat.agent?.provider ?? ""}
-          </Text>
-
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-            {isRunning ? (
-              <Pressable
-                onPress={() => void chat.stop()}
+                key={item.label}
+                disabled={busy}
+                onPress={() => onSend(item.prompt)}
                 style={({ pressed }) => ({
                   flexDirection: "row",
                   alignItems: "center",
-                  gap: 5,
+                  gap: 6,
                   paddingHorizontal: 12,
-                  paddingVertical: 6,
+                  paddingVertical: 7,
                   borderRadius: 999,
                   borderWidth: 1,
-                  borderColor: theme.colors.statusDanger,
-                  backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                  borderColor: theme.colors.border,
+                  backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+                  opacity: busy ? 0.5 : 1,
                 })}
               >
-                <Icon name="Square" size={11} color={theme.colors.statusDanger} />
-                <Text
-                  style={{
-                    color: theme.colors.statusDanger,
-                    fontSize: 12,
-                    fontWeight: "600",
-                  }}
-                >
-                  {t("stop")}
+                <Icon name={item.icon} size={12} color={theme.colors.foregroundMuted} />
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                  {item.label}
                 </Text>
               </Pressable>
-            ) : null}
+            ))}
+          </View>
 
-            <Pressable
-              disabled={busy || prompt.trim().length === 0}
-              onPress={onSend}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 6,
-                paddingHorizontal: 14,
-                paddingVertical: 7,
-                borderRadius: 999,
-                backgroundColor: theme.colors.accent,
-                opacity: busy || prompt.trim().length === 0 ? 0.45 : pressed ? 0.85 : 1,
-              })}
-            >
-              <Icon name="ArrowUp" size={13} color={theme.colors.accentForeground} />
+          {/* Compact active workers strip ONLY when workers actually exist */}
+          {dispatchedWorkers.length > 0 ? (
+            <View style={{ width: "100%", gap: 8, marginTop: 4 }}>
               <Text
                 style={{
-                  color: theme.colors.accentForeground,
-                  fontSize: 12.5,
+                  color: theme.colors.foregroundMuted,
+                  fontSize: 11.5,
                   fontWeight: "600",
                 }}
               >
-                {t("send")}
+                {t("activeTasksPill")} ({dispatchedWorkers.length})
               </Text>
-            </Pressable>
-          </View>
+              <View style={{ gap: 6 }}>
+                {dispatchedWorkers.slice(0, 4).map((w) => (
+                  <Pressable
+                    key={`${w.hostId}:${w.agentId}`}
+                    onPress={() => onOpenWorker(w.hostId, w.agentId)}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      paddingHorizontal: 12,
+                      paddingVertical: 9,
+                      borderRadius: 10,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+                      gap: 10,
+                    })}
+                  >
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
+                      <View
+                        style={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: 999,
+                          backgroundColor: resolveStatusColor(w.status, theme.colors),
+                        }}
+                      />
+                      <Text
+                        style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500", flex: 1 }}
+                        numberOfLines={1}
+                      >
+                        {w.taskTitle}
+                      </Text>
+                    </View>
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
+                      {w.hostLabel} · {w.workspaceName}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            </View>
+          ) : null}
         </View>
+      </View>
+    );
+  }
+
+  // Full-height native-feel borderless chat canvas with pinned bottom composer
+  return (
+    <View style={{ flex: 1 }}>
+      <ScrollView
+        ref={scrollRef as never}
+        style={{ flex: 1 }}
+        contentContainerStyle={{
+          paddingHorizontal: compact ? 14 : 28,
+          paddingTop: 18,
+          paddingBottom: 24,
+          alignItems: "center",
+        }}
+      >
+        <View style={{ width: "100%", maxWidth: 740, gap: 14 }}>
+          {chat.entries.map((entry, idx) =>
+            renderEntry(entry, idx, theme, botHostId, t, onOpenWorker),
+          )}
+
+          {isRunning ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingTop: 2 }}>
+              <View
+                style={{
+                  width: 7,
+                  height: 7,
+                  borderRadius: 999,
+                  backgroundColor: theme.colors.accent,
+                }}
+              />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
+                {t("thinkingLabel")}
+              </Text>
+            </View>
+          ) : null}
+
+          {chat.error ? (
+            <Text style={{ color: theme.colors.statusDanger, fontSize: 12.5 }}>
+              {chat.error}
+            </Text>
+          ) : null}
+
+          {pendingPermissions.map((perm) => (
+            <View
+              key={perm.id}
+              style={{
+                borderRadius: 12,
+                borderWidth: 1,
+                borderColor: theme.colors.statusWarning,
+                backgroundColor: theme.colors.surface1,
+                padding: 12,
+                gap: 10,
+              }}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
+                {t("permissionRequired")}: {perm.title || perm.name}
+              </Text>
+              <View style={{ flexDirection: "row", gap: 8 }}>
+                <Pressable
+                  onPress={() => void chat.respondPermission(perm.id, true)}
+                  style={{
+                    paddingHorizontal: 14,
+                    paddingVertical: 6,
+                    borderRadius: 999,
+                    backgroundColor: theme.colors.accent,
+                  }}
+                >
+                  <Text
+                    style={{
+                      color: theme.colors.accentForeground,
+                      fontSize: 12,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t("allow")}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => void chat.respondPermission(perm.id, false)}
+                  style={{
+                    paddingHorizontal: 14,
+                    paddingVertical: 6,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: theme.colors.surface2,
+                  }}
+                >
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                    {t("deny")}
+                  </Text>
+                </Pressable>
+              </View>
+            </View>
+          ))}
+        </View>
+      </ScrollView>
+
+      {/* Pinned bottom composer */}
+      <View
+        style={{
+          paddingHorizontal: compact ? 14 : 28,
+          paddingTop: 8,
+          paddingBottom: compact ? 14 : 18,
+          alignItems: "center",
+        }}
+      >
+        <View style={{ width: "100%", maxWidth: 740 }}>{composer}</View>
       </View>
     </View>
   );

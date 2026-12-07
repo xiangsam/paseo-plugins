@@ -377,7 +377,7 @@ export function RoutinesTab({
             style={{
               borderRadius: 12,
               borderWidth: 1,
-              borderColor: routine.enabled ? theme.colors.accent : theme.colors.border,
+              borderColor: theme.colors.border,
               backgroundColor: theme.colors.surface1,
               padding: 14,
               gap: 10,
