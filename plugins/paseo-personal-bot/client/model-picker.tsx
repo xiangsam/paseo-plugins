@@ -281,12 +281,22 @@ export function ModelPickerPanel({
                 }}
               >
                 {ProviderIcon ? (
-                  <ProviderIcon
-                    provider={choice.provider}
-                    hostId={hostId}
-                    size={14}
-                    color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
-                  />
+                  <View
+                    style={{
+                      width: 16,
+                      height: 16,
+                      flexShrink: 0,
+                      alignItems: "center",
+                      justifyContent: "center",
+                    }}
+                  >
+                    <ProviderIcon
+                      provider={choice.provider}
+                      hostId={hostId}
+                      size={14}
+                      color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
+                    />
+                  </View>
                 ) : null}
                 <Text
                   style={{
@@ -314,7 +324,11 @@ export function ModelPickerPanel({
                   </Text>
                 ) : null}
               </View>
-              {active ? <Icon name="Check" size={14} color={theme.colors.foregroundMuted} /> : null}
+              {active ? (
+                <View style={{ flexShrink: 0 }}>
+                  <Icon name="Check" size={14} color={theme.colors.foregroundMuted} />
+                </View>
+              ) : null}
             </Pressable>
           );
         })
@@ -389,110 +403,121 @@ export function ModelPickerPanel({
       {/* Main body: Native two-column split on desktop, single-column with compact strip on mobile */}
       {twoColumn ? (
         <View style={{ flex: 1, flexDirection: "row", minHeight: 0 }}>
-          {/* Left sidebar: Providers */}
-          <ScrollView
+          {/* Left sidebar: strictly fixed 152px width (ScrollView defaults to flexGrow:1 in RNW!) */}
+          <View
             style={{
-              width: 158,
+              width: 152,
+              flexGrow: 0,
+              flexShrink: 0,
               borderRightWidth: 1,
               borderRightColor: theme.colors.border,
             }}
-            keyboardShouldPersistTaps="handled"
-            contentContainerStyle={{ paddingVertical: 6, paddingHorizontal: 6, gap: 2 }}
           >
-            <Pressable
-              onPress={() => {
-                setQuery("");
-                setSelectedProvider("all");
-              }}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 9,
-                paddingHorizontal: 10,
-                paddingVertical: 9,
-                borderRadius: 8,
-                backgroundColor:
-                  selectedProvider === "all" || pressed
-                    ? theme.colors.surface2
-                    : "transparent",
-              })}
+            <ScrollView
+              style={{ flex: 1 }}
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={{ paddingVertical: 6, paddingHorizontal: 6, gap: 2 }}
             >
-              <Icon
-                name="Layers"
-                size={14}
-                color={
-                  selectedProvider === "all"
-                    ? theme.colors.foreground
-                    : theme.colors.foregroundMuted
-                }
-              />
-              <Text
-                style={{
-                  color:
-                    selectedProvider === "all"
-                      ? theme.colors.foreground
-                      : theme.colors.foregroundMuted,
-                  fontSize: 13,
-                  fontWeight: selectedProvider === "all" ? "500" : "400",
+              <Pressable
+                onPress={() => {
+                  setQuery("");
+                  setSelectedProvider("all");
                 }}
-                numberOfLines={1}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 9,
+                  paddingHorizontal: 10,
+                  paddingVertical: 9,
+                  borderRadius: 8,
+                  backgroundColor:
+                    selectedProvider === "all" || pressed
+                      ? theme.colors.surface2
+                      : "transparent",
+                })}
               >
-                {t("allProvidersLabel")}
-              </Text>
-            </Pressable>
-
-            <View
-              style={{
-                height: 1,
-                backgroundColor: theme.colors.border,
-                marginVertical: 4,
-                marginHorizontal: 6,
-                opacity: 0.6,
-              }}
-            />
-
-            {providers.map((p) => {
-              const active = !query.trim() && selectedProvider === p.id;
-              return (
-                <Pressable
-                  key={p.id}
-                  onPress={() => {
-                    setQuery("");
-                    setSelectedProvider(p.id);
+                <View style={{ width: 16, height: 16, flexShrink: 0, alignItems: "center", justifyContent: "center" }}>
+                  <Icon
+                    name="Layers"
+                    size={14}
+                    color={
+                      selectedProvider === "all"
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted
+                    }
+                  />
+                </View>
+                <Text
+                  style={{
+                    color:
+                      selectedProvider === "all"
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                    fontSize: 13,
+                    fontWeight: selectedProvider === "all" ? "500" : "400",
+                    flex: 1,
                   }}
-                  style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 9,
-                    paddingHorizontal: 10,
-                    paddingVertical: 9,
-                    borderRadius: 8,
-                    backgroundColor: active || pressed ? theme.colors.surface2 : "transparent",
-                  })}
+                  numberOfLines={1}
                 >
-                  {ProviderIcon ? (
-                    <ProviderIcon
-                      provider={p.id}
-                      hostId={hostId}
-                      size={14}
-                      color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
-                    />
-                  ) : null}
-                  <Text
-                    style={{
-                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                      fontSize: 13,
-                      fontWeight: active ? "500" : "400",
-                      flex: 1,
+                  {t("allProvidersLabel")}
+                </Text>
+              </Pressable>
+
+              <View
+                style={{
+                  height: 1,
+                  backgroundColor: theme.colors.border,
+                  marginVertical: 4,
+                  marginHorizontal: 6,
+                  opacity: 0.6,
+                }}
+              />
+
+              {providers.map((p) => {
+                const active = !query.trim() && selectedProvider === p.id;
+                return (
+                  <Pressable
+                    key={p.id}
+                    onPress={() => {
+                      setQuery("");
+                      setSelectedProvider(p.id);
                     }}
-                    numberOfLines={1}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 9,
+                      paddingHorizontal: 10,
+                      paddingVertical: 9,
+                      borderRadius: 8,
+                      backgroundColor: active || pressed ? theme.colors.surface2 : "transparent",
+                    })}
                   >
-                    {p.label}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
+                    {ProviderIcon ? (
+                      <View style={{ width: 16, height: 16, flexShrink: 0, alignItems: "center", justifyContent: "center" }}>
+                        <ProviderIcon
+                          provider={p.id}
+                          hostId={hostId}
+                          size={14}
+                          color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
+                        />
+                      </View>
+                    ) : null}
+                    <Text
+                      style={{
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                        fontSize: 13,
+                        fontWeight: active ? "500" : "400",
+                        flex: 1,
+                      }}
+                      numberOfLines={1}
+                    >
+                      {p.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          </View>
 
           {/* Right pane: Selected provider header + full-height model list */}
           <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
