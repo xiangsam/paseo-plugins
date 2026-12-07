@@ -523,7 +523,11 @@ export function BotChatView({
         } as Record<string, unknown>)
       : null;
 
-  const pickerModals = (
+  // Desktop/Web: native-style floating 2-column popover anchored directly above the composer pill (zero layout shift!)
+  // Compact/Mobile: native Paseo bottom sheet Modal filling 100% height with zero dead space
+  const useFloatingPopover = Platform.OS === "web" && !compact;
+
+  const pickerModals = !useFloatingPopover ? (
     <>
       <Modal
         title={t("modelModalTitle")}
@@ -533,7 +537,11 @@ export function BotChatView({
           if (!open) setOpenMenu("none");
         }}
       >
-        <Modal.Content scrollable={false}>
+        <Modal.Content
+          scrollable={false}
+          style={{ flex: 1, padding: 0 }}
+          contentContainerStyle={{ flex: 1, padding: 0, gap: 0 }}
+        >
           <ModelPickerPanel
             theme={theme}
             hostId={botHostId}
@@ -541,6 +549,7 @@ export function BotChatView({
             choices={hostModels.choices}
             providers={hostModels.providers}
             currentSpec={currentModelSpec}
+            compact={compact}
             variant="modal"
             onClose={() => setOpenMenu("none")}
             onSelect={(choice) => {
@@ -559,7 +568,11 @@ export function BotChatView({
           if (!open) setOpenMenu("none");
         }}
       >
-        <Modal.Content scrollable={false}>
+        <Modal.Content
+          scrollable={false}
+          style={{ padding: 0 }}
+          contentContainerStyle={{ padding: 0, gap: 0 }}
+        >
           <ThinkingPickerPanel
             theme={theme}
             options={thinkingOptions}
@@ -574,10 +587,79 @@ export function BotChatView({
         </Modal.Content>
       </Modal>
     </>
-  );
+  ) : null;
 
   const composer = (
-    <View style={{ width: "100%" }}>
+    <View style={{ width: "100%", position: "relative", zIndex: 30 }}>
+      {useFloatingPopover && openMenu !== "none" ? (
+        <Pressable
+          onPress={() => setOpenMenu("none")}
+          style={
+            {
+              position: "fixed",
+              top: 0,
+              left: 0,
+              right: 0,
+              bottom: 0,
+              zIndex: 40,
+            } as never
+          }
+        />
+      ) : null}
+
+      {useFloatingPopover && openMenu === "model" ? (
+        <View
+          style={{
+            position: "absolute",
+            bottom: "100%",
+            left: 0,
+            marginBottom: 8,
+            zIndex: 50,
+            maxWidth: "100%",
+          }}
+        >
+          <ModelPickerPanel
+            theme={theme}
+            hostId={botHostId}
+            loading={hostModels.loading}
+            choices={hostModels.choices}
+            providers={hostModels.providers}
+            currentSpec={currentModelSpec}
+            compact={false}
+            variant="popover"
+            onClose={() => setOpenMenu("none")}
+            onSelect={(choice) => {
+              setOpenMenu("none");
+              onSelectModel(choice);
+            }}
+          />
+        </View>
+      ) : null}
+
+      {useFloatingPopover && openMenu === "thinking" && thinkingOptions.length > 0 ? (
+        <View
+          style={{
+            position: "absolute",
+            bottom: "100%",
+            left: 120,
+            marginBottom: 8,
+            zIndex: 50,
+          }}
+        >
+          <ThinkingPickerPanel
+            theme={theme}
+            options={thinkingOptions}
+            currentId={currentThinkingId}
+            variant="popover"
+            onClose={() => setOpenMenu("none")}
+            onSelect={(opt) => {
+              setOpenMenu("none");
+              onSelectThinking(opt);
+            }}
+          />
+        </View>
+      ) : null}
+
       <View
         testID="personal-bot-composer-card"
         {...(Platform.OS === "web"
@@ -1063,6 +1145,8 @@ export function BotChatView({
           paddingTop: 8,
           paddingBottom: compact ? 14 : 18,
           alignItems: "center",
+          zIndex: 30,
+          overflow: "visible",
         }}
       >
         <View style={{ width: "100%", maxWidth: 760 }}>{composer}</View>

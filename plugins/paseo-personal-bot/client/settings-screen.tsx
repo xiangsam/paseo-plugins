@@ -37,7 +37,7 @@ function splitSpec(spec: string): { provider: string; modelId: string } {
   return { provider: trimmed, modelId: "" };
 }
 
-export function PersonalBotSettingsScreen({ theme, host }: PluginSurfaceProps) {
+export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurfaceProps) {
   const { t } = useTranslation(messages);
   const state = useSettings(personalBotSettings);
   const hostModels = useHostModels(host.id);
@@ -230,7 +230,11 @@ export function PersonalBotSettingsScreen({ theme, host }: PluginSurfaceProps) {
           if (!open) setOpenPicker("none");
         }}
       >
-        <Modal.Content scrollable={false}>
+        <Modal.Content
+          scrollable={false}
+          style={{ flex: 1, padding: 0 }}
+          contentContainerStyle={{ flex: 1, padding: 0, gap: 0 }}
+        >
           <ModelPickerPanel
             theme={theme}
             hostId={host.id}
@@ -238,6 +242,7 @@ export function PersonalBotSettingsScreen({ theme, host }: PluginSurfaceProps) {
             choices={hostModels.choices}
             providers={hostModels.providers}
             currentSpec={isCommanderPicker ? values.provider : values.workerProvider}
+            compact={layout.compact}
             variant="modal"
             allowClearLabel={
               isCommanderPicker ? t("modelAutoFollowRecent") : t("modelFollowCommander")
