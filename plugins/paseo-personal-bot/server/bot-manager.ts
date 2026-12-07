@@ -2,7 +2,10 @@ import crypto from "node:crypto";
 import { mkdir, access, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { PaseoAgent, PaseoApi } from "@getpaseo/client";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+
+type PaseoApi = PluginHandlerContext["paseo"];
+type PaseoAgent = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number]["agent"];
 import {
   BOT_DISPATCHED_BY_LABEL,
   BOT_ROLE_COMMANDER,

@@ -1,7 +1,9 @@
 import { readFile, stat } from "node:fs/promises";
 import { watch, type FSWatcher } from "node:fs";
 import path from "node:path";
-import type { PaseoApi } from "@getpaseo/client";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+
+type PaseoApi = PluginHandlerContext["paseo"];
 import {
   DEFAULT_CLAUDE_MODEL_SYNC_SETTINGS,
   type ClaudeModelSyncSettings,
