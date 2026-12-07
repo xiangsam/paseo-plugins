@@ -9,23 +9,29 @@ import {
   DEFAULT_PERSONAL_BOT_SETTINGS,
   ensureBotRpc,
   getHubStateRpc,
+  hostBridgeReplyRpc,
+  hostBridgeSub,
   personalBotSettings,
+  registerAppHostsRpc,
   sendToBotRpc,
   type DispatchCardStatus,
   type PersonalBotSettings,
 } from "./shared/contracts";
 import {
   appendDispatchCard,
-  buildHubState,
+  archiveWorkspaceAcrossHosts,
+  buildMultiHostHubState,
   ensureCommanderBot,
 } from "./server/bot-manager";
 import {
   buildPersonalBotSystemPrompt,
   createPersonalBotTools,
 } from "./server/bot-tools";
+import { MultiHostBridge } from "./server/host-bridge";
 
 export default function contribute(server: PluginServerContext) {
   const settingsHandle = server.registerSettings(personalBotSettings);
+  const bridge = new MultiHostBridge();
   const cleanups: Array<() => void> = [];
 
   async function readSettings(): Promise<PersonalBotSettings> {
@@ -33,9 +39,8 @@ export default function contribute(server: PluginServerContext) {
     return state.status === "ready" ? state.values : DEFAULT_PERSONAL_BOT_SETTINGS;
   }
 
-  const commanderTools = createPersonalBotTools(readSettings);
+  const commanderTools = createPersonalBotTools(readSettings, bridge);
 
-  // Inject Personal Bot persona + orchestration tools ONLY into the commander agent.
   cleanups.push(
     server.addHook("agent.open.before", async ({ request }) => {
       if (request.labels?.[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER) {
@@ -51,7 +56,6 @@ export default function contribute(server: PluginServerContext) {
     }),
   );
 
-  // Automatically report dispatched worker turn completions/failures back to Personal Bot.
   cleanups.push(
     server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
       const settings = await readSettings();
@@ -62,6 +66,10 @@ export default function contribute(server: PluginServerContext) {
       const botAgentId = snapshot?.labels?.[BOT_DISPATCHED_BY_LABEL];
       if (!botAgentId) return;
 
+      const dir = await paseo.hosts.list().catch(() => null);
+      const hostId = dir?.self.serverId;
+      const hostLabel = dir?.self.label;
+
       const taskTitle =
         snapshot?.labels?.[BOT_TASK_TITLE_LABEL] ||
         agent.title ||
@@ -70,11 +78,7 @@ export default function contribute(server: PluginServerContext) {
       const workspaceName = path.basename(agent.cwd) || workspaceId;
 
       const status: DispatchCardStatus =
-        outcome.kind === "failed"
-          ? "failed"
-          : outcome.kind === "completed"
-            ? "idle"
-            : "idle";
+        outcome.kind === "failed" ? "failed" : "idle";
 
       const summary =
         outcome.kind === "failed"
@@ -86,12 +90,16 @@ export default function contribute(server: PluginServerContext) {
       if (settings.autoReportWorkers) {
         await appendDispatchCard(paseo, botAgentId, {
           taskTitle,
+          hostId,
+          hostLabel,
           workspaceId,
           workspaceName,
           agentId: agent.id,
           status,
           summary,
-          provider: snapshot?.model ? `${snapshot.provider}/${snapshot.model}` : agent.provider,
+          provider: snapshot?.model
+            ? `${snapshot.provider}/${snapshot.model}`
+            : agent.provider,
         });
       }
 
@@ -111,7 +119,6 @@ export default function contribute(server: PluginServerContext) {
     }),
   );
 
-  // Report permission requests on dispatched workers immediately.
   cleanups.push(
     server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
       const settings = await readSettings();
@@ -122,6 +129,7 @@ export default function contribute(server: PluginServerContext) {
       const botAgentId = snapshot?.labels?.[BOT_DISPATCHED_BY_LABEL];
       if (!botAgentId) return;
 
+      const dir = await paseo.hosts.list().catch(() => null);
       const taskTitle =
         snapshot?.labels?.[BOT_TASK_TITLE_LABEL] ||
         agent.title ||
@@ -132,6 +140,8 @@ export default function contribute(server: PluginServerContext) {
       if (settings.autoReportWorkers) {
         await appendDispatchCard(paseo, botAgentId, {
           taskTitle,
+          hostId: dir?.self.serverId,
+          hostLabel: dir?.self.label,
           workspaceId,
           workspaceName,
           agentId: agent.id,
@@ -153,9 +163,23 @@ export default function contribute(server: PluginServerContext) {
     }),
   );
 
+  server.handle(registerAppHostsRpc, async ({ hosts }) => {
+    bridge.updateAppHosts(hosts);
+    return { ok: true };
+  });
+
+  server.handle(hostBridgeSub, async (_input, { push, signal }) => {
+    await bridge.addSubscriber(push, signal);
+  });
+
+  server.handle(hostBridgeReplyRpc, async (reply) => {
+    bridge.resolveReply(reply);
+    return { ok: true };
+  });
+
   server.handle(getHubStateRpc, async (_input, { paseo }) => {
     const settings = await readSettings();
-    return buildHubState(paseo, settings);
+    return buildMultiHostHubState(paseo, bridge, settings);
   });
 
   server.handle(ensureBotRpc, async (_input, { paseo }) => {
@@ -189,10 +213,13 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(archiveWorkspaceRpc, async ({ workspaceId }, { paseo }) => {
+  server.handle(archiveWorkspaceRpc, async ({ hostId, workspaceId }, { paseo }) => {
     try {
-      const res = await paseo.workspaces.archive(workspaceId);
-      if (res.error) return { ok: false, error: res.error };
+      const res = await archiveWorkspaceAcrossHosts(paseo, bridge, {
+        hostQuery: hostId,
+        workspaceId,
+      });
+      if (!res.ok) return { ok: false, error: res.error };
       return { ok: true };
     } catch (error) {
       return {
@@ -203,6 +230,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    bridge.dispose();
     for (const cleanup of cleanups) cleanup();
   };
 }

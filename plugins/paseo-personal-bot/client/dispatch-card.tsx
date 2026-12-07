@@ -123,7 +123,7 @@ export function DispatchCard({
             }}
             numberOfLines={1}
           >
-            {data.workspaceName}
+            {data.hostLabel ? `${data.hostLabel} · ${data.workspaceName}` : data.workspaceName}
           </Text>
         </View>
 

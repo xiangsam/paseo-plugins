@@ -2,10 +2,12 @@ import type { PluginClientContext } from "@getpaseo/plugin/client";
 import {
   DispatchCardDataSchema,
   ensureBotRpc,
+  hostBridgeSub,
   PERSONAL_BOT_CARD_KIND,
   PERSONAL_BOT_HUB_SCREEN_ID,
 } from "./shared/contracts";
 import { DispatchCard } from "./client/dispatch-card";
+import { handleHostBridgeCommand } from "./client/host-bridge-runner";
 import { PersonalBotHubScreen } from "./client/hub-screen";
 import { PersonalBotSettingsScreen } from "./client/settings-screen";
 import { PersonalBotSidebarItem } from "./client/sidebar-item";
@@ -14,6 +16,12 @@ import { messages } from "./client/translations";
 export default function contribute(client: PluginClientContext) {
   const msg = messages.message;
   const cleanups: Array<() => void> = [];
+
+  // Keep a live multi-host bridge open so this single Personal Bot can command all app-connected hosts.
+  const bridgeSub = client.subscribe(hostBridgeSub, {}, (cmd) => {
+    void handleHostBridgeCommand(client, cmd);
+  });
+  cleanups.push(() => bridgeSub.release());
 
   cleanups.push(
     client.addScreen({

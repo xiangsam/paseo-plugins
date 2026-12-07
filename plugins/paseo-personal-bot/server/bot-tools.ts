@@ -1,16 +1,24 @@
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import type { PersonalBotSettings } from "../shared/contracts";
-import { buildHubState, dispatchWorkerTask } from "./bot-manager";
+import {
+  archiveAgentAcrossHosts,
+  archiveWorkspaceAcrossHosts,
+  buildMultiHostHubState,
+  dispatchWorkerAcrossHosts,
+  inspectWorkerAcrossHosts,
+  messageWorkerAcrossHosts,
+} from "./bot-manager";
+import type { MultiHostBridge } from "./host-bridge";
 
 export function buildPersonalBotSystemPrompt(settings: PersonalBotSettings): string {
   const base = [
-    `You are "${settings.botName || "Personal Bot"}", the user's persistent personal engineering commander inside Paseo.`,
-    "Your job is to manage the lifecycle of all workspaces and worker agent sessions across the user's projects — just like Alma's Personal Bot:",
-    "1. Do NOT guess or edit project source code blindly from your own home folder. When the user asks to investigate, fix, build, or review something in a project, inspect available projects/workspaces with `personal_bot_overview` and dispatch a dedicated worker agent into the right project workspace with `personal_bot_dispatch`.",
-    "2. Keep your replies crisp, natural, and high-signal: tell the user what worker you dispatched, what it will verify first, and what the current workspace lifecycle status is.",
-    "3. Proactively help keep workspaces clean: identify idle/stale workspaces when asked, summarize completed workers via `personal_bot_inspect_worker`, and archive finished workspaces via `personal_bot_archive_workspace` once confirmed or requested.",
-    "4. If the user asks for recurring routines (daily check-ins, PR/build sweeps, periodic cleanup), use Paseo's built-in schedule/heartbeat tools if available or outline the exact routine.",
+    `You are "${settings.botName || "Personal Bot"}", the user's single persistent personal engineering commander across ALL connected Paseo hosts.`,
+    "Your job is to orchestrate the full lifecycle of workspaces and worker agent sessions across every host (local Mac, remote dev machines, etc.):",
+    "1. Always inspect all connected hosts, projects, workspaces, and active workers with `personal_bot_overview` first before guessing paths or host names.",
+    "2. Do NOT edit project source code blindly from your own home folder. Dispatch a dedicated worker agent to the right host & project workspace with `personal_bot_dispatch` (pass `host` when targeting a specific remote machine, or omit it to auto-match by project).",
+    "3. Manage the full worker lifecycle across all hosts: check progress with `personal_bot_inspect_worker`, send follow-up steering instructions with `personal_bot_message_worker`, archive finished agent sessions with `personal_bot_archive_agent`, and archive stale/completed workspaces with `personal_bot_archive_workspace` (confirm before archiving workspaces with active work).",
+    "4. Keep replies crisp, high-signal, and explicitly name the target host and workspace in your updates.",
   ];
   if (settings.customInstructions.trim()) {
     base.push("", "User custom instructions:", settings.customInstructions.trim());
@@ -20,19 +28,21 @@ export function buildPersonalBotSystemPrompt(settings: PersonalBotSettings): str
 
 export function createPersonalBotTools(
   readSettings: () => Promise<PersonalBotSettings>,
+  bridge: MultiHostBridge,
 ): AgentToolDefinition[] {
   const overviewTool = defineAgentTool({
     name: "personal_bot_overview",
-    title: "Inspect all workspaces and agents",
+    title: "Inspect all hosts, workspaces, and agents",
     description:
-      "Returns a live overview of all registered projects, active workspaces, running/idle/attention/stale counts, and recently dispatched worker agents on this Paseo host.",
+      "Returns a live multi-host overview across ALL connected Paseo hosts (local + remote), including hosts, projects, active/stale workspaces, running/attention counts, and dispatched workers.",
     input: z.object({}),
     async execute(_input, { paseo }) {
       const settings = await readSettings();
-      const hub = await buildHubState(paseo, settings);
+      const hub = await buildMultiHostHubState(paseo, bridge, settings);
       return {
         text: JSON.stringify(
           {
+            hosts: hub.hosts,
             summary: hub.summary,
             projects: hub.projects,
             workspaces: hub.workspaces,
@@ -47,14 +57,20 @@ export function createPersonalBotTools(
 
   const dispatchTool = defineAgentTool({
     name: "personal_bot_dispatch",
-    title: "Dispatch a worker agent into a project workspace",
+    title: "Dispatch a worker agent on any host",
     description:
-      "Opens or creates a workspace for the given project (by project ID, project name, or directory path), starts a dedicated worker agent with the task prompt, and inserts a live clickable status card into your conversation.",
+      "Opens or creates a workspace on the target Paseo host (local or remote), starts a dedicated worker agent with the task prompt, and inserts a live clickable status card into your conversation.",
     input: z.object({
+      host: z
+        .string()
+        .optional()
+        .describe(
+          "Optional host serverId or label (from personal_bot_overview). Omit to auto-match by project or default to local host.",
+        ),
       project: z
         .string()
         .min(1)
-        .describe("Project ID, project displayName (from personal_bot_overview), or absolute directory path"),
+        .describe("Project ID, project displayName, or absolute directory path on the target host"),
       taskTitle: z
         .string()
         .min(1)
@@ -71,10 +87,12 @@ export function createPersonalBotTools(
     }),
     async execute(input, { agent, paseo }) {
       const settings = await readSettings();
-      const result = await dispatchWorkerTask({
+      const result = await dispatchWorkerAcrossHosts({
         paseo,
+        bridge,
         settings,
         botAgentId: agent.id,
+        hostQuery: input.host,
         projectPathOrId: input.project,
         taskTitle: input.taskTitle,
         prompt: input.prompt,
@@ -84,6 +102,8 @@ export function createPersonalBotTools(
         text: JSON.stringify(
           {
             dispatched: true,
+            hostId: result.hostId,
+            hostLabel: result.hostLabel,
             workspaceId: result.workspaceId,
             workspaceName: result.workspaceName,
             workerAgentId: result.agentId,
@@ -98,65 +118,108 @@ export function createPersonalBotTools(
 
   const inspectWorkerTool = defineAgentTool({
     name: "personal_bot_inspect_worker",
-    title: "Inspect a worker agent's status and latest output",
+    title: "Inspect a worker agent on any host",
     description:
-      "Reads a worker agent's current lifecycle state, pending permissions, and latest assistant message.",
+      "Reads a worker agent's current lifecycle state, pending permissions, and latest messages on any connected host.",
     input: z.object({
+      host: z
+        .string()
+        .optional()
+        .describe("Optional host serverId or label; omit to search across all online hosts"),
       agentId: z.string().min(1).describe("Worker agent ID"),
     }),
-    async execute({ agentId }, { paseo }) {
-      const handle = paseo.agents.ref(agentId);
-      const refreshed = await handle.refresh();
-      if (!refreshed?.agent) {
-        return { isError: true, text: `Worker agent "${agentId}" not found.` };
+    async execute({ host, agentId }, { paseo }) {
+      const detail = await inspectWorkerAcrossHosts(paseo, bridge, {
+        hostQuery: host,
+        agentId,
+      });
+      if (!detail) {
+        return { isError: true, text: `Worker agent "${agentId}" not found on any online host.` };
       }
-      const tail = await handle.timeline.refetch({ direction: "tail", limit: 6 }).catch(() => null);
-      const lastMessages = (tail?.entries ?? [])
-        .filter((e) => e.item.type === "assistant_message" || e.item.type === "user_message")
-        .map((e) => ({
-          type: e.item.type,
-          text:
-            "text" in e.item && typeof e.item.text === "string"
-              ? e.item.text.slice(0, 600)
-              : "",
-        }));
+      return { text: JSON.stringify(detail, null, 2) };
+    },
+  });
 
-      return {
-        text: JSON.stringify(
-          {
-            agentId: refreshed.agent.id,
-            title: refreshed.agent.title,
-            status: refreshed.agent.status,
-            requiresAttention: refreshed.agent.requiresAttention,
-            attentionReason: refreshed.agent.attentionReason,
-            pendingPermissions: refreshed.agent.pendingPermissions?.length ?? 0,
-            updatedAt: refreshed.agent.updatedAt,
-            recentMessages: lastMessages,
-          },
-          null,
-          2,
-        ),
-      };
+  const messageWorkerTool = defineAgentTool({
+    name: "personal_bot_message_worker",
+    title: "Send follow-up prompt to a worker agent on any host",
+    description:
+      "Sends a follow-up prompt or steering instruction to an existing worker agent on the specified host.",
+    input: z.object({
+      host: z
+        .string()
+        .optional()
+        .describe("Host serverId or label where the agent lives (omit for local host)"),
+      agentId: z.string().min(1).describe("Target worker agent ID"),
+      prompt: z.string().min(1).describe("Follow-up instructions to send"),
+    }),
+    async execute({ host, agentId, prompt }, { paseo }) {
+      const res = await messageWorkerAcrossHosts(paseo, bridge, {
+        hostQuery: host,
+        agentId,
+        prompt,
+      });
+      if (!res.ok) {
+        return { isError: true, text: res.error ?? "Failed to message worker agent." };
+      }
+      return { text: JSON.stringify({ sent: true, hostId: res.hostId, hostLabel: res.hostLabel, agentId }) };
+    },
+  });
+
+  const archiveAgentTool = defineAgentTool({
+    name: "personal_bot_archive_agent",
+    title: "Archive a finished agent session on any host",
+    description: "Archives a completed or unneeded agent session on the target host.",
+    input: z.object({
+      host: z.string().optional().describe("Host serverId or label (omit for local host)"),
+      agentId: z.string().min(1).describe("Agent ID to archive"),
+    }),
+    async execute({ host, agentId }, { paseo }) {
+      const res = await archiveAgentAcrossHosts(paseo, bridge, {
+        hostQuery: host,
+        agentId,
+      });
+      if (!res.ok) {
+        return { isError: true, text: res.error ?? "Failed to archive agent." };
+      }
+      return { text: JSON.stringify({ archived: true, hostId: res.hostId, hostLabel: res.hostLabel, agentId }) };
     },
   });
 
   const archiveWorkspaceTool = defineAgentTool({
     name: "personal_bot_archive_workspace",
-    title: "Archive a workspace",
-    description: "Archives a finished or stale workspace by its workspaceId.",
+    title: "Archive a workspace on any host",
+    description: "Archives a finished or stale workspace by its workspaceId on the target host.",
     input: z.object({
+      host: z.string().optional().describe("Host serverId or label (omit for local host)"),
       workspaceId: z.string().min(1).describe("Workspace ID to archive"),
     }),
-    async execute({ workspaceId }, { paseo }) {
-      const res = await paseo.workspaces.archive(workspaceId);
-      if (res.error) {
+    async execute({ host, workspaceId }, { paseo }) {
+      const res = await archiveWorkspaceAcrossHosts(paseo, bridge, {
+        hostQuery: host,
+        workspaceId,
+      });
+      if (!res.ok) {
         return { isError: true, text: `Failed to archive workspace: ${res.error}` };
       }
       return {
-        text: JSON.stringify({ archived: true, workspaceId, archivedAt: res.archivedAt }),
+        text: JSON.stringify({
+          archived: true,
+          hostId: res.hostId,
+          hostLabel: res.hostLabel,
+          workspaceId,
+          archivedAt: res.archivedAt,
+        }),
       };
     },
   });
 
-  return [overviewTool, dispatchTool, inspectWorkerTool, archiveWorkspaceTool];
+  return [
+    overviewTool,
+    dispatchTool,
+    inspectWorkerTool,
+    messageWorkerTool,
+    archiveAgentTool,
+    archiveWorkspaceTool,
+  ];
 }

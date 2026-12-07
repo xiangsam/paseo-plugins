@@ -1,5 +1,6 @@
 import {
   type PluginScreenProps,
+  useHosts,
   useRpc,
   useSettings,
   useTranslation,
@@ -10,15 +11,17 @@ import {
   TextInput,
   useToast,
 } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
   archiveWorkspaceRpc,
   ensureBotRpc,
   getHubStateRpc,
+  type HubHostItem,
   type HubWorkerItem,
   type HubWorkspaceItem,
   personalBotSettings,
+  registerAppHostsRpc,
   sendToBotRpc,
 } from "../shared/contracts";
 import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
@@ -28,12 +31,15 @@ type HubTab = "chat" | "today" | "routines";
 
 interface HubData {
   bot: {
+    hostId: string;
+    hostLabel: string;
     workspaceId: string;
     agentId: string;
     status: string;
     provider: string;
     title: string;
   } | null;
+  hosts: HubHostItem[];
   summary: {
     running: number;
     attention: number;
@@ -41,6 +47,7 @@ interface HubData {
     stale: number;
     totalWorkspaces: number;
     totalAgents: number;
+    onlineHosts: number;
   };
   dispatchedWorkers: HubWorkerItem[];
   workspaces: HubWorkspaceItem[];
@@ -64,6 +71,8 @@ export function PersonalBotHubScreen({
 }: PluginScreenProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
+  const appHosts = useHosts();
+  const registerAppHosts = useRpc(registerAppHostsRpc);
   const fetchHub = useRpc(getHubStateRpc);
   const ensureBot = useRpc(ensureBotRpc);
   const sendToBot = useRpc(sendToBotRpc);
@@ -76,18 +85,34 @@ export function PersonalBotHubScreen({
       : t("hubTitle");
 
   const [tab, setTab] = useState<HubTab>("chat");
+  const [selectedHostId, setSelectedHostId] = useState<string>("all");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [prompt, setPrompt] = useState("");
   const [composerFocused, setComposerFocused] = useState(false);
   const [data, setData] = useState<HubData | null>(null);
 
+  const appHostsSig = useMemo(
+    () => appHosts.map((h) => `${h.serverId}:${h.label}:${h.status}`).join("|"),
+    [appHosts],
+  );
+
   const loadHub = useCallback(async () => {
     setLoading(true);
     try {
+      if (appHosts.length > 0) {
+        await registerAppHosts({
+          hosts: appHosts.map((h) => ({
+            serverId: h.serverId,
+            label: h.label,
+            status: h.status,
+          })),
+        }).catch(() => undefined);
+      }
       const res = await fetchHub({});
       setData({
         bot: res.bot,
+        hosts: res.hosts,
         summary: res.summary,
         dispatchedWorkers: res.dispatchedWorkers,
         workspaces: res.workspaces,
@@ -97,11 +122,62 @@ export function PersonalBotHubScreen({
     } finally {
       setLoading(false);
     }
-  }, [fetchHub, toast]);
+  }, [appHosts, fetchHub, registerAppHosts, toast]);
 
   useEffect(() => {
     void loadHub();
-  }, [loadHub]);
+  }, [appHostsSig, loadHub]);
+
+  const hosts = data?.hosts ?? [];
+  const multiHost = hosts.length > 1;
+
+  const filteredWorkers = useMemo(() => {
+    const list = data?.dispatchedWorkers ?? [];
+    if (selectedHostId === "all") return list;
+    return list.filter((w) => w.hostId === selectedHostId);
+  }, [data?.dispatchedWorkers, selectedHostId]);
+
+  const filteredWorkspaces = useMemo(() => {
+    const list = data?.workspaces ?? [];
+    if (selectedHostId === "all") return list;
+    return list.filter((ws) => ws.hostId === selectedHostId);
+  }, [data?.workspaces, selectedHostId]);
+
+  const filteredSummary = useMemo(() => {
+    if (selectedHostId === "all") {
+      return (
+        data?.summary ?? {
+          running: 0,
+          attention: 0,
+          idle: 0,
+          stale: 0,
+          totalWorkspaces: 0,
+          totalAgents: 0,
+          onlineHosts: 0,
+        }
+      );
+    }
+    let running = 0;
+    let attention = 0;
+    let stale = 0;
+    let totalAgents = 0;
+    for (const ws of filteredWorkspaces) {
+      running += ws.runningCount;
+      attention += ws.attentionCount;
+      if (ws.isStale) stale++;
+      totalAgents += ws.agentCount;
+    }
+    return {
+      running,
+      attention,
+      idle: Math.max(0, totalAgents - running - attention),
+      stale,
+      totalWorkspaces: filteredWorkspaces.length,
+      totalAgents,
+      onlineHosts: hosts.filter((h) => h.serverId === selectedHostId && h.status === "online")
+        .length,
+    };
+  }, [data?.summary, filteredWorkspaces, hosts, selectedHostId]);
 
   const handleOpenBotChat = useCallback(async () => {
     setBusy(true);
@@ -151,10 +227,10 @@ export function PersonalBotHubScreen({
   );
 
   const handleArchiveWorkspace = useCallback(
-    async (workspaceId: string) => {
+    async (hostId: string, workspaceId: string) => {
       setBusy(true);
       try {
-        const res = await archiveWorkspace({ workspaceId });
+        const res = await archiveWorkspace({ hostId, workspaceId });
         if (!res.ok) {
           toast.error(res.error ?? "Failed to archive workspace");
           return;
@@ -177,7 +253,7 @@ export function PersonalBotHubScreen({
       title: t("routineDailyBriefTitle"),
       desc: t("routineDailyBriefDesc"),
       prompt:
-        "Call personal_bot_overview and give me a crisp daily briefing of all active workspaces, running agents, items needing attention, and recommended next actions.",
+        "Call personal_bot_overview and give me a crisp daily briefing grouped by host (local + remote) covering all active workspaces, running agents, items needing attention, and recommended next actions.",
     },
     {
       id: "stale-cleanup",
@@ -185,7 +261,7 @@ export function PersonalBotHubScreen({
       title: t("routineStaleCleanupTitle"),
       desc: t("routineStaleCleanupDesc"),
       prompt:
-        "Call personal_bot_overview, inspect all stale/idle workspaces, and present a clear list of workspaces that are safe to archive (ask for my confirmation before archiving).",
+        "Call personal_bot_overview, inspect all stale/idle workspaces across all hosts, and present a clear list grouped by host of workspaces safe to archive (ask for my confirmation before archiving).",
     },
     {
       id: "monitor-workers",
@@ -193,7 +269,7 @@ export function PersonalBotHubScreen({
       title: t("routineMonitorTitle"),
       desc: t("routineMonitorDesc"),
       prompt:
-        "Call personal_bot_overview and inspect every running or recently dispatched worker using personal_bot_inspect_worker, then summarize each worker's progress.",
+        "Call personal_bot_overview and inspect every running or recently dispatched worker across all hosts using personal_bot_inspect_worker, then summarize each worker's progress.",
     },
   ] as const;
 
@@ -206,7 +282,7 @@ export function PersonalBotHubScreen({
       }}
     >
       <View style={{ width: "100%", maxWidth: 760, gap: 18 }}>
-        {/* Alma-style centered commander header & segmented switcher */}
+        {/* Centered commander header & segmented switcher */}
         <View style={{ alignItems: "center", gap: 12, paddingTop: 4 }}>
           <View
             style={{
@@ -290,6 +366,90 @@ export function PersonalBotHubScreen({
               );
             })}
           </View>
+
+          {/* Multi-host filter bar */}
+          {multiHost && tab !== "routines" ? (
+            <View
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                justifyContent: "center",
+                gap: 6,
+              }}
+            >
+              <Pressable
+                onPress={() => setSelectedHostId("all")}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: 10,
+                  paddingVertical: 4,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor:
+                    selectedHostId === "all" ? theme.colors.accent : theme.colors.border,
+                  backgroundColor:
+                    selectedHostId === "all" ? theme.colors.surface2 : theme.colors.surface1,
+                }}
+              >
+                <Text
+                  style={{
+                    color:
+                      selectedHostId === "all"
+                        ? theme.colors.foreground
+                        : theme.colors.foregroundMuted,
+                    fontSize: 11.5,
+                    fontWeight: selectedHostId === "all" ? "600" : "400",
+                  }}
+                >
+                  {t("allHostsFilter")} ({hosts.length})
+                </Text>
+              </Pressable>
+              {hosts.map((h) => {
+                const active = selectedHostId === h.serverId;
+                const online = h.status === "online";
+                return (
+                  <Pressable
+                    key={h.serverId}
+                    onPress={() => setSelectedHostId(h.serverId)}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      paddingHorizontal: 10,
+                      paddingVertical: 4,
+                      borderRadius: 999,
+                      borderWidth: 1,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: active ? theme.colors.surface2 : theme.colors.surface1,
+                      opacity: online ? 1 : 0.6,
+                    }}
+                  >
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 999,
+                        backgroundColor: online
+                          ? theme.colors.statusSuccess
+                          : theme.colors.foregroundMuted,
+                      }}
+                    />
+                    <Text
+                      style={{
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                        fontSize: 11.5,
+                        fontWeight: active ? "600" : "400",
+                      }}
+                    >
+                      {h.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
         </View>
 
         {/* Tab 1: 对话 / Bot Commander */}
@@ -422,7 +582,7 @@ export function PersonalBotHubScreen({
                 </Pressable>
               </View>
 
-              {!loading && (data?.dispatchedWorkers.length ?? 0) === 0 ? (
+              {!loading && filteredWorkers.length === 0 ? (
                 <View
                   style={{
                     padding: 18,
@@ -443,15 +603,15 @@ export function PersonalBotHubScreen({
                   </Text>
                 </View>
               ) : (
-                (data?.dispatchedWorkers ?? []).map((worker) => {
+                filteredWorkers.map((worker) => {
                   const statusColor = resolveStatusColor(worker.status, theme.colors);
                   return (
                     <Pressable
-                      key={worker.agentId}
+                      key={`${worker.hostId}:${worker.agentId}`}
                       onPress={() =>
                         navigation?.openAgent({
                           agentId: worker.agentId,
-                          serverId: host.id,
+                          serverId: worker.hostId,
                           focusHost: true,
                         })
                       }
@@ -476,6 +636,20 @@ export function PersonalBotHubScreen({
                           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
                             {t("cardHeader")}
                           </Text>
+                          {multiHost ? (
+                            <View
+                              style={{
+                                paddingHorizontal: 6,
+                                paddingVertical: 1,
+                                borderRadius: 999,
+                                backgroundColor: theme.colors.surface2,
+                              }}
+                            >
+                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5 }}>
+                                {worker.hostLabel}
+                              </Text>
+                            </View>
+                          ) : null}
                         </View>
                         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
                           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
@@ -559,13 +733,12 @@ export function PersonalBotHubScreen({
         {/* Tab 2: 今日 / Workspace Lifecycle Dashboard */}
         {tab === "today" ? (
           <View style={{ gap: 14 }}>
-            {/* KPI Strip */}
             <View style={{ flexDirection: "row", gap: 8 }}>
               {[
-                { label: t("kpiRunning"), value: data?.summary.running ?? 0, color: theme.colors.accent },
-                { label: t("kpiAttention"), value: data?.summary.attention ?? 0, color: theme.colors.statusWarning },
-                { label: t("kpiIdle"), value: data?.summary.idle ?? 0, color: theme.colors.foregroundMuted },
-                { label: t("kpiStale"), value: data?.summary.stale ?? 0, color: theme.colors.statusDanger },
+                { label: t("kpiRunning"), value: filteredSummary.running, color: theme.colors.accent },
+                { label: t("kpiAttention"), value: filteredSummary.attention, color: theme.colors.statusWarning },
+                { label: t("kpiIdle"), value: filteredSummary.idle, color: theme.colors.foregroundMuted },
+                { label: t("kpiStale"), value: filteredSummary.stale, color: theme.colors.statusDanger },
               ].map((kpi) => (
                 <View
                   key={kpi.label}
@@ -597,7 +770,7 @@ export function PersonalBotHubScreen({
               }}
             >
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, fontWeight: "600" }}>
-                {t("workspacesSection")} ({data?.workspaces.length ?? 0})
+                {t("workspacesSection")} ({filteredWorkspaces.length})
               </Text>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
                 <Pressable
@@ -626,7 +799,7 @@ export function PersonalBotHubScreen({
               </View>
             </View>
 
-            {(data?.workspaces ?? []).length === 0 ? (
+            {filteredWorkspaces.length === 0 ? (
               <View
                 style={{
                   padding: 18,
@@ -641,9 +814,9 @@ export function PersonalBotHubScreen({
                 </Text>
               </View>
             ) : (
-              (data?.workspaces ?? []).map((ws) => (
+              filteredWorkspaces.map((ws) => (
                 <View
-                  key={ws.id}
+                  key={`${ws.hostId}:${ws.id}`}
                   style={{
                     borderRadius: 12,
                     borderWidth: 1,
@@ -657,13 +830,27 @@ export function PersonalBotHubScreen({
                   }}
                 >
                   <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
                       <Text
                         style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}
                         numberOfLines={1}
                       >
                         {ws.title}
                       </Text>
+                      {multiHost ? (
+                        <View
+                          style={{
+                            paddingHorizontal: 6,
+                            paddingVertical: 1.5,
+                            borderRadius: 999,
+                            backgroundColor: theme.colors.surface2,
+                          }}
+                        >
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5 }}>
+                            {ws.hostLabel}
+                          </Text>
+                        </View>
+                      ) : null}
                       {ws.isStale ? (
                         <View
                           style={{
@@ -693,12 +880,12 @@ export function PersonalBotHubScreen({
                         ws.primaryAgentId
                           ? navigation?.openAgent({
                               agentId: ws.primaryAgentId,
-                              serverId: host.id,
+                              serverId: ws.hostId,
                               focusHost: true,
                             })
                           : navigation?.openWorkspace({
                               workspaceId: ws.id,
-                              serverId: host.id,
+                              serverId: ws.hostId,
                               focusHost: true,
                             })
                       }
@@ -717,7 +904,7 @@ export function PersonalBotHubScreen({
                     </Pressable>
                     <Pressable
                       disabled={busy}
-                      onPress={() => void handleArchiveWorkspace(ws.id)}
+                      onPress={() => void handleArchiveWorkspace(ws.hostId, ws.id)}
                       style={({ pressed }) => ({
                         paddingHorizontal: 10,
                         paddingVertical: 5,

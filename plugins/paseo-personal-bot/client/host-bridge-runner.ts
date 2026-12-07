@@ -1,0 +1,291 @@
+import {
+  getPaseoClient,
+  type PluginClientContext,
+} from "@getpaseo/plugin/client";
+import {
+  BOT_DISPATCHED_BY_LABEL,
+  BOT_TASK_TITLE_LABEL,
+  hostBridgeReplyRpc,
+  type BridgeCommand,
+  type DispatchCardStatus,
+  type HubProjectItem,
+  type HubWorkerItem,
+  type HubWorkspaceItem,
+} from "../shared/contracts";
+
+function basenameLike(p: string): string {
+  const cleaned = p.replace(/[\\/]+$/, "");
+  const idx = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
+  return idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
+}
+
+function mapStatus(agent: {
+  archivedAt?: string | null;
+  requiresAttention?: boolean;
+  attentionReason?: string | null;
+  status: string;
+}): DispatchCardStatus {
+  if (agent.archivedAt) return "archived";
+  if (agent.requiresAttention && agent.attentionReason === "permission") return "needs_input";
+  if (agent.status === "running" || agent.status === "initializing") return "running";
+  if (agent.status === "error") return "failed";
+  return "idle";
+}
+
+async function resolveProviderForRemote(
+  api: ReturnType<typeof getPaseoClient>,
+  configured: string,
+): Promise<string> {
+  const trimmed = configured.trim();
+  if (trimmed) return trimmed;
+  try {
+    const recent = await api.agents.list({ scope: "active" });
+    const sorted = [...recent.entries]
+      .filter((e) => !e.agent.archivedAt && e.agent.provider)
+      .sort((a, b) => Date.parse(b.agent.updatedAt) - Date.parse(a.agent.updatedAt));
+    const latest = sorted[0]?.agent;
+    if (latest) {
+      return latest.model ? `${latest.provider}/${latest.model}` : latest.provider;
+    }
+  } catch {
+    // Fallback
+  }
+  try {
+    const snap = await api.providers.snapshot();
+    const first = (snap.entries ?? []).find((p) => p.enabled !== false);
+    if (first) return first.provider;
+  } catch {
+    // Fallback
+  }
+  return "claude";
+}
+
+async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
+  const api = getPaseoClient(cmd.serverId);
+  const p = cmd.payload;
+
+  if (cmd.action === "collect-host") {
+    const hostLabel = typeof p.hostLabel === "string" ? p.hostLabel : cmd.serverId;
+    const staleWorkspaceHours =
+      typeof p.staleWorkspaceHours === "number" ? p.staleWorkspaceHours : 24;
+
+    const [wsResult, agentResult, projectResult] = await Promise.all([
+      api.workspaces.list(),
+      api.agents.list({ scope: "active" }),
+      api.projects.list().catch(() => ({ projects: [] })),
+    ]);
+
+    const activeAgents = agentResult.entries
+      .map((e) => e.agent)
+      .filter((a) => !a.archivedAt && !a.background);
+
+    const wsNameById = new Map<string, string>();
+    for (const ws of wsResult.entries) {
+      wsNameById.set(
+        ws.id,
+        ws.title || ws.projectDisplayName || basenameLike(ws.workspaceDirectory),
+      );
+    }
+
+    const agentsByWorkspace = new Map<string, typeof activeAgents>();
+    let running = 0;
+    let attention = 0;
+    let idle = 0;
+
+    for (const agent of activeAgents) {
+      if (agent.workspaceId) {
+        const list = agentsByWorkspace.get(agent.workspaceId) ?? [];
+        list.push(agent);
+        agentsByWorkspace.set(agent.workspaceId, list);
+      }
+      if (agent.status === "running" || agent.status === "initializing") running++;
+      else if (agent.requiresAttention) attention++;
+      else idle++;
+    }
+
+    const nowMs = Date.now();
+    const staleThresholdMs = Math.max(1, staleWorkspaceHours) * 3_600_000;
+    let stale = 0;
+
+    const workspaces: HubWorkspaceItem[] = wsResult.entries.map((ws) => {
+      const wsAgents = (agentsByWorkspace.get(ws.id) ?? []).sort(
+        (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
+      );
+      const runningCount = wsAgents.filter(
+        (a) => a.status === "running" || a.status === "initializing",
+      ).length;
+      const attentionCount = wsAgents.filter((a) => Boolean(a.requiresAttention)).length;
+      const lastActivityAt = wsAgents[0]?.updatedAt ?? null;
+      const ageMs = lastActivityAt ? nowMs - Date.parse(lastActivityAt) : staleThresholdMs + 1;
+      const isStale = runningCount === 0 && attentionCount === 0 && ageMs >= staleThresholdMs;
+      if (isStale) stale++;
+
+      return {
+        hostId: cmd.serverId,
+        hostLabel,
+        id: ws.id,
+        projectId: ws.projectId,
+        projectName: ws.projectDisplayName,
+        title: ws.title || ws.projectDisplayName || basenameLike(ws.workspaceDirectory),
+        directory: ws.workspaceDirectory,
+        status: ws.status,
+        agentCount: wsAgents.length,
+        runningCount,
+        attentionCount,
+        primaryAgentId: wsAgents[0]?.id ?? null,
+        lastActivityAt,
+        isStale,
+      };
+    });
+
+    const dispatchedWorkers: HubWorkerItem[] = activeAgents
+      .filter((a) => Boolean(a.labels?.[BOT_DISPATCHED_BY_LABEL]) && Boolean(a.workspaceId))
+      .map((a) => ({
+        hostId: cmd.serverId,
+        hostLabel,
+        agentId: a.id,
+        workspaceId: a.workspaceId!,
+        workspaceName: wsNameById.get(a.workspaceId!) ?? basenameLike(a.cwd),
+        taskTitle: a.labels?.[BOT_TASK_TITLE_LABEL] || a.title || `Task ${a.id.slice(0, 7)}`,
+        provider: a.model ? `${a.provider}/${a.model}` : a.provider,
+        status: mapStatus(a),
+        updatedAt: a.updatedAt,
+      }));
+
+    const projects: HubProjectItem[] = (projectResult.projects ?? []).map((proj) => ({
+      hostId: cmd.serverId,
+      hostLabel,
+      id: proj.projectId,
+      displayName: proj.projectDisplayName,
+      rootPath: proj.projectRootPath,
+    }));
+
+    return {
+      running,
+      attention,
+      idle,
+      stale,
+      totalAgents: activeAgents.length,
+      workspaces,
+      dispatchedWorkers,
+      projects,
+    };
+  }
+
+  if (cmd.action === "dispatch-worker") {
+    const botAgentId = String(p.botAgentId ?? "");
+    const projectPathOrId = String(p.projectPathOrId ?? "").trim();
+    const taskTitle = String(p.taskTitle ?? "Worker Task");
+    const prompt = String(p.prompt ?? "");
+    const providerOverride = typeof p.providerOverride === "string" ? p.providerOverride : "";
+
+    let targetDir = projectPathOrId;
+    let projectName = basenameLike(targetDir) || targetDir;
+
+    try {
+      const projectList = await api.projects.list();
+      const matched = projectList.projects.find(
+        (proj) =>
+          proj.projectId === targetDir ||
+          proj.projectDisplayName.toLowerCase() === targetDir.toLowerCase() ||
+          proj.projectRootPath === targetDir,
+      );
+      if (matched) {
+        targetDir = matched.projectRootPath;
+        projectName = matched.projectDisplayName;
+      }
+    } catch {
+      // Proceed with path
+    }
+
+    const workspace = await api.workspaces.open(targetDir);
+    const workspaceName = workspace.name || projectName;
+    const provider = await resolveProviderForRemote(api, providerOverride);
+
+    const worker = await workspace.agents.create({
+      config: { provider },
+      title: taskTitle,
+      labels: {
+        [BOT_DISPATCHED_BY_LABEL]: botAgentId,
+        [BOT_TASK_TITLE_LABEL]: taskTitle.slice(0, 120),
+      },
+    });
+
+    void worker.send(prompt).catch(() => undefined);
+
+    return {
+      workspaceId: workspace.id,
+      workspaceName,
+      agentId: worker.id,
+      provider,
+    };
+  }
+
+  if (cmd.action === "inspect-worker") {
+    const agentId = String(p.agentId ?? "");
+    const handle = api.agents.ref(agentId);
+    const refreshed = await handle.refresh();
+    if (!refreshed?.agent) return null;
+    const tail = await handle.timeline.refetch({ direction: "tail", limit: 6 }).catch(() => null);
+    const recentMessages = (tail?.entries ?? [])
+      .filter((e) => e.item.type === "assistant_message" || e.item.type === "user_message")
+      .map((e) => ({
+        type: e.item.type,
+        text: "text" in e.item && typeof e.item.text === "string" ? e.item.text.slice(0, 600) : "",
+      }));
+
+    return {
+      agentId: refreshed.agent.id,
+      title: refreshed.agent.title,
+      status: refreshed.agent.status,
+      requiresAttention: refreshed.agent.requiresAttention,
+      attentionReason: refreshed.agent.attentionReason,
+      pendingPermissions: refreshed.agent.pendingPermissions?.length ?? 0,
+      updatedAt: refreshed.agent.updatedAt,
+      recentMessages,
+    };
+  }
+
+  if (cmd.action === "message-worker") {
+    const agentId = String(p.agentId ?? "");
+    const prompt = String(p.prompt ?? "");
+    void api.agents.ref(agentId).send(prompt).catch(() => undefined);
+    return { sent: true };
+  }
+
+  if (cmd.action === "archive-agent") {
+    const agentId = String(p.agentId ?? "");
+    await api.agents.ref(agentId).archive();
+    return { archived: true };
+  }
+
+  if (cmd.action === "archive-workspace") {
+    const workspaceId = String(p.workspaceId ?? "");
+    const res = await api.workspaces.archive(workspaceId);
+    return { archivedAt: res.archivedAt, error: res.error };
+  }
+
+  throw new Error(`Unsupported bridge action: ${String(cmd.action)}`);
+}
+
+export async function handleHostBridgeCommand(
+  client: PluginClientContext,
+  cmd: BridgeCommand,
+): Promise<void> {
+  try {
+    const data = await executeBridgeAction(cmd);
+    await client.rpc(hostBridgeReplyRpc, {
+      requestId: cmd.requestId,
+      ok: true,
+      data,
+    });
+  } catch (error) {
+    await client
+      .rpc(hostBridgeReplyRpc, {
+        requestId: cmd.requestId,
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      })
+      .catch(() => undefined);
+  }
+}

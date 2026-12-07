@@ -1,13 +1,39 @@
-import { defineRpc, defineSettings } from "@getpaseo/plugin";
+import { defineRpc, defineSettings, defineSubscription } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const BOT_ROLE_LABEL = "paseo-personal-bot.role";
 export const BOT_ROLE_COMMANDER = "commander";
 export const BOT_DISPATCHED_BY_LABEL = "paseo-personal-bot.dispatched-by";
 export const BOT_TASK_TITLE_LABEL = "paseo-personal-bot.task-title";
-
 export const PERSONAL_BOT_CARD_KIND = "personal-bot-dispatch-card";
 export const PERSONAL_BOT_HUB_SCREEN_ID = "personal-bot-hub";
+
+export const PersonalBotSettingsSchema = z.object({
+  botName: z.string().default("Personal Bot"),
+  provider: z.string().default(""),
+  workerProvider: z.string().default(""),
+  botDirectory: z.string().default(""),
+  autoReportWorkers: z.boolean().default(true),
+  notifyOnWorkerEvent: z.boolean().default(true),
+  staleWorkspaceHours: z.number().int().min(1).max(720).default(24),
+  customInstructions: z.string().default(""),
+});
+
+export type PersonalBotSettings = z.infer<typeof PersonalBotSettingsSchema>;
+
+export const DEFAULT_PERSONAL_BOT_SETTINGS: PersonalBotSettings =
+  PersonalBotSettingsSchema.parse({});
+
+export const personalBotSettings = defineSettings({
+  id: "personal-bot-settings",
+  scope: "host",
+  version: 1,
+  schema: PersonalBotSettingsSchema,
+  migrate(values) {
+    if (!values || typeof values !== "object") return DEFAULT_PERSONAL_BOT_SETTINGS;
+    return PersonalBotSettingsSchema.parse(values);
+  },
+});
 
 export const DispatchCardStatusSchema = z.enum([
   "running",
@@ -21,6 +47,8 @@ export type DispatchCardStatus = z.infer<typeof DispatchCardStatusSchema>;
 
 export const DispatchCardDataSchema = z.object({
   taskTitle: z.string(),
+  hostId: z.string().optional(),
+  hostLabel: z.string().optional(),
   workspaceId: z.string(),
   workspaceName: z.string(),
   agentId: z.string(),
@@ -30,54 +58,18 @@ export const DispatchCardDataSchema = z.object({
 });
 export type DispatchCardData = z.infer<typeof DispatchCardDataSchema>;
 
-export const personalBotSettingsSchema = z.object({
-  botName: z.string().default("Personal Bot"),
-  provider: z.string().default(""),
-  workerProvider: z.string().default(""),
-  botDirectory: z.string().default(""),
-  autoReportWorkers: z.boolean().default(true),
-  notifyOnWorkerEvent: z.boolean().default(true),
-  staleWorkspaceHours: z.number().int().min(1).max(720).default(24),
-  customInstructions: z.string().default(""),
-});
-
-export type PersonalBotSettings = z.infer<typeof personalBotSettingsSchema>;
-
-export const DEFAULT_PERSONAL_BOT_SETTINGS: PersonalBotSettings = {
-  botName: "Personal Bot",
-  provider: "",
-  workerProvider: "",
-  botDirectory: "",
-  autoReportWorkers: true,
-  notifyOnWorkerEvent: true,
-  staleWorkspaceHours: 24,
-  customInstructions: "",
-};
-
-export const personalBotSettings = defineSettings({
-  id: "personal-bot-settings",
-  scope: "host",
-  version: 1,
-  schema: personalBotSettingsSchema,
-});
-
-export const HubWorkspaceItemSchema = z.object({
-  id: z.string(),
-  projectId: z.string(),
-  projectName: z.string(),
-  title: z.string(),
-  directory: z.string(),
+export const HubHostItemSchema = z.object({
+  serverId: z.string(),
+  label: z.string(),
   status: z.string(),
-  agentCount: z.number(),
-  runningCount: z.number(),
-  attentionCount: z.number(),
-  primaryAgentId: z.string().nullable(),
-  lastActivityAt: z.string().nullable(),
-  isStale: z.boolean(),
+  isSelf: z.boolean(),
+  transport: z.enum(["self", "daemon", "app-bridge"]),
 });
-export type HubWorkspaceItem = z.infer<typeof HubWorkspaceItemSchema>;
+export type HubHostItem = z.infer<typeof HubHostItemSchema>;
 
 export const HubWorkerItemSchema = z.object({
+  hostId: z.string(),
+  hostLabel: z.string(),
   agentId: z.string(),
   workspaceId: z.string(),
   workspaceName: z.string(),
@@ -88,7 +80,27 @@ export const HubWorkerItemSchema = z.object({
 });
 export type HubWorkerItem = z.infer<typeof HubWorkerItemSchema>;
 
+export const HubWorkspaceItemSchema = z.object({
+  hostId: z.string(),
+  hostLabel: z.string(),
+  id: z.string(),
+  projectId: z.string(),
+  projectName: z.string(),
+  title: z.string(),
+  directory: z.string(),
+  status: z.string(),
+  agentCount: z.number().int(),
+  runningCount: z.number().int(),
+  attentionCount: z.number().int(),
+  primaryAgentId: z.string().nullable(),
+  lastActivityAt: z.string().nullable(),
+  isStale: z.boolean(),
+});
+export type HubWorkspaceItem = z.infer<typeof HubWorkspaceItemSchema>;
+
 export const HubProjectItemSchema = z.object({
+  hostId: z.string(),
+  hostLabel: z.string(),
   id: z.string(),
   displayName: z.string(),
   rootPath: z.string(),
@@ -101,6 +113,8 @@ export const getHubStateRpc = defineRpc({
   output: z.object({
     bot: z
       .object({
+        hostId: z.string(),
+        hostLabel: z.string(),
         workspaceId: z.string(),
         agentId: z.string(),
         status: z.string(),
@@ -108,13 +122,15 @@ export const getHubStateRpc = defineRpc({
         title: z.string(),
       })
       .nullable(),
+    hosts: z.array(HubHostItemSchema),
     summary: z.object({
-      running: z.number(),
-      attention: z.number(),
-      idle: z.number(),
-      stale: z.number(),
-      totalWorkspaces: z.number(),
-      totalAgents: z.number(),
+      running: z.number().int(),
+      attention: z.number().int(),
+      idle: z.number().int(),
+      stale: z.number().int(),
+      totalWorkspaces: z.number().int(),
+      totalAgents: z.number().int(),
+      onlineHosts: z.number().int(),
     }),
     dispatchedWorkers: z.array(HubWorkerItemSchema),
     workspaces: z.array(HubWorkspaceItemSchema),
@@ -156,10 +172,62 @@ export const sendToBotRpc = defineRpc({
 export const archiveWorkspaceRpc = defineRpc({
   name: "personal-bot.archive-workspace",
   input: z.object({
+    hostId: z.string().optional(),
     workspaceId: z.string().min(1),
   }),
   output: z.object({
     ok: z.boolean(),
     error: z.string().optional(),
+  }),
+});
+
+export const AppHostDescriptorSchema = z.object({
+  serverId: z.string(),
+  label: z.string(),
+  status: z.string(),
+});
+export type AppHostDescriptor = z.infer<typeof AppHostDescriptorSchema>;
+
+export const registerAppHostsRpc = defineRpc({
+  name: "personal-bot.register-app-hosts",
+  input: z.object({
+    hosts: z.array(AppHostDescriptorSchema),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+  }),
+});
+
+export const BridgeCommandSchema = z.object({
+  requestId: z.string(),
+  serverId: z.string(),
+  action: z.enum([
+    "collect-host",
+    "dispatch-worker",
+    "inspect-worker",
+    "message-worker",
+    "archive-agent",
+    "archive-workspace",
+  ]),
+  payload: z.record(z.string(), z.unknown()),
+});
+export type BridgeCommand = z.infer<typeof BridgeCommandSchema>;
+
+export const hostBridgeSub = defineSubscription({
+  name: "personal-bot.host-bridge",
+  input: z.object({}),
+  event: BridgeCommandSchema,
+});
+
+export const hostBridgeReplyRpc = defineRpc({
+  name: "personal-bot.host-bridge-reply",
+  input: z.object({
+    requestId: z.string(),
+    ok: z.boolean(),
+    data: z.unknown().optional(),
+    error: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
   }),
 });
