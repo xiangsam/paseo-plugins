@@ -19,6 +19,12 @@ export type SenseGuardMode = z.infer<typeof SenseGuardModeSchema>;
 export const TaskRiskLevelSchema = z.enum(["low", "medium", "high"]);
 export type TaskRiskLevel = z.infer<typeof TaskRiskLevelSchema>;
 
+export const WorkspaceIsolationModeSchema = z.enum(["auto", "worktree", "directory"]);
+export type WorkspaceIsolationMode = z.infer<typeof WorkspaceIsolationModeSchema>;
+
+export const WorktreeActionSchema = z.enum(["branch-off", "checkout"]);
+export type WorktreeAction = z.infer<typeof WorktreeActionSchema>;
+
 export const PersonalBotSettingsSchema = z.object({
   botName: z.string().default("Personal Bot"),
   provider: z.string().default(""),

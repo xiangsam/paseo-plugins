@@ -14,6 +14,8 @@ import {
   type HubWorkspaceItem,
   type TaskRiskLevel,
   type WorkerPermissionPolicy,
+  type WorkspaceIsolationMode,
+  type WorktreeAction,
 } from "../shared/contracts";
 import { extractProviderId, pickWorkerModeId } from "../shared/worker-mode";
 
@@ -21,6 +23,19 @@ function basenameLike(p: string): string {
   const cleaned = p.replace(/[\\/]+$/, "");
   const idx = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
   return idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
+}
+
+function normalizeDirLike(p: string): string {
+  return p.replace(/[\\/]+$/, "");
+}
+
+function toWorktreeSlugLike(input: string): string {
+  const cleaned = input
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  return cleaned || `task-${Date.now().toString(36).slice(-5)}`;
 }
 
 function mapStatus(agent: {
@@ -184,13 +199,25 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
     const prompt = String(p.prompt ?? "");
     const providerOverride = typeof p.providerOverride === "string" ? p.providerOverride : "";
 
+    const isolation: WorkspaceIsolationMode =
+      p.isolation === "worktree" || p.isolation === "directory" ? p.isolation : "auto";
+    const worktreeAction: WorktreeAction =
+      p.worktreeAction === "checkout" ? "checkout" : "branch-off";
+    const baseBranch = typeof p.baseBranch === "string" ? p.baseBranch.trim() : "";
+    const branchName = typeof p.branchName === "string" ? p.branchName.trim() : "";
+    const riskLevelEarly: TaskRiskLevel =
+      p.riskLevel === "low" || p.riskLevel === "high" ? p.riskLevel : "medium";
+
     let workspace: Awaited<ReturnType<typeof api.workspaces.open>>;
     let workspaceName: string;
+    let workspaceDirectory: string | undefined;
+    let worktreeCreated = false;
 
     if (workspaceId) {
       const ref = api.workspaces.ref(workspaceId);
       const snap = await ref.refresh().catch(() => null);
       workspace = ref;
+      workspaceDirectory = snap?.workspaceDirectory ?? undefined;
       workspaceName =
         snap?.title ||
         snap?.projectDisplayName ||
@@ -199,6 +226,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
     } else {
       let targetDir = projectPathOrId;
       let projectName = basenameLike(targetDir) || targetDir;
+      let matchedProjectId: string | undefined;
 
       try {
         const projectList = await api.projects.list();
@@ -211,13 +239,81 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
         if (matched) {
           targetDir = matched.projectRootPath;
           projectName = matched.projectDisplayName;
+          matchedProjectId = matched.projectId;
         }
       } catch {
         // Proceed with path
       }
 
-      workspace = await api.workspaces.open(targetDir);
-      workspaceName = workspace.name || projectName;
+      let busyMainCheckout = false;
+      if (isolation === "auto" && riskLevelEarly !== "low" && !branchName && !baseBranch) {
+        try {
+          const normTarget = normalizeDirLike(targetDir);
+          const [wsRes, agRes] = await Promise.all([
+            api.workspaces.list(),
+            api.agents.list({ scope: "active" }),
+          ]);
+          const mainIds = new Set(
+            wsRes.entries
+              .filter(
+                (ws) =>
+                  normalizeDirLike(ws.workspaceDirectory ?? ws.projectRootPath) === normTarget,
+              )
+              .map((ws) => ws.id),
+          );
+          busyMainCheckout = agRes.entries.some(
+            (e) =>
+              !e.agent.archivedAt &&
+              !e.agent.background &&
+              e.agent.workspaceId != null &&
+              mainIds.has(e.agent.workspaceId) &&
+              (e.agent.status === "running" ||
+                e.agent.status === "initializing" ||
+                Boolean(e.agent.requiresAttention)),
+          );
+        } catch {
+          busyMainCheckout = false;
+        }
+      }
+
+      const shouldCreateWorktree =
+        isolation === "worktree" ||
+        (isolation === "auto" && (Boolean(branchName || baseBranch) || busyMainCheckout));
+
+      if (shouldCreateWorktree) {
+        const slug = toWorktreeSlugLike(branchName || taskTitle);
+        try {
+          workspace = await api.workspaces.create({
+            title: taskTitle.slice(0, 64),
+            source: {
+              kind: "worktree",
+              cwd: targetDir,
+              ...(matchedProjectId ? { projectId: matchedProjectId } : {}),
+              action: worktreeAction,
+              ...(baseBranch ? { baseBranch } : {}),
+              ...(branchName
+                ? worktreeAction === "checkout"
+                  ? { refName: branchName }
+                  : { branchName }
+                : {}),
+              worktreeSlug: slug,
+            },
+          });
+          const snap = await workspace.refresh().catch(() => null);
+          workspaceDirectory = snap?.workspaceDirectory ?? undefined;
+          workspaceName = snap?.title || workspace.name || `${projectName} · ${slug}`;
+          worktreeCreated = true;
+        } catch (err) {
+          if (isolation === "worktree") throw err;
+          workspace = await api.workspaces.open(targetDir);
+          workspaceDirectory = targetDir;
+          workspaceName = workspace.name || projectName;
+        }
+      } else {
+        workspace = await api.workspaces.open(targetDir);
+        workspaceDirectory = targetDir;
+        workspaceName = workspace.name || projectName;
+      }
     }
     const provider = await resolveProviderForRemote(api, providerOverride);
     const permissionPolicy: WorkerPermissionPolicy =
@@ -261,6 +357,9 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
     return {
       workspaceId: workspace.id,
       workspaceName,
+      workspaceDirectory,
+      worktreeCreated,
+      ...(branchName ? { branchName } : {}),
       agentId: worker.id,
       provider,
       modeId,

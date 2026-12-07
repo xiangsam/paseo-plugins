@@ -110,17 +110,26 @@ export default function contribute(client: PluginClientContext) {
     workspaceId: string,
     terminalTab: PluginLayoutTab,
     terminalId: string,
-    agentId: string,
+    agentId?: string,
   ) {
     if (busyWorkspaces.has(workspaceId)) return;
     busyWorkspaces.add(workspaceId);
     controllers.get(workspaceId)?.refreshButton();
 
     try {
-      const res = await client.rpc(returnToChatRpc, { terminalId, agentId });
+      const res = await client.rpc(returnToChatRpc, {
+        workspaceId,
+        terminalId,
+        ...(agentId ? { agentId } : {}),
+      });
+      if (!res.ok) {
+        return;
+      }
       clearTerminalHandoff(terminalId);
 
       const resolvedAgentId = res.agentId ?? agentId;
+      if (!resolvedAgentId) return;
+
       const layout = client.workspaceLayout(workspaceId);
       const placement = terminalTab.paneId
         ? ({ type: "pane", paneId: terminalTab.paneId } as const)
@@ -141,25 +150,23 @@ export default function contribute(client: PluginClientContext) {
     const busy = busyWorkspaces.has(workspaceId);
     const focused = getFocusedTab(workspaceId);
 
-    // Case 1: Active tab is a handoff TUI terminal -> 1-click return to synced Agent Chat
+    // Case 1: Active tab is any Terminal -> 1-click return/promote to synced Agent Chat
     if (
       focused?.panelId === "paseo/terminal" &&
       typeof focused.params.terminalId === "string"
     ) {
       const terminalId = focused.params.terminalId;
       const mappedAgentId = getAgentForTerminal(terminalId);
-      if (mappedAgentId) {
-        return {
-          title: msg("toggleToChatTitle"),
-          label: msg("toggleToChat"),
-          icon: "MessageSquare" as const,
-          disabled: busy,
-          behavior: {
-            kind: "action" as const,
-            onPress: () => void switchTuiTabBackToChat(workspaceId, focused, terminalId, mappedAgentId),
-          },
-        };
-      }
+      return {
+        title: msg("toggleToChatTitle"),
+        label: msg("toggleToChat"),
+        icon: "MessageSquare" as const,
+        disabled: busy,
+        behavior: {
+          kind: "action" as const,
+          onPress: () => void switchTuiTabBackToChat(workspaceId, focused, terminalId, mappedAgentId),
+        },
+      };
     }
 
     // Case 2: Active tab is an Agent chat -> 1-click in-place switch to TUI terminal
@@ -291,9 +298,7 @@ export default function contribute(client: PluginClientContext) {
     ) {
       const terminalId = focused.params.terminalId;
       const mappedAgentId = getAgentForTerminal(terminalId);
-      if (mappedAgentId) {
-        await switchTuiTabBackToChat(context.workspace.id, focused, terminalId, mappedAgentId);
-      }
+      await switchTuiTabBackToChat(context.workspace.id, focused, terminalId, mappedAgentId);
     }
   }
 

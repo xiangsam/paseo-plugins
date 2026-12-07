@@ -21,6 +21,8 @@ import {
   type PersonalBotSettings,
   type TaskRiskLevel,
   type WorkerPermissionPolicy,
+  type WorkspaceIsolationMode,
+  type WorktreeAction,
 } from "../shared/contracts";
 import { extractProviderId, pickWorkerModeId } from "../shared/worker-mode";
 import type { MultiHostBridge } from "./host-bridge";
@@ -684,6 +686,46 @@ function frameWorkerPrompt(
   return parts.join("\n");
 }
 
+function toWorktreeSlug(input: string): string {
+  const cleaned = input
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 32);
+  return cleaned || `task-${crypto.randomUUID().slice(0, 6)}`;
+}
+
+async function hasBusyMainCheckout(
+  api: PaseoApi,
+  targetDir: string,
+): Promise<boolean> {
+  try {
+    const normTarget = normalizeDir(targetDir);
+    const [wsRes, agRes] = await Promise.all([
+      api.workspaces.list(),
+      api.agents.list({ scope: "active" }),
+    ]);
+    const mainWsIds = new Set(
+      wsRes.entries
+        .filter((ws) => normalizeDir(ws.workspaceDirectory ?? ws.projectRootPath) === normTarget)
+        .map((ws) => ws.id),
+    );
+    if (mainWsIds.size === 0) return false;
+    return agRes.entries.some(
+      (e) =>
+        !e.agent.archivedAt &&
+        !e.agent.background &&
+        e.agent.workspaceId != null &&
+        mainWsIds.has(e.agent.workspaceId) &&
+        (e.agent.status === "running" ||
+          e.agent.status === "initializing" ||
+          Boolean(e.agent.requiresAttention)),
+    );
+  } catch {
+    return false;
+  }
+}
+
 async function dispatchDirectOnApi(input: {
   api: PaseoApi;
   settings: PersonalBotSettings;
@@ -694,11 +736,18 @@ async function dispatchDirectOnApi(input: {
   prompt: string;
   riskLevel: TaskRiskLevel;
   verificationCriteria?: string;
+  isolation?: WorkspaceIsolationMode;
+  worktreeAction?: WorktreeAction;
+  baseBranch?: string;
+  branchName?: string;
   providerOverride?: string;
   modeIdOverride?: string;
 }): Promise<{
   workspaceId: string;
   workspaceName: string;
+  workspaceDirectory?: string;
+  worktreeCreated: boolean;
+  branchName?: string;
   agentId: string;
   provider: string;
   modeId?: string;
@@ -713,17 +762,25 @@ async function dispatchDirectOnApi(input: {
     prompt,
     riskLevel,
     verificationCriteria,
+    isolation = "auto",
+    worktreeAction = "branch-off",
+    baseBranch,
+    branchName,
     providerOverride,
     modeIdOverride,
   } = input;
 
   let workspace: Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>;
   let workspaceName: string;
+  let workspaceDirectory: string | undefined;
+  let worktreeCreated = false;
+  const resolvedBranchName: string | undefined = branchName?.trim() || undefined;
 
   if (workspaceId?.trim()) {
     const ref = api.workspaces.ref(workspaceId.trim());
     const snap = await ref.refresh().catch(() => null);
     workspace = ref;
+    workspaceDirectory = snap?.workspaceDirectory ?? undefined;
     workspaceName =
       snap?.title ||
       snap?.projectDisplayName ||
@@ -735,6 +792,7 @@ async function dispatchDirectOnApi(input: {
       throw new Error("Either workspaceId or project must be provided.");
     }
     let projectName = path.basename(targetDir) || targetDir;
+    let matchedProjectId: string | undefined;
 
     try {
       const projectList = await api.projects.list();
@@ -747,6 +805,7 @@ async function dispatchDirectOnApi(input: {
       if (matched) {
         targetDir = matched.projectRootPath;
         projectName = matched.projectDisplayName;
+        matchedProjectId = matched.projectId;
       }
     } catch {
       // Proceed with direct path
@@ -756,8 +815,50 @@ async function dispatchDirectOnApi(input: {
       targetDir = path.join(os.homedir(), targetDir.slice(1));
     }
 
-    workspace = await api.workspaces.open(targetDir);
-    workspaceName = workspace.name || projectName;
+    const explicitBranchRequested = Boolean(branchName?.trim() || baseBranch?.trim());
+    const shouldCreateWorktree =
+      isolation === "worktree" ||
+      (isolation === "auto" &&
+        (explicitBranchRequested ||
+          (riskLevel !== "low" && (await hasBusyMainCheckout(api, targetDir)))));
+
+    if (shouldCreateWorktree) {
+      const slug = toWorktreeSlug(branchName?.trim() || taskTitle);
+      try {
+        workspace = await api.workspaces.create({
+          title: taskTitle.slice(0, 64),
+          source: {
+            kind: "worktree",
+            cwd: targetDir,
+            ...(matchedProjectId ? { projectId: matchedProjectId } : {}),
+            action: worktreeAction,
+            ...(baseBranch?.trim() ? { baseBranch: baseBranch.trim() } : {}),
+            ...(branchName?.trim()
+              ? worktreeAction === "checkout"
+                ? { refName: branchName.trim() }
+                : { branchName: branchName.trim() }
+              : {}),
+            worktreeSlug: slug,
+          },
+        });
+        const snap = await workspace.refresh().catch(() => null);
+        workspaceDirectory = snap?.workspaceDirectory ?? undefined;
+        workspaceName = snap?.title || workspace.name || `${projectName} · ${slug}`;
+        worktreeCreated = true;
+      } catch (err) {
+        if (isolation === "worktree") {
+          throw err;
+        }
+        // In auto mode (e.g. non-git folder), gracefully fall back to main directory workspace
+        workspace = await api.workspaces.open(targetDir);
+        workspaceDirectory = targetDir;
+        workspaceName = workspace.name || projectName;
+      }
+    } else {
+      workspace = await api.workspaces.open(targetDir);
+      workspaceDirectory = targetDir;
+      workspaceName = workspace.name || projectName;
+    }
   }
 
   const provider = await resolvePreferredProvider(
@@ -789,6 +890,9 @@ async function dispatchDirectOnApi(input: {
   return {
     workspaceId: workspace.id,
     workspaceName,
+    workspaceDirectory,
+    worktreeCreated,
+    branchName: resolvedBranchName,
     agentId: worker.id,
     provider,
     modeId,
@@ -807,6 +911,10 @@ export async function dispatchWorkerAcrossHosts(input: {
   prompt: string;
   riskLevel?: TaskRiskLevel;
   verificationCriteria?: string;
+  isolation?: WorkspaceIsolationMode;
+  worktreeAction?: WorktreeAction;
+  baseBranch?: string;
+  branchName?: string;
   providerOverride?: string;
   modeIdOverride?: string;
   onRemoteDispatched?: (worker: {
@@ -825,6 +933,9 @@ export async function dispatchWorkerAcrossHosts(input: {
   hostLabel: string;
   workspaceId: string;
   workspaceName: string;
+  workspaceDirectory?: string;
+  worktreeCreated?: boolean;
+  branchName?: string;
   agentId: string;
   provider: string;
 }> {
@@ -839,6 +950,10 @@ export async function dispatchWorkerAcrossHosts(input: {
     taskTitle,
     prompt,
     verificationCriteria,
+    isolation,
+    worktreeAction,
+    baseBranch,
+    branchName,
     providerOverride,
     modeIdOverride,
   } = input;
@@ -886,6 +1001,9 @@ export async function dispatchWorkerAcrossHosts(input: {
   let result: {
     workspaceId: string;
     workspaceName: string;
+    workspaceDirectory?: string;
+    worktreeCreated?: boolean;
+    branchName?: string;
     agentId: string;
     provider: string;
     modeId?: string;
@@ -902,6 +1020,10 @@ export async function dispatchWorkerAcrossHosts(input: {
       prompt,
       riskLevel,
       verificationCriteria,
+      isolation,
+      worktreeAction,
+      baseBranch,
+      branchName,
       providerOverride,
       modeIdOverride,
     });
@@ -917,6 +1039,10 @@ export async function dispatchWorkerAcrossHosts(input: {
       prompt,
       riskLevel,
       verificationCriteria,
+      isolation,
+      worktreeAction,
+      baseBranch,
+      branchName,
       providerOverride,
       modeIdOverride,
     });
@@ -928,6 +1054,10 @@ export async function dispatchWorkerAcrossHosts(input: {
       taskTitle,
       prompt: frameWorkerPrompt(prompt, settings, riskLevel, verificationCriteria),
       riskLevel,
+      ...(isolation ? { isolation } : {}),
+      ...(worktreeAction ? { worktreeAction } : {}),
+      ...(baseBranch?.trim() ? { baseBranch: baseBranch.trim() } : {}),
+      ...(branchName?.trim() ? { branchName: branchName.trim() } : {}),
       providerOverride: providerOverride?.trim() || settings.workerProvider || settings.provider,
       workerPermissionMode: settings.workerPermissionMode ?? "auto",
       ...(modeIdOverride?.trim() ? { modeIdOverride: modeIdOverride.trim() } : {}),

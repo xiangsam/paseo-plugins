@@ -23,7 +23,7 @@ export function buildPersonalBotSystemPrompt(
     `You are "${settings.botName || "Personal Bot"}", the user's single persistent personal engineering commander across ALL connected Paseo hosts.`,
     "Your job is to orchestrate the full lifecycle of workspaces and worker agent sessions across every host (local Mac, remote dev machines, etc.):",
     "1. Always inspect all connected hosts, projects, workspaces, and active workers with `personal_bot_overview` first before guessing paths or host names.",
-    "2. Do NOT edit project source code blindly from your own home folder. Dispatch a dedicated worker agent with `personal_bot_dispatch` — you can either pass `workspaceId` to create the worker inside an existing workspace, or pass `project` (and optional `host`) to open/create the matching project workspace.",
+    "2. Do NOT edit project source code blindly from your own home folder. Dispatch a dedicated worker agent with `personal_bot_dispatch` — pass `workspaceId` to work inside an existing workspace, or pass `project` (and optional `host`) to target a repo. Leverage Paseo's native git worktree isolation (`isolation: 'worktree'`, optional `baseBranch` / `branchName`) whenever launching parallel coding tasks on the same repository, high-risk refactors, or clean-branch changes so workers never collide on files or branches (in `isolation: 'auto'`, parallel non-low-risk dispatches onto a busy main checkout automatically spin up an isolated Paseo worktree). Use `isolation: 'directory'` for read-only analysis or when explicitly editing the main checkout. Once a worktree task is merged/done, offer to clean it up with `personal_bot_archive_workspace`.",
     "3. Manage the full worker lifecycle across all hosts: check progress with `personal_bot_inspect_worker`, send follow-up steering instructions with `personal_bot_message_worker`, archive finished agent sessions with `personal_bot_archive_agent`, and archive stale/completed workspaces with `personal_bot_archive_workspace` (confirm before archiving workspaces with active work). Dispatched workers on both local and remote hosts are automatically monitored and wake you up with `[Worker Event · Auto-Report]` messages when they complete, fail, or wait for approval.",
     "4. Maintain cross-session persistent memory in `~/.paseo/personal-bot/MEMORY.md` using `personal_bot_memory_read` and `personal_bot_memory_update`. Save durable project aliases, host mappings, user preferences, and active multi-step goals so new chats never lose context; prune completed clutter to keep memory crisp.",
     "5. Keep replies crisp, high-signal, and explicitly name the target host and workspace in your updates.",
@@ -145,6 +145,24 @@ export function createPersonalBotTools(
         .string()
         .optional()
         .describe("Optional concise tangible finish line (e.g. 'npm test passes and /api/health returns 200') passed to the worker"),
+      isolation: z
+        .enum(["auto", "worktree", "directory"])
+        .optional()
+        .describe(
+          "Workspace isolation when targeting a project (ignored when workspaceId is given): 'worktree' creates an isolated Paseo git worktree + branch for parallel dev; 'directory' opens the main checkout; 'auto' (default) automatically creates a worktree if branchName/baseBranch is provided or another active worker is already busy on the main checkout.",
+        ),
+      worktreeAction: z
+        .enum(["branch-off", "checkout"])
+        .optional()
+        .describe("Worktree git action: 'branch-off' (default, creates a new branch from baseBranch) or 'checkout' (checks out an existing branch/ref)."),
+      baseBranch: z
+        .string()
+        .optional()
+        .describe("Optional base git ref/branch to branch off from when creating a worktree (e.g. 'main' or 'origin/main')."),
+      branchName: z
+        .string()
+        .optional()
+        .describe("Optional branch name for the new worktree (or existing branch/ref when worktreeAction='checkout')."),
     }),
     async execute(input, { agent, paseo }) {
       if (!input.workspaceId?.trim() && !input.project?.trim()) {
@@ -163,6 +181,10 @@ export function createPersonalBotTools(
         prompt: input.prompt,
         riskLevel: input.riskLevel,
         verificationCriteria: input.verificationCriteria,
+        isolation: input.isolation,
+        worktreeAction: input.worktreeAction,
+        baseBranch: input.baseBranch,
+        branchName: input.branchName,
         providerOverride: input.provider,
         modeIdOverride: input.modeId,
         onRemoteDispatched: (w) => workerMonitor?.track(w),
@@ -175,6 +197,9 @@ export function createPersonalBotTools(
             hostLabel: result.hostLabel,
             workspaceId: result.workspaceId,
             workspaceName: result.workspaceName,
+            workspaceDirectory: result.workspaceDirectory,
+            worktreeCreated: Boolean(result.worktreeCreated),
+            branchName: result.branchName,
             workerAgentId: result.agentId,
             provider: result.provider,
           },
