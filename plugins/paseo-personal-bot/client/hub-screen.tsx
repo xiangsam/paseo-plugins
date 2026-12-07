@@ -26,7 +26,7 @@ import type { ModelChoice, ThinkingChoice } from "./model-picker";
 import { RoutinesTab } from "./routines-tab";
 import { messages } from "./translations";
 import { usePaseoTypography } from "./typography";
-import { useBotChat } from "./use-bot-chat";
+import { seedEmptyBotChatCache, useBotChat } from "./use-bot-chat";
 
 type HubTab = "chat" | "today" | "routines" | "memory";
 
@@ -222,6 +222,7 @@ export function PersonalBotHubScreen({
         toast.error(res.error ?? "Failed to create new Personal Bot thread");
         return;
       }
+      seedEmptyBotChatCache(host.id, res.agentId);
       setSelectedBotAgentId(res.agentId);
       setTab("chat");
       await loadHub();
@@ -261,6 +262,7 @@ export function PersonalBotHubScreen({
           toast.error(res.error ?? "Failed to switch model");
           return;
         }
+        seedEmptyBotChatCache(host.id, res.agentId);
         setSelectedBotAgentId(res.agentId);
         setPendingUserText(null);
         toast.show(`${t("modelSwitchedToast")}: ${choice.label}`, { variant: "success" });
@@ -300,6 +302,7 @@ export function PersonalBotHubScreen({
           toast.error(res.error ?? "Failed to switch reasoning effort");
           return;
         }
+        seedEmptyBotChatCache(host.id, res.agentId);
         setSelectedBotAgentId(res.agentId);
         setPendingUserText(null);
         toast.show(`${t("thinkingSwitchedToast")}: ${choice.label}`, { variant: "success" });
@@ -496,6 +499,7 @@ export function PersonalBotHubScreen({
         <BotChatView
           theme={theme}
           compact={layout.compact}
+          hubLoading={data === null}
           botName={botName}
           botHostId={host.id}
           activeBotAgentId={activeBotAgentId}

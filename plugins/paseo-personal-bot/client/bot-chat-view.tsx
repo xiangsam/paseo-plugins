@@ -1,7 +1,7 @@
 import { type PluginScreenProps, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, ProviderIcon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { KeyboardAvoidingView, Platform, Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Keyboard, KeyboardAvoidingView, Platform, Pressable, Text, View } from "react-native";
 import {
   type DispatchCardData,
   DispatchCardDataSchema,
@@ -14,6 +14,7 @@ import { useLiveWorkerStatus } from "./live-worker-status";
 import { MarkdownView } from "./markdown";
 import {
   formatShortModelLabel,
+  MobileAgentSettingsPanel,
   type ModelChoice,
   ModelPickerPanel,
   type ThinkingChoice,
@@ -31,6 +32,7 @@ type TranslateFn = ReturnType<typeof useTranslation<typeof messages.resources.en
 interface BotChatViewProps {
   theme: PluginTheme;
   compact: boolean;
+  hubLoading?: boolean;
   botName: string;
   botHostId: string;
   activeBotAgentId: string | null;
@@ -736,7 +738,19 @@ const BotComposer = memo(function BotComposer({
   const { t } = useTranslation(messages);
   const [prompt, setPrompt] = useState("");
   const [composerFocused, setComposerFocused] = useState(false);
-  const [openMenu, setOpenMenu] = useState<"none" | "model" | "thinking">("none");
+  const [openMenu, setOpenMenu] = useState<"none" | "model" | "thinking" | "settings">("none");
+  const [mobileModelCameFromSettings, setMobileModelCameFromSettings] = useState(false);
+
+  const openPickerMenu = useCallback(
+    (target: "model" | "thinking" | "settings") => {
+      if (Platform.OS !== "web" || compact) {
+        Keyboard.dismiss();
+      }
+      setMobileModelCameFromSettings(false);
+      setOpenMenu((prev) => (prev === target ? "none" : target));
+    },
+    [compact],
+  );
   const baseMinHeight = hasMessages ? 40 : 64;
   const [inputHeight, setInputHeight] = useState<number>(baseMinHeight);
   const isComposingRef = useRef(false);
@@ -900,65 +914,94 @@ const BotComposer = memo(function BotComposer({
       ) : null}
 
       {!useFloatingPopover ? (
-        <>
-          <Modal
-            title={t("modelModalTitle")}
-            icon={<Icon name="Sparkles" size={16} color={theme.colors.accent} />}
-            open={openMenu === "model"}
-            onOpenChange={(open) => {
-              if (!open) setOpenMenu("none");
+        <Modal
+          title={openMenu === "model" ? t("modelModalTitle") : t("agentSettingsTitle")}
+          icon={
+            openMenu === "model" ? (
+              <Icon name="Sparkles" size={16} color={theme.colors.accent} />
+            ) : undefined
+          }
+          open={openMenu !== "none"}
+          onOpenChange={(open) => {
+            if (!open) {
+              setOpenMenu("none");
+              setMobileModelCameFromSettings(false);
+            }
+          }}
+        >
+          <Modal.Content
+            scrollable={false}
+            style={{ flex: openMenu === "model" ? 1 : undefined, padding: 0 }}
+            contentContainerStyle={{
+              flex: openMenu === "model" ? 1 : undefined,
+              padding: 0,
+              gap: 0,
             }}
           >
-            <Modal.Content
-              scrollable={false}
-              style={{ flex: 1, padding: 0 }}
-              contentContainerStyle={{ flex: 1, padding: 0, gap: 0 }}
-            >
-              <ModelPickerPanel
+            {openMenu === "model" ? (
+              <View style={{ flex: 1, minHeight: 0 }}>
+                {mobileModelCameFromSettings ? (
+                  <Pressable
+                    onPress={() => {
+                      Keyboard.dismiss();
+                      setMobileModelCameFromSettings(false);
+                      setOpenMenu("settings");
+                    }}
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 6,
+                      paddingHorizontal: 14,
+                      paddingVertical: 9,
+                      borderBottomWidth: 1,
+                      borderBottomColor: theme.colors.border,
+                      backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                    })}
+                  >
+                    <Icon name="ChevronLeft" size={14} color={theme.colors.foregroundMuted} />
+                    <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, fontWeight: "500" }}>
+                      {t("backToSettings")}
+                    </Text>
+                  </Pressable>
+                ) : null}
+                <ModelPickerPanel
+                  theme={theme}
+                  hostId={botHostId}
+                  loading={hostModels.loading}
+                  choices={hostModels.choices}
+                  providers={hostModels.providers}
+                  currentSpec={currentModelSpec}
+                  compact={compact}
+                  variant="modal"
+                  onClose={() => setOpenMenu("none")}
+                  onSelect={(choice) => {
+                    setOpenMenu("none");
+                    setMobileModelCameFromSettings(false);
+                    onSelectModel(choice);
+                  }}
+                />
+              </View>
+            ) : (
+              <MobileAgentSettingsPanel
                 theme={theme}
                 hostId={botHostId}
-                loading={hostModels.loading}
-                choices={hostModels.choices}
-                providers={hostModels.providers}
-                currentSpec={currentModelSpec}
-                compact={compact}
-                variant="modal"
-                onClose={() => setOpenMenu("none")}
-                onSelect={(choice) => {
-                  setOpenMenu("none");
-                  onSelectModel(choice);
+                activeProvider={activeProvider}
+                currentModelLabel={currentModelLabel}
+                thinkingOptions={thinkingOptions}
+                currentThinkingId={currentThinkingId}
+                currentThinkingLabel={currentThinkingLabel}
+                onOpenModels={() => {
+                  setMobileModelCameFromSettings(true);
+                  setOpenMenu("model");
                 }}
-              />
-            </Modal.Content>
-          </Modal>
-
-          <Modal
-            title={t("thinkingModalTitle")}
-            icon={<Icon name="Sparkles" size={16} color={theme.colors.accent} />}
-            open={openMenu === "thinking" && thinkingOptions.length > 0}
-            onOpenChange={(open) => {
-              if (!open) setOpenMenu("none");
-            }}
-          >
-            <Modal.Content
-              scrollable={false}
-              style={{ padding: 0 }}
-              contentContainerStyle={{ padding: 0, gap: 0 }}
-            >
-              <ThinkingPickerPanel
-                theme={theme}
-                options={thinkingOptions}
-                currentId={currentThinkingId}
-                variant="modal"
-                onClose={() => setOpenMenu("none")}
-                onSelect={(opt) => {
+                onSelectThinking={(opt) => {
                   setOpenMenu("none");
                   onSelectThinking(opt);
                 }}
               />
-            </Modal.Content>
-          </Modal>
-        </>
+            )}
+          </Modal.Content>
+        </Modal>
       ) : null}
 
       <View
@@ -1040,7 +1083,7 @@ const BotComposer = memo(function BotComposer({
             <Pressable
               testID="combined-model-selector"
               disabled={busy}
-              onPress={() => setOpenMenu((m) => (m === "model" ? "none" : "model"))}
+              onPress={() => openPickerMenu("model")}
               style={({ pressed }) => ({
                 flexDirection: "row",
                 alignItems: "center",
@@ -1082,7 +1125,7 @@ const BotComposer = memo(function BotComposer({
                 testID="agent-thinking-selector"
                 disabled={busy}
                 onPress={() =>
-                  setOpenMenu((m) => (m === "thinking" ? "none" : "thinking"))
+                  openPickerMenu(useFloatingPopover ? "thinking" : "settings")
                 }
                 style={({ pressed }) => ({
                   flexDirection: "row",
@@ -1169,6 +1212,7 @@ const BotComposer = memo(function BotComposer({
 export function BotChatView({
   theme,
   compact,
+  hubLoading = false,
   botName,
   botHostId,
   activeBotAgentId,
@@ -1199,6 +1243,8 @@ export function BotChatView({
     Boolean(pendingUserText) ||
     isRunning ||
     pendingPermissions.length > 0;
+  const isHydrating =
+    hubLoading || (Boolean(activeBotAgentId) && !chat.hydrated);
 
   const blocks = useMemo(() => groupTimelineEntries(chat.entries), [chat.entries]);
 
@@ -1334,7 +1380,7 @@ export function BotChatView({
     />
   );
 
-  if (!hasMessages) {
+  if (!hasMessages && !isHydrating) {
     return (
       <KeyboardAvoidingView
         behavior={Platform.OS === "ios" ? "padding" : undefined}
@@ -1506,6 +1552,21 @@ export function BotChatView({
         }}
       >
         <View style={{ width: "100%", maxWidth: typography.contentMaxWidth, gap: 14 }}>
+          {isHydrating && !hasMessages ? (
+            <View
+              style={{
+                paddingVertical: 48,
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 10,
+              }}
+            >
+              <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
+                {t("loadingChatHint")}
+              </Text>
+            </View>
+          ) : null}
           {blocks.map((block) => {
             if (block.kind === "user") {
               return (

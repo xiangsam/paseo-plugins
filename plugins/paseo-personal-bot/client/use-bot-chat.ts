@@ -11,6 +11,7 @@ export interface BotChatState {
   entries: BotChatEntry[];
   agent: BotChatAgentSnapshot | null;
   loading: boolean;
+  hydrated: boolean;
   error: string | null;
   refresh: () => Promise<void>;
   stop: () => Promise<void>;
@@ -72,16 +73,42 @@ function sameAgentSnapshot(
 const entriesMemoryCache = new Map<string, BotChatEntry[]>();
 const agentMemoryCache = new Map<string, BotChatAgentSnapshot>();
 
+/**
+ * Pre-seeds an intentionally created brand-new thread as hydrated & empty so
+ * clicking "+ New chat" shows the welcome state immediately with zero loading flicker.
+ */
+export function seedEmptyBotChatCache(hostId: string, agentId: string): void {
+  if (!hostId || !agentId) return;
+  const key = `${hostId}:${agentId}`;
+  if (!entriesMemoryCache.has(key)) {
+    entriesMemoryCache.set(key, []);
+  }
+}
+
 export function useBotChat(
   hostId: string | null,
   agentId: string | null,
 ): BotChatState {
   const cacheKey = hostId && agentId ? `${hostId}:${agentId}` : "";
-  const [entries, setEntries] = useState<BotChatEntry[]>(() =>
-    cacheKey ? entriesMemoryCache.get(cacheKey) ?? [] : [],
-  );
-  const [agent, setAgent] = useState<BotChatAgentSnapshot | null>(() =>
-    cacheKey ? agentMemoryCache.get(cacheKey) ?? null : null,
+  const activeKeyRef = useRef(cacheKey);
+  activeKeyRef.current = cacheKey;
+
+  const [entriesState, setEntriesState] = useState<{
+    key: string;
+    list: BotChatEntry[];
+  }>(() => ({
+    key: cacheKey,
+    list: cacheKey ? entriesMemoryCache.get(cacheKey) ?? [] : [],
+  }));
+  const [agentState, setAgentState] = useState<{
+    key: string;
+    snap: BotChatAgentSnapshot | null;
+  }>(() => ({
+    key: cacheKey,
+    snap: cacheKey ? agentMemoryCache.get(cacheKey) ?? null : null,
+  }));
+  const [loadedKey, setLoadedKey] = useState<string | null>(() =>
+    cacheKey && entriesMemoryCache.has(cacheKey) ? cacheKey : null,
   );
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -89,9 +116,22 @@ export function useBotChat(
   const queuedRef = useRef(false);
   const lastLiveEventAtRef = useRef(0);
 
+  // Synchronously derive current-thread entries/agent/hydrated BEFORE useEffect runs
+  // so cold opens and thread switches never flash stale data or the empty "New chat" screen.
+  const cachedEntries = cacheKey ? entriesMemoryCache.get(cacheKey) : undefined;
+  const cachedAgent = cacheKey ? agentMemoryCache.get(cacheKey) : undefined;
+  const entries =
+    entriesState.key === cacheKey ? entriesState.list : cachedEntries ?? [];
+  const agent =
+    agentState.key === cacheKey ? agentState.snap : cachedAgent ?? null;
+  const hydrated = Boolean(
+    cacheKey && (cachedEntries !== undefined || loadedKey === cacheKey),
+  );
+
   const fetchTail = useCallback(
     async (showSpinner = false) => {
       if (!hostId || !agentId) return;
+      const key = `${hostId}:${agentId}`;
       if (busyRef.current) {
         queuedRef.current = true;
         return;
@@ -106,30 +146,41 @@ export function useBotChat(
           projection: "projected",
           limit: 80,
         });
+        if (activeKeyRef.current !== key) return;
         if (page.error) {
           setError(page.error);
+          setLoadedKey(key);
         } else {
-          const key = `${hostId}:${agentId}`;
-          setEntries((prev) => {
-            const next = stabilizeEntries(prev, page.entries);
+          setEntriesState((prev) => {
+            const base = prev.key === key ? prev.list : entriesMemoryCache.get(key) ?? [];
+            const next = stabilizeEntries(base, page.entries);
             entriesMemoryCache.set(key, next);
-            return next;
+            return prev.key === key && prev.list === next ? prev : { key, list: next };
           });
           const nextSnap = page.agent ?? handle.current() ?? null;
           if (nextSnap) {
             agentMemoryCache.set(key, nextSnap);
-            setAgent((prev) => (sameAgentSnapshot(prev, nextSnap) ? prev : nextSnap));
+            setAgentState((prev) =>
+              prev.key === key && sameAgentSnapshot(prev.snap, nextSnap)
+                ? prev
+                : { key, snap: nextSnap },
+            );
           }
+          setLoadedKey(key);
           setError((prev) => (prev === null ? prev : null));
         }
       } catch (err) {
+        if (activeKeyRef.current !== key) return;
         setError(err instanceof Error ? err.message : String(err));
+        setLoadedKey(key);
       } finally {
         busyRef.current = false;
-        if (showSpinner) setLoading(false);
-        if (queuedRef.current) {
+        if (showSpinner && activeKeyRef.current === key) setLoading(false);
+        if (queuedRef.current && activeKeyRef.current === key) {
           queuedRef.current = false;
           void fetchTail(false);
+        } else {
+          queuedRef.current = false;
         }
       }
     },
@@ -138,8 +189,8 @@ export function useBotChat(
 
   useEffect(() => {
     if (!hostId || !agentId) {
-      setEntries([]);
-      setAgent(null);
+      setEntriesState({ key: "", list: [] });
+      setAgentState({ key: "", snap: null });
       setLoading(false);
       setError(null);
       return;
@@ -148,8 +199,11 @@ export function useBotChat(
     const key = `${hostId}:${agentId}`;
     const warmEntries = entriesMemoryCache.get(key);
     const warmAgent = agentMemoryCache.get(key);
-    if (warmEntries) setEntries(warmEntries);
-    if (warmAgent) setAgent(warmAgent);
+    setEntriesState({ key, list: warmEntries ?? [] });
+    setAgentState({ key, snap: warmAgent ?? null });
+    if (warmEntries !== undefined) {
+      setLoadedKey(key);
+    }
 
     let disposed = false;
     let throttleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -177,7 +231,12 @@ export function useBotChat(
         if (disposed) return;
         const snap = handle.current();
         if (snap) {
-          setAgent((prev) => (sameAgentSnapshot(prev, snap) ? prev : snap));
+          agentMemoryCache.set(key, snap);
+          setAgentState((prev) =>
+            prev.key === key && sameAgentSnapshot(prev.snap, snap)
+              ? prev
+              : { key, snap },
+          );
           const isIdle = snap.status !== "running" && snap.status !== "initializing";
           scheduleRefresh(isIdle ? 40 : 200);
         } else {
@@ -188,8 +247,13 @@ export function useBotChat(
       void handle
         .refresh()
         .then((res) => {
-          if (res?.agent && !disposed) {
-            setAgent((prev) => (sameAgentSnapshot(prev, res.agent!) ? prev : res.agent!));
+          if (res?.agent && !disposed && activeKeyRef.current === key) {
+            agentMemoryCache.set(key, res.agent);
+            setAgentState((prev) =>
+              prev.key === key && sameAgentSnapshot(prev.snap, res.agent!)
+                ? prev
+                : { key, snap: res.agent! },
+            );
           }
         })
         .catch(() => undefined);
@@ -197,7 +261,7 @@ export function useBotChat(
       // Initial fetch & safety fallback below
     }
 
-    void fetchTail(!warmEntries);
+    void fetchTail(warmEntries === undefined);
 
     return () => {
       disposed = true;
@@ -262,11 +326,12 @@ export function useBotChat(
       entries,
       agent,
       loading,
+      hydrated,
       error,
       refresh,
       stop,
       respondPermission,
     }),
-    [agent, entries, error, loading, refresh, respondPermission, stop],
+    [agent, entries, error, hydrated, loading, refresh, respondPermission, stop],
   );
 }
