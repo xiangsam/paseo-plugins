@@ -5,6 +5,7 @@ import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
   BOT_DISPATCHED_BY_LABEL,
+  BOT_RISK_LEVEL_LABEL,
   BOT_ROLE_COMMANDER,
   BOT_ROLE_LABEL,
   BOT_TASK_TITLE_LABEL,
@@ -17,6 +18,7 @@ import {
   type HubWorkerItem,
   type HubWorkspaceItem,
   type PersonalBotSettings,
+  type TaskRiskLevel,
   type WorkerPermissionPolicy,
 } from "../shared/contracts";
 import { extractProviderId, pickWorkerModeId } from "../shared/worker-mode";
@@ -560,6 +562,27 @@ async function resolveModeForProvider(
   }
 }
 
+function frameWorkerPrompt(
+  prompt: string,
+  settings: PersonalBotSettings,
+  riskLevel: TaskRiskLevel,
+  verificationCriteria?: string,
+): string {
+  const parts = [prompt.trim()];
+  if (verificationCriteria?.trim()) {
+    parts.push("", `Verification target: ${verificationCriteria.trim()}`);
+  }
+  if ((settings.senseGuard ?? "balanced") !== "off" && riskLevel !== "low") {
+    parts.push(
+      "",
+      "When you finish, end your final response briefly with:",
+      "- Verification: exact command/check run & observed result (plus anything not verified).",
+      "- Assumptions/Decisions: only non-obvious defaults or tradeoffs you made (skip if none).",
+    );
+  }
+  return parts.join("\n");
+}
+
 async function dispatchDirectOnApi(input: {
   api: PaseoApi;
   settings: PersonalBotSettings;
@@ -568,6 +591,8 @@ async function dispatchDirectOnApi(input: {
   projectPathOrId?: string;
   taskTitle: string;
   prompt: string;
+  riskLevel: TaskRiskLevel;
+  verificationCriteria?: string;
   providerOverride?: string;
   modeIdOverride?: string;
 }): Promise<{
@@ -585,6 +610,8 @@ async function dispatchDirectOnApi(input: {
     projectPathOrId,
     taskTitle,
     prompt,
+    riskLevel,
+    verificationCriteria,
     providerOverride,
     modeIdOverride,
   } = input;
@@ -652,10 +679,11 @@ async function dispatchDirectOnApi(input: {
     labels: {
       [BOT_DISPATCHED_BY_LABEL]: botAgentId,
       [BOT_TASK_TITLE_LABEL]: taskTitle.slice(0, 120),
+      [BOT_RISK_LEVEL_LABEL]: riskLevel,
     },
   });
 
-  await worker.send(prompt);
+  await worker.send(frameWorkerPrompt(prompt, settings, riskLevel, verificationCriteria));
 
   return {
     workspaceId: workspace.id,
@@ -676,6 +704,8 @@ export async function dispatchWorkerAcrossHosts(input: {
   projectPathOrId?: string;
   taskTitle: string;
   prompt: string;
+  riskLevel?: TaskRiskLevel;
+  verificationCriteria?: string;
   providerOverride?: string;
   modeIdOverride?: string;
   onRemoteDispatched?: (worker: {
@@ -686,6 +716,7 @@ export async function dispatchWorkerAcrossHosts(input: {
     agentId: string;
     botAgentId: string;
     taskTitle: string;
+    riskLevel: TaskRiskLevel;
     provider: string;
   }) => void;
 }): Promise<{
@@ -706,9 +737,11 @@ export async function dispatchWorkerAcrossHosts(input: {
     projectPathOrId,
     taskTitle,
     prompt,
+    verificationCriteria,
     providerOverride,
     modeIdOverride,
   } = input;
+  const riskLevel: TaskRiskLevel = input.riskLevel ?? "medium";
 
   let targetHost: HubHostItem | null = null;
   if (hostQuery?.trim()) {
@@ -766,6 +799,8 @@ export async function dispatchWorkerAcrossHosts(input: {
       projectPathOrId,
       taskTitle,
       prompt,
+      riskLevel,
+      verificationCriteria,
       providerOverride,
       modeIdOverride,
     });
@@ -779,6 +814,8 @@ export async function dispatchWorkerAcrossHosts(input: {
       projectPathOrId,
       taskTitle,
       prompt,
+      riskLevel,
+      verificationCriteria,
       providerOverride,
       modeIdOverride,
     });
@@ -788,7 +825,8 @@ export async function dispatchWorkerAcrossHosts(input: {
       ...(workspaceId?.trim() ? { workspaceId: workspaceId.trim() } : {}),
       ...(projectPathOrId?.trim() ? { projectPathOrId: projectPathOrId.trim() } : {}),
       taskTitle,
-      prompt,
+      prompt: frameWorkerPrompt(prompt, settings, riskLevel, verificationCriteria),
+      riskLevel,
       providerOverride: providerOverride?.trim() || settings.workerProvider || settings.provider,
       workerPermissionMode: settings.workerPermissionMode ?? "auto",
       ...(modeIdOverride?.trim() ? { modeIdOverride: modeIdOverride.trim() } : {}),
@@ -815,6 +853,7 @@ export async function dispatchWorkerAcrossHosts(input: {
       agentId: result.agentId,
       botAgentId,
       taskTitle,
+      riskLevel,
       provider: result.provider,
     });
   }

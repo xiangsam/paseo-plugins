@@ -4,6 +4,7 @@ import {
 } from "@getpaseo/plugin/client";
 import {
   BOT_DISPATCHED_BY_LABEL,
+  BOT_RISK_LEVEL_LABEL,
   BOT_TASK_TITLE_LABEL,
   hostBridgeReplyRpc,
   type BridgeCommand,
@@ -11,6 +12,7 @@ import {
   type HubProjectItem,
   type HubWorkerItem,
   type HubWorkspaceItem,
+  type TaskRiskLevel,
   type WorkerPermissionPolicy,
 } from "../shared/contracts";
 import { extractProviderId, pickWorkerModeId } from "../shared/worker-mode";
@@ -238,6 +240,9 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       }
     }
 
+    const riskLevel: TaskRiskLevel =
+      p.riskLevel === "low" || p.riskLevel === "high" ? p.riskLevel : "medium";
+
     const worker = await workspace.agents.create({
       config: {
         provider,
@@ -247,6 +252,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       labels: {
         [BOT_DISPATCHED_BY_LABEL]: botAgentId,
         [BOT_TASK_TITLE_LABEL]: taskTitle.slice(0, 120),
+        [BOT_RISK_LEVEL_LABEL]: riskLevel,
       },
     });
 

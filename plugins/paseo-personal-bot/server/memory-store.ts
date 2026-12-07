@@ -19,6 +19,9 @@ export const DEFAULT_MEMORY_TEMPLATE = [
   "## Active Goals & Milestones",
   "- (Ongoing cross-project tasks and follow-ups.)",
   "",
+  "## Ownership & Offloads",
+  "- (Deliberately delegated routine tasks vs. high-stakes decisions you keep hands-on.)",
+  "",
 ].join("\n");
 
 export interface MemorySnapshot {

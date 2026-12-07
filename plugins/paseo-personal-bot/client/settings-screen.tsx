@@ -19,6 +19,7 @@ import { Pressable, Text, View } from "react-native";
 import {
   personalBotSettings,
   type PersonalBotSettings,
+  type SenseGuardMode,
   type WorkerPermissionPolicy,
 } from "../shared/contracts";
 import {
@@ -133,6 +134,12 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
     { value: "default", label: t("workerPermDefault") },
   ];
 
+  const senseGuardOptions: ReadonlyArray<{ label: string; value: SenseGuardMode }> = [
+    { value: "balanced", label: t("senseGuardBalanced") },
+    { value: "strict", label: t("senseGuardStrict") },
+    { value: "off", label: t("senseGuardOff") },
+  ];
+
   const isCommanderPicker = openPicker === "commander";
   const modalTitle = isCommanderPicker
     ? t("settingProviderLabel")
@@ -198,6 +205,14 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
             value={values.autoWakeCommander}
             disabled={state.saving}
             onValueChange={(autoWakeCommander) => update({ autoWakeCommander })}
+          />
+          <SettingsSelect<SenseGuardMode>
+            label={t("settingSenseGuardLabel")}
+            hint={t("settingSenseGuardHint")}
+            value={values.senseGuard}
+            options={senseGuardOptions}
+            disabled={state.saving}
+            onValueChange={(senseGuard) => update({ senseGuard })}
           />
           <SettingsSwitch
             label={t("settingNotifyLabel")}

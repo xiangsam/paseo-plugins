@@ -3,6 +3,7 @@ import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
   archiveWorkspaceRpc,
   BOT_DISPATCHED_BY_LABEL,
+  BOT_RISK_LEVEL_LABEL,
   BOT_ROLE_COMMANDER,
   BOT_ROLE_LABEL,
   BOT_TASK_TITLE_LABEL,
@@ -187,6 +188,11 @@ export default function contribute(server: PluginServerContext) {
           workspaceName,
           taskTitle,
           status,
+          riskLevel:
+            snapshot?.labels?.[BOT_RISK_LEVEL_LABEL] === "low" ||
+            snapshot?.labels?.[BOT_RISK_LEVEL_LABEL] === "high"
+              ? snapshot.labels[BOT_RISK_LEVEL_LABEL]
+              : "medium",
           summary: wakeDetail,
           provider: snapshot?.model
             ? `${snapshot.provider}/${snapshot.model}`

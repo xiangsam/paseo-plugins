@@ -3,7 +3,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import type { DispatchCardStatus, PersonalBotSettings } from "../shared/contracts";
+import type {
+  DispatchCardStatus,
+  PersonalBotSettings,
+  TaskRiskLevel,
+} from "../shared/contracts";
 import { appendDispatchCard, inspectWorkerAcrossHosts } from "./bot-manager";
 import type { CommanderWaker } from "./commander-wake";
 import type { MultiHostBridge } from "./host-bridge";
@@ -26,6 +30,7 @@ export interface TrackedRemoteWorker {
   agentId: string;
   botAgentId: string;
   taskTitle: string;
+  riskLevel?: TaskRiskLevel;
   provider: string;
   lastStatus: DispatchCardStatus;
   lastPermissionCount: number;
@@ -78,6 +83,7 @@ export class RemoteWorkerMonitor {
             agentId: entry.agentId,
             botAgentId: entry.botAgentId,
             taskTitle: entry.taskTitle || `Task ${entry.agentId.slice(0, 7)}`,
+            riskLevel: entry.riskLevel ?? "medium",
             provider: entry.provider || "",
             lastStatus: entry.lastStatus || "running",
             lastPermissionCount: entry.lastPermissionCount ?? 0,
@@ -275,6 +281,7 @@ export class RemoteWorkerMonitor {
               workspaceName: entry.workspaceName,
               taskTitle: entry.taskTitle,
               status: nextStatus,
+              riskLevel: entry.riskLevel ?? "medium",
               summary:
                 wakeSummary ??
                 (nextStatus === "needs_input"

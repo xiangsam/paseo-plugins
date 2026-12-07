@@ -5,11 +5,18 @@ export const BOT_ROLE_LABEL = "paseo-personal-bot.role";
 export const BOT_ROLE_COMMANDER = "commander";
 export const BOT_DISPATCHED_BY_LABEL = "paseo-personal-bot.dispatched-by";
 export const BOT_TASK_TITLE_LABEL = "paseo-personal-bot.task-title";
+export const BOT_RISK_LEVEL_LABEL = "paseo-personal-bot.risk-level";
 export const PERSONAL_BOT_CARD_KIND = "personal-bot-dispatch-card";
 export const PERSONAL_BOT_HUB_SCREEN_ID = "personal-bot-hub";
 
 export const WorkerPermissionPolicySchema = z.enum(["auto", "full", "default"]);
 export type WorkerPermissionPolicy = z.infer<typeof WorkerPermissionPolicySchema>;
+
+export const SenseGuardModeSchema = z.enum(["off", "balanced", "strict"]);
+export type SenseGuardMode = z.infer<typeof SenseGuardModeSchema>;
+
+export const TaskRiskLevelSchema = z.enum(["low", "medium", "high"]);
+export type TaskRiskLevel = z.infer<typeof TaskRiskLevelSchema>;
 
 export const PersonalBotSettingsSchema = z.object({
   botName: z.string().default("Personal Bot"),
@@ -17,6 +24,7 @@ export const PersonalBotSettingsSchema = z.object({
   thinkingOptionId: z.string().default(""),
   workerProvider: z.string().default(""),
   workerPermissionMode: WorkerPermissionPolicySchema.default("auto"),
+  senseGuard: SenseGuardModeSchema.default("balanced"),
   botDirectory: z.string().default(""),
   autoReportWorkers: z.boolean().default(true),
   autoWakeCommander: z.boolean().default(true),

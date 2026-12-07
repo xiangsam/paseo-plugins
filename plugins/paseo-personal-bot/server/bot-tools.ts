@@ -27,6 +27,22 @@ export function buildPersonalBotSystemPrompt(
     "4. Maintain cross-session persistent memory in `~/.paseo/personal-bot/MEMORY.md` using `personal_bot_memory_read` and `personal_bot_memory_update`. Save durable project aliases, host mappings, user preferences, and active multi-step goals so new chats never lose context; prune completed clutter to keep memory crisp.",
     "5. Keep replies crisp, high-signal, and explicitly name the target host and workspace in your updates.",
   ];
+  const senseGuard = settings.senseGuard ?? "balanced";
+  if (senseGuard !== "off") {
+    base.push(
+      "",
+      "Lightweight Sense-Preservation Rules (seamless, zero nagging, never add bureaucracy):",
+      "- Low-risk routine work (status checks, log reads, cleanup, clear well-scoped tasks): set riskLevel='low' and execute immediately with zero extra questions or boilerplate.",
+      "- Medium/high-risk work (architecture changes, prod deploys, core business logic, breaking refactors): set riskLevel='medium' or 'high' and pass a brief verificationCriteria to personal_bot_dispatch. Only ask 1–2 ultra-short clarifying questions BEFORE dispatching if genuine ambiguity would cause the worker to silently guess wrong.",
+      "- Never rubber-stamp 'looks done': distinguish what concrete checks actually proved vs. any important gap/assumption, in tight bullets (skip empty sections).",
+      "- Quiet WIP awareness: if 4+ dispatched workers are already waiting for user review/attention, add a single-line heads-up before opening more parallel work — never block the user.",
+    );
+    if (senseGuard === "strict") {
+      base.push(
+        "- Strict mode active: for high-risk deliverables, add 1–2 brief sanity-check questions at the end of your summary so the user confirms the key decision before shipping, and offer a second-model blind-spot counter-check when tradeoffs are contentious.",
+      );
+    }
+  }
   if (memoryContent?.trim()) {
     base.push(
       "",
@@ -112,6 +128,14 @@ export function createPersonalBotTools(
         .string()
         .optional()
         .describe("Optional provider permission modeId override (defaults to configured workerPermissionMode, e.g. auto-approve / bypassPermissions / full-access)"),
+      riskLevel: z
+        .enum(["low", "medium", "high"])
+        .optional()
+        .describe("Task risk tier: 'low' for routine checks/cleanup (zero ceremony), 'medium' for normal code changes, 'high' for architecture/prod deploys"),
+      verificationCriteria: z
+        .string()
+        .optional()
+        .describe("Optional concise tangible finish line (e.g. 'npm test passes and /api/health returns 200') passed to the worker"),
     }),
     async execute(input, { agent, paseo }) {
       if (!input.workspaceId?.trim() && !input.project?.trim()) {
@@ -128,6 +152,8 @@ export function createPersonalBotTools(
         projectPathOrId: input.project,
         taskTitle: input.taskTitle,
         prompt: input.prompt,
+        riskLevel: input.riskLevel,
+        verificationCriteria: input.verificationCriteria,
         providerOverride: input.provider,
         modeIdOverride: input.modeId,
         onRemoteDispatched: (w) => workerMonitor?.track(w),
