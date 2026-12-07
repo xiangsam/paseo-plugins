@@ -10,14 +10,15 @@ import {
   messageWorkerAcrossHosts,
 } from "./bot-manager";
 import type { MultiHostBridge } from "./host-bridge";
+import type { RemoteWorkerMonitor } from "./worker-monitor";
 
 export function buildPersonalBotSystemPrompt(settings: PersonalBotSettings): string {
   const base = [
     `You are "${settings.botName || "Personal Bot"}", the user's single persistent personal engineering commander across ALL connected Paseo hosts.`,
     "Your job is to orchestrate the full lifecycle of workspaces and worker agent sessions across every host (local Mac, remote dev machines, etc.):",
     "1. Always inspect all connected hosts, projects, workspaces, and active workers with `personal_bot_overview` first before guessing paths or host names.",
-    "2. Do NOT edit project source code blindly from your own home folder. Dispatch a dedicated worker agent to the right host & project workspace with `personal_bot_dispatch` (pass `host` when targeting a specific remote machine, or omit it to auto-match by project).",
-    "3. Manage the full worker lifecycle across all hosts: check progress with `personal_bot_inspect_worker`, send follow-up steering instructions with `personal_bot_message_worker`, archive finished agent sessions with `personal_bot_archive_agent`, and archive stale/completed workspaces with `personal_bot_archive_workspace` (confirm before archiving workspaces with active work).",
+    "2. Do NOT edit project source code blindly from your own home folder. Dispatch a dedicated worker agent with `personal_bot_dispatch` — you can either pass `workspaceId` to create the worker inside an existing workspace, or pass `project` (and optional `host`) to open/create the matching project workspace.",
+    "3. Manage the full worker lifecycle across all hosts: check progress with `personal_bot_inspect_worker`, send follow-up steering instructions with `personal_bot_message_worker`, archive finished agent sessions with `personal_bot_archive_agent`, and archive stale/completed workspaces with `personal_bot_archive_workspace` (confirm before archiving workspaces with active work). Dispatched workers on both local and remote hosts are automatically monitored and proactively report completions, failures, and permission waits back into this conversation and via Paseo notifications.",
     "4. Keep replies crisp, high-signal, and explicitly name the target host and workspace in your updates.",
   ];
   if (settings.customInstructions.trim()) {
@@ -29,6 +30,7 @@ export function buildPersonalBotSystemPrompt(settings: PersonalBotSettings): str
 export function createPersonalBotTools(
   readSettings: () => Promise<PersonalBotSettings>,
   bridge: MultiHostBridge,
+  workerMonitor?: RemoteWorkerMonitor,
 ): AgentToolDefinition[] {
   const overviewTool = defineAgentTool({
     name: "personal_bot_overview",
@@ -59,18 +61,26 @@ export function createPersonalBotTools(
     name: "personal_bot_dispatch",
     title: "Dispatch a worker agent on any host",
     description:
-      "Opens or creates a workspace on the target Paseo host (local or remote), starts a dedicated worker agent with the task prompt, and inserts a live clickable status card into your conversation.",
+      "Creates and starts a dedicated worker agent inside an existing workspace (via workspaceId) or opens/creates a project workspace (via project) on any local or remote host, inserts a live status card into your conversation, and automatically monitors & reports its completion/failure/approvals.",
     input: z.object({
       host: z
         .string()
         .optional()
         .describe(
-          "Optional host serverId or label (from personal_bot_overview). Omit to auto-match by project or default to local host.",
+          "Optional host serverId or label (from personal_bot_overview). Omit to auto-match by workspaceId/project or default to local host.",
+        ),
+      workspaceId: z
+        .string()
+        .optional()
+        .describe(
+          "Optional existing workspaceId (from personal_bot_overview) to spawn the worker directly inside that workspace instead of opening a new one.",
         ),
       project: z
         .string()
-        .min(1)
-        .describe("Project ID, project displayName, or absolute directory path on the target host"),
+        .optional()
+        .describe(
+          "Project ID, project displayName, or absolute directory path on the target host (required when workspaceId is not provided).",
+        ),
       taskTitle: z
         .string()
         .min(1)
@@ -86,6 +96,9 @@ export function createPersonalBotTools(
         .describe("Optional provider/model override (defaults to configured workerProvider)"),
     }),
     async execute(input, { agent, paseo }) {
+      if (!input.workspaceId?.trim() && !input.project?.trim()) {
+        throw new Error("Provide either workspaceId or project.");
+      }
       const settings = await readSettings();
       const result = await dispatchWorkerAcrossHosts({
         paseo,
@@ -93,10 +106,12 @@ export function createPersonalBotTools(
         settings,
         botAgentId: agent.id,
         hostQuery: input.host,
+        workspaceId: input.workspaceId,
         projectPathOrId: input.project,
         taskTitle: input.taskTitle,
         prompt: input.prompt,
         providerOverride: input.provider,
+        onRemoteDispatched: (w) => workerMonitor?.track(w),
       });
       return {
         text: JSON.stringify(

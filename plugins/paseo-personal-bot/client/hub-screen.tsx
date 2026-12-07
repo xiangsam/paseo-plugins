@@ -21,7 +21,7 @@ import {
   sendToBotRpc,
 } from "../shared/contracts";
 import { BotChatView } from "./bot-chat-view";
-import type { ModelChoice } from "./model-picker";
+import type { ModelChoice, ThinkingChoice } from "./model-picker";
 import { RoutinesTab } from "./routines-tab";
 import { messages } from "./translations";
 import { useBotChat } from "./use-bot-chat";
@@ -220,14 +220,23 @@ export function PersonalBotHubScreen({
     async (choice: ModelChoice) => {
       setBusy(true);
       try {
+        const nextThinking =
+          choice.defaultThinkingOptionId ??
+          choice.thinkingOptions.find((o) => o.isDefault)?.id ??
+          "";
         if (settingsState.status === "ready") {
           await settingsState.save(
-            { ...settingsState.values, provider: choice.fullSpec },
+            {
+              ...settingsState.values,
+              provider: choice.fullSpec,
+              thinkingOptionId: nextThinking,
+            },
             settingsState.revision,
           );
         }
         const res = await createNewChat({
           provider: choice.fullSpec,
+          ...(nextThinking ? { thinkingOptionId: nextThinking } : {}),
           ...(activeBotAgentId && chat.entries.length === 0
             ? { replaceEmptyAgentId: activeBotAgentId }
             : {}),
@@ -247,6 +256,45 @@ export function PersonalBotHubScreen({
       }
     },
     [activeBotAgentId, chat.entries.length, createNewChat, loadHub, settingsState, t, toast],
+  );
+
+  const handleSelectThinking = useCallback(
+    async (choice: ThinkingChoice) => {
+      setBusy(true);
+      try {
+        const currentProvider = chat.agent?.model
+          ? `${chat.agent.provider}/${chat.agent.model}`
+          : settingsState.status === "ready"
+            ? settingsState.values.provider
+            : "";
+        if (settingsState.status === "ready") {
+          await settingsState.save(
+            { ...settingsState.values, thinkingOptionId: choice.id },
+            settingsState.revision,
+          );
+        }
+        const res = await createNewChat({
+          ...(currentProvider ? { provider: currentProvider } : {}),
+          thinkingOptionId: choice.id,
+          ...(activeBotAgentId && chat.entries.length === 0
+            ? { replaceEmptyAgentId: activeBotAgentId }
+            : {}),
+        });
+        if (!res.ok || !res.agentId) {
+          toast.error(res.error ?? "Failed to switch reasoning effort");
+          return;
+        }
+        setSelectedBotAgentId(res.agentId);
+        setPendingUserText(null);
+        toast.show(`${t("thinkingSwitchedToast")}: ${choice.label}`, { variant: "success" });
+        await loadHub();
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [activeBotAgentId, chat.agent, chat.entries.length, createNewChat, loadHub, settingsState, t, toast],
   );
 
   const handleSendPrompt = useCallback(
@@ -436,6 +484,9 @@ export function PersonalBotHubScreen({
           configuredProvider={
             settingsState.status === "ready" ? settingsState.values.provider : ""
           }
+          configuredThinkingOptionId={
+            settingsState.status === "ready" ? settingsState.values.thinkingOptionId : ""
+          }
           pendingUserText={pendingUserText}
           hosts={hosts}
           dispatchedWorkers={data?.dispatchedWorkers ?? []}
@@ -445,6 +496,7 @@ export function PersonalBotHubScreen({
           onChangePrompt={setPrompt}
           onSend={(override) => void handleSendPrompt(override)}
           onSelectModel={(choice) => void handleSelectModel(choice)}
+          onSelectThinking={(choice) => void handleSelectThinking(choice)}
           onOpenWorker={openWorkerPreservingSidebar}
         />
       ) : null}

@@ -1,28 +1,29 @@
-import {
-  type PluginScreenProps,
-  useTranslation,
-} from "@getpaseo/plugin/client";
-import { Icon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { type PluginScreenProps, useTranslation } from "@getpaseo/plugin/client";
+import { Icon, ProviderIcon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
-  DispatchCardDataSchema,
-  PERSONAL_BOT_CARD_KIND,
   type DispatchCardData,
+  DispatchCardDataSchema,
   type HubHostItem,
   type HubWorkerItem,
+  PERSONAL_BOT_CARD_KIND,
 } from "../shared/contracts";
 import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
 import { MarkdownView } from "./markdown";
 import {
   formatShortModelLabel,
-  ModelPickerPanel,
   type ModelChoice,
+  ModelPickerPanel,
+  type ThinkingChoice,
+  ThinkingPickerPanel,
+  useHostModels,
 } from "./model-picker";
 import { messages } from "./translations";
 import type { BotChatEntry, BotChatState } from "./use-bot-chat";
 
 type PluginTheme = PluginScreenProps["theme"];
+type TranslateFn = ReturnType<typeof useTranslation<typeof messages.resources.en>>["t"];
 
 interface BotChatViewProps {
   theme: PluginTheme;
@@ -30,6 +31,7 @@ interface BotChatViewProps {
   botName: string;
   botHostId: string;
   configuredProvider: string;
+  configuredThinkingOptionId: string;
   pendingUserText: string | null;
   hosts: HubHostItem[];
   dispatchedWorkers: HubWorkerItem[];
@@ -39,7 +41,129 @@ interface BotChatViewProps {
   onChangePrompt: (text: string) => void;
   onSend: (overrideText?: string) => void;
   onSelectModel: (choice: ModelChoice) => void;
+  onSelectThinking: (choice: ThinkingChoice) => void;
   onOpenWorker: (hostId: string, agentId: string) => void;
+}
+
+function formatToolDisplay(
+  name: string,
+  t: TranslateFn,
+): { label: string; icon: string } {
+  switch (name) {
+    case "personal_bot_overview":
+      return { label: t("toolInspectOverview"), icon: "Globe" };
+    case "personal_bot_dispatch":
+      return { label: t("toolDispatchWorker"), icon: "Rocket" };
+    case "personal_bot_inspect_worker":
+      return { label: t("toolInspectWorker"), icon: "Search" };
+    case "personal_bot_message_worker":
+      return { label: t("toolMessageWorker"), icon: "MessageSquare" };
+    case "personal_bot_archive_agent":
+      return { label: t("toolArchiveAgent"), icon: "Archive" };
+    case "personal_bot_archive_workspace":
+      return { label: t("toolArchiveWorkspace"), icon: "Trash2" };
+    default:
+      return { label: name, icon: "Wrench" };
+  }
+}
+
+function ReasoningRow({ text, theme }: { text: string; theme: PluginTheme }) {
+  const [expanded, setExpanded] = useState(false);
+  const lines = text
+    .split("\n")
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const preview = lines[lines.length - 1] ?? text;
+
+  return (
+    <Pressable
+      onPress={() => setExpanded((v) => !v)}
+      style={{
+        alignSelf: "stretch",
+        paddingVertical: 2,
+        gap: 4,
+      }}
+    >
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 5,
+          opacity: expanded ? 0.82 : 0.58,
+        }}
+      >
+        <Icon
+          name={expanded ? "ChevronDown" : "ChevronRight"}
+          size={12}
+          color={theme.colors.foregroundMuted}
+        />
+        <Text
+          numberOfLines={expanded ? undefined : 1}
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: 12.5,
+            lineHeight: 18,
+            flex: 1,
+          }}
+        >
+          {expanded ? text : preview}
+        </Text>
+      </View>
+    </Pressable>
+  );
+}
+
+function ToolCallRow({
+  name,
+  status,
+  theme,
+  t,
+}: {
+  name: string;
+  status: string;
+  theme: PluginTheme;
+  t: TranslateFn;
+}) {
+  const isRunning = status === "running";
+  const isError = status === "failed" || status === "canceled";
+  const { label, icon } = formatToolDisplay(name, t);
+  const statusColor = isRunning
+    ? theme.colors.accent
+    : isError
+      ? theme.colors.statusDanger
+      : theme.colors.foregroundMuted;
+
+  return (
+    <View
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 7,
+        paddingVertical: 2,
+        alignSelf: "flex-start",
+        opacity: isRunning ? 0.92 : 0.72,
+      }}
+    >
+      <Icon
+        name={isError ? "AlertCircle" : icon}
+        size={12.5}
+        color={statusColor}
+      />
+      <Text
+        style={{
+          color: isError ? theme.colors.statusDanger : theme.colors.foregroundMuted,
+          fontSize: 12.5,
+          fontWeight: "500",
+        }}
+        numberOfLines={1}
+      >
+        {label}
+      </Text>
+      {!isRunning && !isError ? (
+        <Icon name="Check" size={11} color={theme.colors.statusSuccess} />
+      ) : null}
+    </View>
+  );
 }
 
 function renderEntry(
@@ -47,7 +171,7 @@ function renderEntry(
   index: number,
   theme: PluginTheme,
   botHostId: string,
-  t: ReturnType<typeof useTranslation<typeof messages.resources.en>>["t"],
+  t: TranslateFn,
   onOpenWorker: (hostId: string, agentId: string) => void,
 ) {
   const item = entry.item;
@@ -55,17 +179,18 @@ function renderEntry(
   if (item.type === "user_message") {
     const text = "text" in item && typeof item.text === "string" ? item.text : "";
     if (!text.trim()) return null;
+    // Match native Paseo Workspace full-width left-aligned user prompt card
     return (
       <View
         key={`u-${entry.seqStart}-${index}`}
         style={{
-          alignSelf: "flex-end",
-          maxWidth: "82%",
-          borderRadius: 16,
-          borderBottomRightRadius: 4,
-          backgroundColor: theme.colors.surface2,
+          width: "100%",
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
           paddingHorizontal: 14,
-          paddingVertical: 10,
+          paddingVertical: 11,
         }}
       >
         <Text
@@ -73,7 +198,7 @@ function renderEntry(
           style={{
             color: theme.colors.foreground,
             fontSize: 14,
-            lineHeight: 21,
+            lineHeight: 22,
           }}
         >
           {text}
@@ -102,72 +227,20 @@ function renderEntry(
   if (item.type === "reasoning") {
     const text = "text" in item && typeof item.text === "string" ? item.text.trim() : "";
     if (!text) return null;
-    const lastLine = text.split("\n").filter((l) => l.trim()).pop() ?? text;
-    return (
-      <View
-        key={`r-${entry.seqStart}-${index}`}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 6,
-          opacity: 0.62,
-          paddingVertical: 1,
-        }}
-      >
-        <Text
-          numberOfLines={1}
-          style={{
-            color: theme.colors.foregroundMuted,
-            fontSize: 12.5,
-            flex: 1,
-          }}
-        >
-          {lastLine}
-        </Text>
-      </View>
-    );
+    return <ReasoningRow key={`r-${entry.seqStart}-${index}`} text={text} theme={theme} />;
   }
 
   if (item.type === "tool_call") {
     const name = "name" in item && typeof item.name === "string" ? item.name : "tool";
     const status = "status" in item && typeof item.status === "string" ? item.status : "completed";
-    const isRunning = status === "running";
-    const isError = status === "failed" || status === "canceled";
-    const dotColor = isRunning
-      ? theme.colors.accent
-      : isError
-        ? theme.colors.statusDanger
-        : theme.colors.statusSuccess;
     return (
-      <View
+      <ToolCallRow
         key={`t-${entry.seqStart}-${index}`}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          gap: 7,
-          paddingVertical: 2,
-          alignSelf: "flex-start",
-        }}
-      >
-        <View
-          style={{
-            width: 6,
-            height: 6,
-            borderRadius: 999,
-            backgroundColor: dotColor,
-          }}
-        />
-        <Text
-          style={{
-            color: theme.colors.foregroundMuted,
-            fontSize: 12,
-            fontWeight: "500",
-          }}
-          numberOfLines={1}
-        >
-          {name}
-        </Text>
-      </View>
+        name={name}
+        status={status}
+        theme={theme}
+        t={t}
+      />
     );
   }
 
@@ -260,6 +333,18 @@ function renderEntry(
             </View>
           </View>
         </View>
+        {data.summary ? (
+          <Text
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: 12,
+              lineHeight: 18,
+            }}
+            numberOfLines={3}
+          >
+            {data.summary}
+          </Text>
+        ) : null}
       </Pressable>
     );
   }
@@ -273,6 +358,7 @@ export function BotChatView({
   botName,
   botHostId,
   configuredProvider,
+  configuredThinkingOptionId,
   pendingUserText,
   hosts,
   dispatchedWorkers,
@@ -282,12 +368,14 @@ export function BotChatView({
   onChangePrompt,
   onSend,
   onSelectModel,
+  onSelectThinking,
   onOpenWorker,
 }: BotChatViewProps) {
   const { t } = useTranslation(messages);
   const [composerFocused, setComposerFocused] = useState(false);
-  const [modelPickerOpen, setModelPickerOpen] = useState(false);
+  const [openMenu, setOpenMenu] = useState<"none" | "model" | "thinking">("none");
   const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
+  const hostModels = useHostModels(botHostId);
 
   const isRunning =
     chat.agent?.status === "running" || chat.agent?.status === "initializing";
@@ -298,19 +386,45 @@ export function BotChatView({
     isRunning ||
     pendingPermissions.length > 0;
 
-  const currentModelSpec = chat.agent?.model
-    ? `${chat.agent.provider}/${chat.agent.model}`
-    : chat.agent?.provider || configuredProvider;
-  const currentModelLabel = chat.agent?.provider
-    ? formatShortModelLabel(chat.agent.provider, chat.agent.model)
-    : configuredProvider
-      ? formatShortModelLabel(
-          configuredProvider.split("/")[0],
-          configuredProvider.includes("/")
-            ? configuredProvider.slice(configuredProvider.indexOf("/") + 1)
-            : null,
-        )
-      : formatShortModelLabel(null, null);
+  const activeProvider =
+    chat.agent?.provider ||
+    (configuredProvider.includes("/")
+      ? configuredProvider.slice(0, configuredProvider.indexOf("/"))
+      : configuredProvider) ||
+    "";
+  const activeModelId =
+    chat.agent?.model ||
+    (configuredProvider.includes("/")
+      ? configuredProvider.slice(configuredProvider.indexOf("/") + 1)
+      : "");
+  const currentModelSpec = activeModelId
+    ? `${activeProvider}/${activeModelId}`
+    : activeProvider;
+
+  const matchedModelChoice = useMemo(
+    () =>
+      hostModels.choices.find(
+        (c) =>
+          c.fullSpec === currentModelSpec ||
+          (c.provider === activeProvider && c.modelId === activeModelId),
+      ) ?? null,
+    [activeModelId, activeProvider, currentModelSpec, hostModels.choices],
+  );
+
+  const currentModelLabel =
+    matchedModelChoice?.label || formatShortModelLabel(activeProvider, activeModelId || null);
+
+  const thinkingOptions = matchedModelChoice?.thinkingOptions ?? [];
+  const currentThinkingId =
+    chat.agent?.thinkingOptionId ||
+    configuredThinkingOptionId ||
+    matchedModelChoice?.defaultThinkingOptionId ||
+    thinkingOptions.find((o) => o.isDefault)?.id ||
+    "";
+  const currentThinkingLabel =
+    thinkingOptions.find((o) => o.id === currentThinkingId)?.label ||
+    currentThinkingId ||
+    t("defaultThinkingLabel");
 
   useEffect(() => {
     if (chat.entries.length > 0) {
@@ -349,251 +463,300 @@ export function BotChatView({
     },
     {
       label: t("chipWorkers"),
-      icon: "Activity",
+      icon: "Rocket",
       prompt:
-        "Call personal_bot_overview and inspect every active worker across all hosts with personal_bot_inspect_worker, then report their current status.",
+        "Inspect my hosts and projects with personal_bot_overview first, then ask me which project/workspace and task you should dispatch a worker agent to.",
     },
-  ] as const;
+  ];
+
+  const inputWebReset =
+    Platform.OS === "web"
+      ? ({
+          outlineStyle: "none",
+          outlineWidth: 0,
+          boxShadow: "none",
+          resize: "none",
+        } as Record<string, unknown>)
+      : null;
 
   const composer = (
     <View style={{ width: "100%", gap: 8 }}>
-      {modelPickerOpen ? (
+      {openMenu === "model" ? (
         <ModelPickerPanel
           theme={theme}
           hostId={botHostId}
+          loading={hostModels.loading}
+          choices={hostModels.choices}
+          providers={hostModels.providers}
           currentSpec={currentModelSpec}
-          onClose={() => setModelPickerOpen(false)}
+          onClose={() => setOpenMenu("none")}
           onSelect={(choice) => {
-            setModelPickerOpen(false);
+            setOpenMenu("none");
             onSelectModel(choice);
           }}
         />
       ) : null}
-    <View
-      testID="personal-bot-composer-card"
-      {...(Platform.OS === "web"
-        ? ({
-            dataSet: {
-              opComposerCard: "1",
-              ...(composerFocused ? { opComposerFocused: "1" } : {}),
-            },
-          } as Record<string, unknown>)
-        : {})}
-      style={{
-        width: "100%",
-        borderRadius: 16,
-        borderWidth: 1,
-        borderColor: composerFocused ? theme.colors.accent : theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        paddingHorizontal: 14,
-        paddingTop: 12,
-        paddingBottom: 10,
-        gap: 8,
-      }}
-    >
-      <TextInput
-        value={prompt}
-        onChangeText={onChangePrompt}
-        onFocus={() => setComposerFocused(true)}
-        onBlur={() => setComposerFocused(false)}
-        onKeyPress={handleKeyPress as never}
-        placeholder={t("quickDispatchPlaceholder")}
-        placeholderTextColor={theme.colors.foregroundMuted}
-        multiline
+
+      {openMenu === "thinking" && thinkingOptions.length > 0 ? (
+        <ThinkingPickerPanel
+          theme={theme}
+          options={thinkingOptions}
+          currentId={currentThinkingId}
+          onClose={() => setOpenMenu("none")}
+          onSelect={(opt) => {
+            setOpenMenu("none");
+            onSelectThinking(opt);
+          }}
+        />
+      ) : null}
+
+      <View
+        testID="personal-bot-composer-card"
         {...(Platform.OS === "web"
           ? ({
-              dataSet: { composerInput: "1" },
+              dataSet: {
+                opComposerCard: "1",
+                ...(composerFocused ? { opComposerFocused: "1" } : {}),
+              },
             } as Record<string, unknown>)
           : {})}
-        style={[
-          {
-            minHeight: hasMessages ? 44 : 58,
-            maxHeight: 180,
-            color: theme.colors.foreground,
-            fontSize: 14,
-            lineHeight: 20,
-            borderWidth: 0,
-            backgroundColor: "transparent",
-          },
-          Platform.OS === "web"
-            ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as Record<string, unknown>)
-            : null,
-        ]}
-      />
-      <View
         style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
+          width: "100%",
+          borderRadius: 16,
+          borderWidth: 1,
+          borderColor: composerFocused ? theme.colors.accent : theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+          paddingHorizontal: 14,
+          paddingTop: 12,
+          paddingBottom: 10,
+          gap: 10,
         }}
       >
-        <Pressable
-          disabled={busy}
-          onPress={() => setModelPickerOpen((v) => !v)}
-          style={({ pressed }) => ({
+        <TextInput
+          value={prompt}
+          onChangeText={onChangePrompt}
+          onFocus={() => setComposerFocused(true)}
+          onBlur={() => setComposerFocused(false)}
+          onKeyPress={handleKeyPress as never}
+          placeholder={t("quickDispatchPlaceholder")}
+          placeholderTextColor={theme.colors.foregroundMuted}
+          multiline
+          {...(Platform.OS === "web"
+            ? ({ dataSet: { composerInput: "1" } } as Record<string, unknown>)
+            : {})}
+          style={[
+            {
+              minHeight: hasMessages ? 38 : 64,
+              maxHeight: 180,
+              color: theme.colors.foreground,
+              fontSize: 14,
+              lineHeight: 21,
+              textAlignVertical: "top",
+              borderWidth: 0,
+              backgroundColor: "transparent",
+              padding: 0,
+            },
+            inputWebReset,
+          ]}
+        />
+
+        <View
+          style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: 5,
-            paddingHorizontal: 9,
-            paddingVertical: 4,
-            borderRadius: 8,
-            backgroundColor:
-              modelPickerOpen || pressed ? theme.colors.surface2 : "transparent",
-            maxWidth: "72%",
-          })}
+            justifyContent: "space-between",
+            gap: 8,
+          }}
         >
-          <Text
-            style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
-            numberOfLines={1}
+          {/* Left native-style glass pills: Provider/Model + Thinking effort */}
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 6,
+              flex: 1,
+              minWidth: 0,
+              flexWrap: "wrap",
+            }}
           >
-            {currentModelLabel}
-          </Text>
-          <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
-        </Pressable>
-
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-          {isRunning ? (
             <Pressable
-              onPress={() => void chat.stop()}
+              disabled={busy}
+              onPress={() => setOpenMenu((m) => (m === "model" ? "none" : "model"))}
               style={({ pressed }) => ({
-                width: 30,
-                height: 30,
-                borderRadius: 999,
+                flexDirection: "row",
                 alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: theme.colors.statusDanger,
-                opacity: pressed ? 0.75 : 0.88,
+                gap: 6,
+                paddingHorizontal: 9,
+                paddingVertical: 4,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor:
+                  openMenu === "model" ? theme.colors.accent : theme.colors.border,
+                backgroundColor:
+                  openMenu === "model" || pressed
+                    ? theme.colors.surface2
+                    : "transparent",
+                maxWidth: "68%",
               })}
             >
-              <Icon name="Square" size={11} color="#ffffff" />
+              {activeProvider ? (
+                <ProviderIcon provider={activeProvider} hostId={botHostId} size={12.5} />
+              ) : null}
+              <Text
+                style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}
+                numberOfLines={1}
+              >
+                {currentModelLabel}
+              </Text>
+              <Icon name="ChevronDown" size={11.5} color={theme.colors.foregroundMuted} />
             </Pressable>
-          ) : null}
 
-          <Pressable
-            disabled={busy || prompt.trim().length === 0}
-            onPress={() => onSend()}
-            style={({ pressed }) => ({
-              width: 30,
-              height: 30,
-              borderRadius: 999,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor:
-                prompt.trim().length > 0 ? theme.colors.accent : theme.colors.surface2,
-              opacity: busy ? 0.5 : pressed ? 0.85 : 1,
-            })}
-          >
-            <Icon
-              name="ArrowUp"
-              size={14}
-              color={
-                prompt.trim().length > 0
-                  ? theme.colors.accentForeground
-                  : theme.colors.foregroundMuted
-              }
-            />
-          </Pressable>
+            {thinkingOptions.length > 0 ? (
+              <Pressable
+                disabled={busy}
+                onPress={() =>
+                  setOpenMenu((m) => (m === "thinking" ? "none" : "thinking"))
+                }
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4,
+                  paddingHorizontal: 9,
+                  paddingVertical: 4,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor:
+                    openMenu === "thinking" ? theme.colors.accent : theme.colors.border,
+                  backgroundColor:
+                    openMenu === "thinking" || pressed
+                      ? theme.colors.surface2
+                      : "transparent",
+                })}
+              >
+                <Icon name="Sparkles" size={11} color={theme.colors.foregroundMuted} />
+                <Text
+                  style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}
+                  numberOfLines={1}
+                >
+                  {currentThinkingLabel}
+                </Text>
+                <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            ) : null}
+          </View>
+
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {isRunning ? (
+              <Pressable
+                onPress={() => void chat.stop()}
+                {...(Platform.OS === "web"
+                  ? ({ dataSet: { opStopCircle: "1" } } as Record<string, unknown>)
+                  : {})}
+                style={({ pressed }) => ({
+                  width: 30,
+                  height: 30,
+                  borderRadius: 999,
+                  backgroundColor: theme.colors.statusDanger,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: pressed ? 0.8 : 1,
+                })}
+              >
+                <Icon name="Square" size={11} color={theme.colors.accentForeground} />
+              </Pressable>
+            ) : (
+              <Pressable
+                disabled={busy || prompt.trim().length === 0}
+                onPress={() => onSend()}
+                style={({ pressed }) => ({
+                  width: 30,
+                  height: 30,
+                  borderRadius: 999,
+                  backgroundColor:
+                    busy || prompt.trim().length === 0
+                      ? theme.colors.surface2
+                      : theme.colors.accent,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: pressed ? 0.85 : 1,
+                })}
+              >
+                <Icon
+                  name="ArrowUp"
+                  size={15}
+                  color={
+                    busy || prompt.trim().length === 0
+                      ? theme.colors.foregroundMuted
+                      : theme.colors.accentForeground
+                  }
+                />
+              </Pressable>
+            )}
+          </View>
         </View>
       </View>
     </View>
-    </View>
   );
 
-  // Quiet Alma-style centered welcome canvas when the thread is empty (ZERO empty bordered boxes!)
+  // Clean Alma-style centered welcome state when conversation has no messages yet
   if (!hasMessages) {
     return (
       <View
         style={{
           flex: 1,
-          alignItems: "center",
           justifyContent: "center",
-          paddingHorizontal: compact ? 16 : 28,
-          paddingBottom: 36,
+          alignItems: "center",
+          paddingHorizontal: compact ? 16 : 32,
+          paddingBottom: 40,
         }}
       >
-        <View style={{ width: "100%", maxWidth: 680, alignItems: "center", gap: 22 }}>
+        <View style={{ width: "100%", maxWidth: 680, gap: 22 }}>
           <View style={{ alignItems: "center", gap: 8 }}>
-            <View
-              style={{
-                width: 44,
-                height: 44,
-                borderRadius: 999,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                alignItems: "center",
-                justifyContent: "center",
-              }}
-            >
-              <Icon name="Sparkles" size={19} color={theme.colors.accent} />
-            </View>
             <Text
               style={{
                 color: theme.colors.foreground,
-                fontSize: 22,
+                fontSize: compact ? 22 : 26,
                 fontWeight: "600",
                 letterSpacing: -0.3,
               }}
             >
               {botName}
             </Text>
-            <Text
+            <View
               style={{
-                color: theme.colors.foregroundMuted,
-                fontSize: 13,
-                textAlign: "center",
+                flexDirection: "row",
+                alignItems: "center",
+                flexWrap: "wrap",
+                justifyContent: "center",
+                gap: 10,
               }}
             >
-              {t("emptyChatHint")}
-            </Text>
-
-            {/* Quiet inline host status line (no heavy borders) */}
-            {hosts.length > 0 ? (
-              <View
-                style={{
-                  flexDirection: "row",
-                  flexWrap: "wrap",
-                  justifyContent: "center",
-                  alignItems: "center",
-                  gap: 12,
-                  marginTop: 2,
-                }}
-              >
-                {hosts.map((h) => (
+              {hosts.map((h) => (
+                <View
+                  key={h.serverId}
+                  style={{ flexDirection: "row", alignItems: "center", gap: 5 }}
+                >
                   <View
-                    key={h.serverId}
-                    style={{ flexDirection: "row", alignItems: "center", gap: 5 }}
-                  >
-                    <View
-                      style={{
-                        width: 6,
-                        height: 6,
-                        borderRadius: 999,
-                        backgroundColor:
-                          h.status === "online"
-                            ? theme.colors.statusSuccess
-                            : theme.colors.foregroundMuted,
-                      }}
-                    />
-                    <Text
-                      style={{
-                        color: theme.colors.foregroundMuted,
-                        fontSize: 11.5,
-                        opacity: h.status === "online" ? 0.9 : 0.5,
-                      }}
-                    >
-                      {h.label}
-                    </Text>
-                  </View>
-                ))}
-              </View>
-            ) : null}
+                    style={{
+                      width: 6,
+                      height: 6,
+                      borderRadius: 999,
+                      backgroundColor:
+                        h.status === "online"
+                          ? theme.colors.statusSuccess
+                          : theme.colors.foregroundMuted,
+                    }}
+                  />
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                    {h.label}
+                  </Text>
+                </View>
+              ))}
+            </View>
           </View>
 
           {composer}
 
-          {/* Subtle quick-starter chips directly below composer */}
           <View
             style={{
               flexDirection: "row",
@@ -602,11 +765,11 @@ export function BotChatView({
               gap: 8,
             }}
           >
-            {starters.map((item) => (
+            {starters.map((s) => (
               <Pressable
-                key={item.label}
+                key={s.label}
                 disabled={busy}
-                onPress={() => onSend(item.prompt)}
+                onPress={() => onSend(s.prompt)}
                 style={({ pressed }) => ({
                   flexDirection: "row",
                   alignItems: "center",
@@ -616,31 +779,36 @@ export function BotChatView({
                   borderRadius: 999,
                   borderWidth: 1,
                   borderColor: theme.colors.border,
-                  backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-                  opacity: busy ? 0.5 : 1,
+                  backgroundColor: pressed ? theme.colors.surface2 : "transparent",
                 })}
               >
-                <Icon name={item.icon} size={12} color={theme.colors.foregroundMuted} />
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                  {item.label}
+                <Icon name={s.icon} size={13} color={theme.colors.foregroundMuted} />
+                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
+                  {s.label}
                 </Text>
               </Pressable>
             ))}
           </View>
 
-          {/* Compact active workers strip ONLY when workers actually exist */}
           {dispatchedWorkers.length > 0 ? (
-            <View style={{ width: "100%", gap: 8, marginTop: 4 }}>
+            <View style={{ gap: 6, paddingTop: 6 }}>
               <Text
                 style={{
                   color: theme.colors.foregroundMuted,
                   fontSize: 11.5,
-                  fontWeight: "600",
+                  textAlign: "center",
                 }}
               >
-                {t("activeTasksPill")} ({dispatchedWorkers.length})
+                {t("activeTasksPill")} · {dispatchedWorkers.length}
               </Text>
-              <View style={{ gap: 6 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  flexWrap: "wrap",
+                  justifyContent: "center",
+                  gap: 6,
+                }}
+              >
                 {dispatchedWorkers.slice(0, 4).map((w) => (
                   <Pressable
                     key={`${w.hostId}:${w.agentId}`}
@@ -648,32 +816,27 @@ export function BotChatView({
                     style={({ pressed }) => ({
                       flexDirection: "row",
                       alignItems: "center",
-                      justifyContent: "space-between",
-                      paddingHorizontal: 12,
-                      paddingVertical: 9,
-                      borderRadius: 10,
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
+                      gap: 6,
+                      paddingHorizontal: 10,
+                      paddingVertical: 5,
+                      borderRadius: 999,
                       backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-                      gap: 10,
                     })}
                   >
-                    <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
-                      <View
-                        style={{
-                          width: 7,
-                          height: 7,
-                          borderRadius: 999,
-                          backgroundColor: resolveStatusColor(w.status, theme.colors),
-                        }}
-                      />
-                      <Text
-                        style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "500", flex: 1 }}
-                        numberOfLines={1}
-                      >
-                        {w.taskTitle}
-                      </Text>
-                    </View>
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 999,
+                        backgroundColor: resolveStatusColor(w.status, theme.colors),
+                      }}
+                    />
+                    <Text
+                      style={{ color: theme.colors.foreground, fontSize: 12 }}
+                      numberOfLines={1}
+                    >
+                      {w.taskTitle}
+                    </Text>
                     <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
                       {w.hostLabel} · {w.workspaceName}
                     </Text>
@@ -687,7 +850,7 @@ export function BotChatView({
     );
   }
 
-  // Full-height native-feel borderless chat canvas with pinned bottom composer
+  // Full-height native-aligned Workspace chat canvas with pinned bottom composer
   return (
     <View style={{ flex: 1 }}>
       <ScrollView
@@ -700,7 +863,7 @@ export function BotChatView({
           alignItems: "center",
         }}
       >
-        <View style={{ width: "100%", maxWidth: 740, gap: 14 }}>
+        <View style={{ width: "100%", maxWidth: 760, gap: 12 }}>
           {chat.entries.map((entry, idx) =>
             renderEntry(entry, idx, theme, botHostId, t, onOpenWorker),
           )}
@@ -714,13 +877,13 @@ export function BotChatView({
           ) ? (
             <View
               style={{
-                alignSelf: "flex-end",
-                maxWidth: "82%",
-                borderRadius: 16,
-                borderBottomRightRadius: 4,
-                backgroundColor: theme.colors.surface2,
+                width: "100%",
+                borderRadius: 12,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
                 paddingHorizontal: 14,
-                paddingVertical: 10,
+                paddingVertical: 11,
                 opacity: 0.85,
               }}
             >
@@ -728,7 +891,7 @@ export function BotChatView({
                 style={{
                   color: theme.colors.foreground,
                   fontSize: 14,
-                  lineHeight: 21,
+                  lineHeight: 22,
                 }}
               >
                 {pendingUserText}
@@ -823,7 +986,7 @@ export function BotChatView({
           alignItems: "center",
         }}
       >
-        <View style={{ width: "100%", maxWidth: 740 }}>{composer}</View>
+        <View style={{ width: "100%", maxWidth: 760 }}>{composer}</View>
       </View>
     </View>
   );

@@ -11,6 +11,7 @@ export const PERSONAL_BOT_HUB_SCREEN_ID = "personal-bot-hub";
 export const PersonalBotSettingsSchema = z.object({
   botName: z.string().default("Personal Bot"),
   provider: z.string().default(""),
+  thinkingOptionId: z.string().default(""),
   workerProvider: z.string().default(""),
   botDirectory: z.string().default(""),
   autoReportWorkers: z.boolean().default(true),
@@ -172,6 +173,7 @@ export const newBotChatRpc = defineRpc({
   input: z.object({
     title: z.string().optional(),
     provider: z.string().optional(),
+    thinkingOptionId: z.string().optional(),
     replaceEmptyAgentId: z.string().optional(),
   }),
   output: z.object({

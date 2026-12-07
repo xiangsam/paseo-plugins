@@ -36,6 +36,7 @@ import {
 } from "./server/bot-tools";
 import { MultiHostBridge } from "./server/host-bridge";
 import { RoutineScheduler } from "./server/routine-scheduler";
+import { RemoteWorkerMonitor } from "./server/worker-monitor";
 
 export default function contribute(server: PluginServerContext) {
   const settingsHandle = server.registerSettings(personalBotSettings);
@@ -48,7 +49,8 @@ export default function contribute(server: PluginServerContext) {
   }
 
   const scheduler = new RoutineScheduler(readSettings, server.notifications);
-  const commanderTools = createPersonalBotTools(readSettings, bridge);
+  const workerMonitor = new RemoteWorkerMonitor(readSettings, bridge, server.notifications);
+  const commanderTools = createPersonalBotTools(readSettings, bridge, workerMonitor);
 
   cleanups.push(
     server.addHook("agent.open.before", async ({ request }) => {
@@ -87,14 +89,38 @@ export default function contribute(server: PluginServerContext) {
       const workspaceName = path.basename(agent.cwd) || workspaceId;
 
       const status: DispatchCardStatus =
-        outcome.kind === "failed" ? "failed" : "idle";
+        outcome.kind === "failed"
+          ? "failed"
+          : outcome.kind === "completed"
+            ? "completed"
+            : "idle";
+
+      let latestReply: string | undefined;
+      if (outcome.kind === "completed") {
+        const tail = await paseo.agents
+          .ref(agent.id)
+          .timeline.refetch({ direction: "tail", limit: 4 })
+          .catch(() => null);
+        const lastMsg = [...(tail?.entries ?? [])]
+          .reverse()
+          .find(
+            (e) =>
+              e.item.type === "assistant_message" &&
+              "text" in e.item &&
+              typeof e.item.text === "string" &&
+              e.item.text.trim(),
+          );
+        if (lastMsg && "text" in lastMsg.item && typeof lastMsg.item.text === "string") {
+          latestReply = lastMsg.item.text.trim().slice(0, 260);
+        }
+      }
 
       const summary =
         outcome.kind === "failed"
           ? outcome.error.message
           : outcome.kind === "canceled"
             ? outcome.reason
-            : undefined;
+            : latestReply;
 
       if (settings.autoReportWorkers) {
         await appendDispatchCard(paseo, botAgentId, {
@@ -179,6 +205,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(hostBridgeSub, async (_input, { paseo, push, signal }) => {
     scheduler.attachPaseo(paseo);
+    workerMonitor.attachPaseo(paseo);
     await bridge.addSubscriber(push, signal);
   });
 
@@ -238,12 +265,13 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(newBotChatRpc, async ({ title, provider, replaceEmptyAgentId }, { paseo }) => {
+  server.handle(newBotChatRpc, async ({ title, provider, thinkingOptionId, replaceEmptyAgentId }, { paseo }) => {
     try {
       const settings = await readSettings();
       const created = await createCommanderChat(paseo, settings, {
         title,
         provider,
+        thinkingOptionId,
         replaceEmptyAgentId,
       });
       return { ok: true, ...created };
@@ -297,6 +325,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    workerMonitor.dispose();
     scheduler.dispose();
     bridge.dispose();
     for (const cleanup of cleanups) cleanup();

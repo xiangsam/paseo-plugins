@@ -179,7 +179,12 @@ async function ensureBotBackgroundWorkspace(
 export async function createCommanderChat(
   paseo: PaseoApi,
   settings: PersonalBotSettings,
-  options?: { title?: string; provider?: string; replaceEmptyAgentId?: string },
+  options?: {
+    title?: string;
+    provider?: string;
+    thinkingOptionId?: string;
+    replaceEmptyAgentId?: string;
+  },
 ): Promise<{ workspaceId: string; agentId: string }> {
   if (options?.replaceEmptyAgentId) {
     try {
@@ -197,8 +202,13 @@ export async function createCommanderChat(
     paseo,
     options?.provider?.trim() || settings.provider,
   );
+  const thinkingOptionId =
+    options?.thinkingOptionId?.trim() || settings.thinkingOptionId?.trim() || undefined;
   const agent = await workspace.agents.create({
-    config: { provider },
+    config: {
+      provider,
+      ...(thinkingOptionId ? { thinkingOptionId } : {}),
+    },
     title: options?.title?.trim() || settings.botName || "Personal Bot",
     labels: {
       [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
@@ -534,7 +544,8 @@ async function dispatchDirectOnApi(input: {
   api: PaseoApi;
   settings: PersonalBotSettings;
   botAgentId: string;
-  projectPathOrId: string;
+  workspaceId?: string;
+  projectPathOrId?: string;
   taskTitle: string;
   prompt: string;
   providerOverride?: string;
@@ -544,34 +555,60 @@ async function dispatchDirectOnApi(input: {
   agentId: string;
   provider: string;
 }> {
-  const { api, settings, botAgentId, projectPathOrId, taskTitle, prompt, providerOverride } =
-    input;
+  const {
+    api,
+    settings,
+    botAgentId,
+    workspaceId,
+    projectPathOrId,
+    taskTitle,
+    prompt,
+    providerOverride,
+  } = input;
 
-  let targetDir = projectPathOrId.trim();
-  let projectName = path.basename(targetDir) || targetDir;
+  let workspace: Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>;
+  let workspaceName: string;
 
-  try {
-    const projectList = await api.projects.list();
-    const matched = projectList.projects.find(
-      (p) =>
-        p.projectId === targetDir ||
-        p.projectDisplayName.toLowerCase() === targetDir.toLowerCase() ||
-        p.projectRootPath === targetDir,
-    );
-    if (matched) {
-      targetDir = matched.projectRootPath;
-      projectName = matched.projectDisplayName;
+  if (workspaceId?.trim()) {
+    const ref = api.workspaces.ref(workspaceId.trim());
+    const snap = await ref.refresh().catch(() => null);
+    workspace = ref;
+    workspaceName =
+      snap?.title ||
+      snap?.projectDisplayName ||
+      ref.name ||
+      (snap?.workspaceDirectory ? path.basename(snap.workspaceDirectory) : workspaceId.trim());
+  } else {
+    let targetDir = (projectPathOrId ?? "").trim();
+    if (!targetDir) {
+      throw new Error("Either workspaceId or project must be provided.");
     }
-  } catch {
-    // Proceed with direct path
+    let projectName = path.basename(targetDir) || targetDir;
+
+    try {
+      const projectList = await api.projects.list();
+      const matched = projectList.projects.find(
+        (p) =>
+          p.projectId === targetDir ||
+          p.projectDisplayName.toLowerCase() === targetDir.toLowerCase() ||
+          p.projectRootPath === targetDir,
+      );
+      if (matched) {
+        targetDir = matched.projectRootPath;
+        projectName = matched.projectDisplayName;
+      }
+    } catch {
+      // Proceed with direct path
+    }
+
+    if (targetDir.startsWith("~")) {
+      targetDir = path.join(os.homedir(), targetDir.slice(1));
+    }
+
+    workspace = await api.workspaces.open(targetDir);
+    workspaceName = workspace.name || projectName;
   }
 
-  if (targetDir.startsWith("~")) {
-    targetDir = path.join(os.homedir(), targetDir.slice(1));
-  }
-
-  const workspace = await api.workspaces.open(targetDir);
-  const workspaceName = workspace.name || projectName;
   const provider = await resolvePreferredProvider(
     api,
     providerOverride?.trim() || settings.workerProvider || settings.provider,
@@ -602,10 +639,21 @@ export async function dispatchWorkerAcrossHosts(input: {
   settings: PersonalBotSettings;
   botAgentId: string;
   hostQuery?: string;
-  projectPathOrId: string;
+  workspaceId?: string;
+  projectPathOrId?: string;
   taskTitle: string;
   prompt: string;
   providerOverride?: string;
+  onRemoteDispatched?: (worker: {
+    hostId: string;
+    hostLabel: string;
+    workspaceId: string;
+    workspaceName: string;
+    agentId: string;
+    botAgentId: string;
+    taskTitle: string;
+    provider: string;
+  }) => void;
 }): Promise<{
   hostId: string;
   hostLabel: string;
@@ -620,6 +668,7 @@ export async function dispatchWorkerAcrossHosts(input: {
     settings,
     botAgentId,
     hostQuery,
+    workspaceId,
     projectPathOrId,
     taskTitle,
     prompt,
@@ -633,17 +682,25 @@ export async function dispatchWorkerAcrossHosts(input: {
       throw new Error(`Host "${hostQuery}" not found. Run personal_bot_overview to list online hosts.`);
     }
   } else {
-    // Auto-locate which host owns the named project if no explicit host was provided.
+    // Auto-locate which host owns the existing workspaceId or named project.
     const hub = await buildMultiHostHubState(paseo, bridge, settings);
-    const q = projectPathOrId.trim().toLowerCase();
-    const matchedProject = hub.projects.find(
-      (p) =>
-        p.id === projectPathOrId.trim() ||
-        p.displayName.toLowerCase() === q ||
-        p.rootPath === projectPathOrId.trim(),
-    );
-    if (matchedProject) {
-      targetHost = hub.hosts.find((h) => h.serverId === matchedProject.hostId) ?? null;
+    if (workspaceId?.trim()) {
+      const matchedWs = hub.workspaces.find((w) => w.id === workspaceId.trim());
+      if (matchedWs) {
+        targetHost = hub.hosts.find((h) => h.serverId === matchedWs.hostId) ?? null;
+      }
+    }
+    if (!targetHost && projectPathOrId?.trim()) {
+      const q = projectPathOrId.trim().toLowerCase();
+      const matchedProject = hub.projects.find(
+        (p) =>
+          p.id === projectPathOrId.trim() ||
+          p.displayName.toLowerCase() === q ||
+          p.rootPath === projectPathOrId.trim(),
+      );
+      if (matchedProject) {
+        targetHost = hub.hosts.find((h) => h.serverId === matchedProject.hostId) ?? null;
+      }
     }
     if (!targetHost) {
       targetHost = hub.hosts.find((h) => h.isSelf) ?? hub.hosts[0] ?? null;
@@ -669,6 +726,7 @@ export async function dispatchWorkerAcrossHosts(input: {
       api: paseo,
       settings,
       botAgentId,
+      workspaceId,
       projectPathOrId,
       taskTitle,
       prompt,
@@ -680,6 +738,7 @@ export async function dispatchWorkerAcrossHosts(input: {
       api: remoteApi,
       settings,
       botAgentId,
+      workspaceId,
       projectPathOrId,
       taskTitle,
       prompt,
@@ -688,7 +747,8 @@ export async function dispatchWorkerAcrossHosts(input: {
   } else {
     result = await bridge.callClientBridge(targetHost.serverId, "dispatch-worker", {
       botAgentId,
-      projectPathOrId,
+      ...(workspaceId?.trim() ? { workspaceId: workspaceId.trim() } : {}),
+      ...(projectPathOrId?.trim() ? { projectPathOrId: projectPathOrId.trim() } : {}),
       taskTitle,
       prompt,
       providerOverride: providerOverride?.trim() || settings.workerProvider || settings.provider,
@@ -705,6 +765,19 @@ export async function dispatchWorkerAcrossHosts(input: {
     status: "running",
     provider: result.provider,
   });
+
+  if (!targetHost.isSelf) {
+    input.onRemoteDispatched?.({
+      hostId: targetHost.serverId,
+      hostLabel: targetHost.label,
+      workspaceId: result.workspaceId,
+      workspaceName: result.workspaceName,
+      agentId: result.agentId,
+      botAgentId,
+      taskTitle,
+      provider: result.provider,
+    });
+  }
 
   return {
     hostId: targetHost.serverId,

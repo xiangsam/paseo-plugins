@@ -174,32 +174,47 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
 
   if (cmd.action === "dispatch-worker") {
     const botAgentId = String(p.botAgentId ?? "");
+    const workspaceId = typeof p.workspaceId === "string" ? p.workspaceId.trim() : "";
     const projectPathOrId = String(p.projectPathOrId ?? "").trim();
     const taskTitle = String(p.taskTitle ?? "Worker Task");
     const prompt = String(p.prompt ?? "");
     const providerOverride = typeof p.providerOverride === "string" ? p.providerOverride : "";
 
-    let targetDir = projectPathOrId;
-    let projectName = basenameLike(targetDir) || targetDir;
+    let workspace: Awaited<ReturnType<typeof api.workspaces.open>>;
+    let workspaceName: string;
 
-    try {
-      const projectList = await api.projects.list();
-      const matched = projectList.projects.find(
-        (proj) =>
-          proj.projectId === targetDir ||
-          proj.projectDisplayName.toLowerCase() === targetDir.toLowerCase() ||
-          proj.projectRootPath === targetDir,
-      );
-      if (matched) {
-        targetDir = matched.projectRootPath;
-        projectName = matched.projectDisplayName;
+    if (workspaceId) {
+      const ref = api.workspaces.ref(workspaceId);
+      const snap = await ref.refresh().catch(() => null);
+      workspace = ref;
+      workspaceName =
+        snap?.title ||
+        snap?.projectDisplayName ||
+        ref.name ||
+        (snap?.workspaceDirectory ? basenameLike(snap.workspaceDirectory) : workspaceId);
+    } else {
+      let targetDir = projectPathOrId;
+      let projectName = basenameLike(targetDir) || targetDir;
+
+      try {
+        const projectList = await api.projects.list();
+        const matched = projectList.projects.find(
+          (proj) =>
+            proj.projectId === targetDir ||
+            proj.projectDisplayName.toLowerCase() === targetDir.toLowerCase() ||
+            proj.projectRootPath === targetDir,
+        );
+        if (matched) {
+          targetDir = matched.projectRootPath;
+          projectName = matched.projectDisplayName;
+        }
+      } catch {
+        // Proceed with path
       }
-    } catch {
-      // Proceed with path
-    }
 
-    const workspace = await api.workspaces.open(targetDir);
-    const workspaceName = workspace.name || projectName;
+      workspace = await api.workspaces.open(targetDir);
+      workspaceName = workspace.name || projectName;
+    }
     const provider = await resolveProviderForRemote(api, providerOverride);
 
     const worker = await workspace.agents.create({
