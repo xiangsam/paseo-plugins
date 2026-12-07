@@ -445,6 +445,7 @@ interface ThinkingPickerProps {
   theme: PluginTheme;
   options: ThinkingChoice[];
   currentId: string;
+  variant?: "popover" | "modal";
   onSelect: (option: ThinkingChoice) => void;
   onClose: () => void;
 }
@@ -453,11 +454,13 @@ export function ThinkingPickerPanel({
   theme,
   options,
   currentId,
+  variant = "modal",
   onSelect,
   onClose,
 }: ThinkingPickerProps) {
+  const isModal = variant === "modal";
   const popoverShadow =
-    Platform.OS === "web"
+    !isModal && Platform.OS === "web"
       ? ({
           boxShadow: "0 16px 40px rgba(0, 0, 0, 0.42), 0 2px 10px rgba(0, 0, 0, 0.24)",
           backdropFilter: "blur(20px)",
@@ -467,16 +470,21 @@ export function ThinkingPickerPanel({
   return (
     <View
       style={[
-        {
-          alignSelf: "flex-start",
-          width: 224,
-          borderRadius: 12,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          padding: 6,
-          gap: 2,
-        },
+        isModal
+          ? {
+              width: "100%",
+              gap: 4,
+            }
+          : {
+              alignSelf: "flex-start",
+              width: 224,
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              padding: 6,
+              gap: 2,
+            },
         popoverShadow,
       ]}
     >

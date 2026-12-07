@@ -1,5 +1,5 @@
 import { type PluginScreenProps, useTranslation } from "@getpaseo/plugin/client";
-import { Icon, ProviderIcon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ProviderIcon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { KeyboardAvoidingView, Platform, Pressable, Text, View } from "react-native";
 import {
@@ -452,8 +452,11 @@ export function BotChatView({
     [activeModelId, activeProvider, currentModelSpec, hostModels.choices],
   );
 
-  const currentModelLabel =
+  const rawModelLabel =
     matchedModelChoice?.label || formatShortModelLabel(activeProvider, activeModelId || null);
+  const currentModelLabel = rawModelLabel.includes(" · ")
+    ? rawModelLabel.slice(0, rawModelLabel.indexOf(" · ")).trim()
+    : rawModelLabel;
 
   const thinkingOptions = matchedModelChoice?.thinkingOptions ?? [];
   const currentThinkingId =
@@ -520,37 +523,61 @@ export function BotChatView({
         } as Record<string, unknown>)
       : null;
 
+  const pickerModals = (
+    <>
+      <Modal
+        title={t("modelModalTitle")}
+        icon={<Icon name="Sparkles" size={16} color={theme.colors.accent} />}
+        open={openMenu === "model"}
+        onOpenChange={(open) => {
+          if (!open) setOpenMenu("none");
+        }}
+      >
+        <Modal.Content scrollable={false}>
+          <ModelPickerPanel
+            theme={theme}
+            hostId={botHostId}
+            loading={hostModels.loading}
+            choices={hostModels.choices}
+            providers={hostModels.providers}
+            currentSpec={currentModelSpec}
+            variant="modal"
+            onClose={() => setOpenMenu("none")}
+            onSelect={(choice) => {
+              setOpenMenu("none");
+              onSelectModel(choice);
+            }}
+          />
+        </Modal.Content>
+      </Modal>
+
+      <Modal
+        title={t("thinkingModalTitle")}
+        icon={<Icon name="Sparkles" size={16} color={theme.colors.accent} />}
+        open={openMenu === "thinking" && thinkingOptions.length > 0}
+        onOpenChange={(open) => {
+          if (!open) setOpenMenu("none");
+        }}
+      >
+        <Modal.Content scrollable={false}>
+          <ThinkingPickerPanel
+            theme={theme}
+            options={thinkingOptions}
+            currentId={currentThinkingId}
+            variant="modal"
+            onClose={() => setOpenMenu("none")}
+            onSelect={(opt) => {
+              setOpenMenu("none");
+              onSelectThinking(opt);
+            }}
+          />
+        </Modal.Content>
+      </Modal>
+    </>
+  );
+
   const composer = (
-    <View style={{ width: "100%", gap: 8 }}>
-      {openMenu === "model" ? (
-        <ModelPickerPanel
-          theme={theme}
-          hostId={botHostId}
-          loading={hostModels.loading}
-          choices={hostModels.choices}
-          providers={hostModels.providers}
-          currentSpec={currentModelSpec}
-          onClose={() => setOpenMenu("none")}
-          onSelect={(choice) => {
-            setOpenMenu("none");
-            onSelectModel(choice);
-          }}
-        />
-      ) : null}
-
-      {openMenu === "thinking" && thinkingOptions.length > 0 ? (
-        <ThinkingPickerPanel
-          theme={theme}
-          options={thinkingOptions}
-          currentId={currentThinkingId}
-          onClose={() => setOpenMenu("none")}
-          onSelect={(opt) => {
-            setOpenMenu("none");
-            onSelectThinking(opt);
-          }}
-        />
-      ) : null}
-
+    <View style={{ width: "100%" }}>
       <View
         testID="personal-bot-composer-card"
         {...(Platform.OS === "web"
@@ -893,6 +920,7 @@ export function BotChatView({
             </View>
           ) : null}
         </View>
+        {pickerModals}
       </KeyboardAvoidingView>
     );
   }
@@ -1039,6 +1067,7 @@ export function BotChatView({
       >
         <View style={{ width: "100%", maxWidth: 760 }}>{composer}</View>
       </View>
+      {pickerModals}
     </KeyboardAvoidingView>
   );
 }
