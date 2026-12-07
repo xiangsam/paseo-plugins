@@ -2,6 +2,7 @@ import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/serv
 import { z } from "zod";
 import type { PersonalBotSettings } from "../shared/contracts";
 import {
+  approveWorkerAcrossHosts,
   archiveAgentAcrossHosts,
   archiveWorkspaceAcrossHosts,
   buildMultiHostHubState,
@@ -107,6 +108,10 @@ export function createPersonalBotTools(
         .string()
         .optional()
         .describe("Optional provider/model override (defaults to configured workerProvider)"),
+      modeId: z
+        .string()
+        .optional()
+        .describe("Optional provider permission modeId override (defaults to configured workerPermissionMode, e.g. auto-approve / bypassPermissions / full-access)"),
     }),
     async execute(input, { agent, paseo }) {
       if (!input.workspaceId?.trim() && !input.project?.trim()) {
@@ -124,6 +129,7 @@ export function createPersonalBotTools(
         taskTitle: input.taskTitle,
         prompt: input.prompt,
         providerOverride: input.provider,
+        modeIdOverride: input.modeId,
         onRemoteDispatched: (w) => workerMonitor?.track(w),
       });
       return {
@@ -242,6 +248,28 @@ export function createPersonalBotTools(
     },
   });
 
+  const approveWorkerTool = defineAgentTool({
+    name: "personal_bot_approve_worker",
+    title: "Approve or deny pending worker permissions",
+    description:
+      "Approves or denies pending permission prompts on a dispatched worker agent on any local or remote host.",
+    input: z.object({
+      host: z.string().optional().describe("Host serverId or label where the worker lives"),
+      agentId: z.string().min(1).describe("Worker agent ID waiting for permission"),
+      allow: z.boolean().default(true).describe("true to approve pending permissions, false to deny"),
+      message: z.string().optional().describe("Optional denial reason when allow=false"),
+    }),
+    async execute(input, { paseo }) {
+      const res = await approveWorkerAcrossHosts(paseo, bridge, {
+        hostQuery: input.host,
+        agentId: input.agentId,
+        allow: input.allow,
+        message: input.message,
+      });
+      return { text: JSON.stringify(res, null, 2) };
+    },
+  });
+
   const memoryReadTool = defineAgentTool({
     name: "personal_bot_memory_read",
     title: "Read persistent cross-session MEMORY.md",
@@ -295,6 +323,7 @@ export function createPersonalBotTools(
     dispatchTool,
     inspectWorkerTool,
     messageWorkerTool,
+    approveWorkerTool,
     archiveAgentTool,
     archiveWorkspaceTool,
     memoryReadTool,

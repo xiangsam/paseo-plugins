@@ -17,7 +17,9 @@ import {
   type HubWorkerItem,
   type HubWorkspaceItem,
   type PersonalBotSettings,
+  type WorkerPermissionPolicy,
 } from "../shared/contracts";
+import { extractProviderId, pickWorkerModeId } from "../shared/worker-mode";
 import type { MultiHostBridge } from "./host-bridge";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -540,6 +542,24 @@ export async function buildMultiHostHubState(
   };
 }
 
+async function resolveModeForProvider(
+  api: PaseoApi,
+  providerSpec: string,
+  policy: WorkerPermissionPolicy,
+  explicitModeId?: string,
+): Promise<string | undefined> {
+  if (explicitModeId?.trim()) return explicitModeId.trim();
+  if (policy === "default") return undefined;
+  try {
+    const snap = await api.providers.snapshot();
+    const providerId = extractProviderId(providerSpec);
+    const entry = (snap.entries ?? []).find((e) => e.provider === providerId);
+    return pickWorkerModeId(entry?.modes, policy, explicitModeId);
+  } catch {
+    return undefined;
+  }
+}
+
 async function dispatchDirectOnApi(input: {
   api: PaseoApi;
   settings: PersonalBotSettings;
@@ -549,11 +569,13 @@ async function dispatchDirectOnApi(input: {
   taskTitle: string;
   prompt: string;
   providerOverride?: string;
+  modeIdOverride?: string;
 }): Promise<{
   workspaceId: string;
   workspaceName: string;
   agentId: string;
   provider: string;
+  modeId?: string;
 }> {
   const {
     api,
@@ -564,6 +586,7 @@ async function dispatchDirectOnApi(input: {
     taskTitle,
     prompt,
     providerOverride,
+    modeIdOverride,
   } = input;
 
   let workspace: Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>;
@@ -613,9 +636,18 @@ async function dispatchDirectOnApi(input: {
     api,
     providerOverride?.trim() || settings.workerProvider || settings.provider,
   );
+  const modeId = await resolveModeForProvider(
+    api,
+    provider,
+    settings.workerPermissionMode ?? "auto",
+    modeIdOverride,
+  );
 
   const worker = await workspace.agents.create({
-    config: { provider },
+    config: {
+      provider,
+      ...(modeId ? { modeId } : {}),
+    },
     title: taskTitle,
     labels: {
       [BOT_DISPATCHED_BY_LABEL]: botAgentId,
@@ -630,6 +662,7 @@ async function dispatchDirectOnApi(input: {
     workspaceName,
     agentId: worker.id,
     provider,
+    modeId,
   };
 }
 
@@ -644,6 +677,7 @@ export async function dispatchWorkerAcrossHosts(input: {
   taskTitle: string;
   prompt: string;
   providerOverride?: string;
+  modeIdOverride?: string;
   onRemoteDispatched?: (worker: {
     hostId: string;
     hostLabel: string;
@@ -673,6 +707,7 @@ export async function dispatchWorkerAcrossHosts(input: {
     taskTitle,
     prompt,
     providerOverride,
+    modeIdOverride,
   } = input;
 
   let targetHost: HubHostItem | null = null;
@@ -719,6 +754,7 @@ export async function dispatchWorkerAcrossHosts(input: {
     workspaceName: string;
     agentId: string;
     provider: string;
+    modeId?: string;
   };
 
   if (targetHost.transport === "self") {
@@ -731,6 +767,7 @@ export async function dispatchWorkerAcrossHosts(input: {
       taskTitle,
       prompt,
       providerOverride,
+      modeIdOverride,
     });
   } else if (targetHost.transport === "daemon") {
     const remoteApi = await paseo.hosts.client(targetHost.serverId);
@@ -743,6 +780,7 @@ export async function dispatchWorkerAcrossHosts(input: {
       taskTitle,
       prompt,
       providerOverride,
+      modeIdOverride,
     });
   } else {
     result = await bridge.callClientBridge(targetHost.serverId, "dispatch-worker", {
@@ -752,6 +790,8 @@ export async function dispatchWorkerAcrossHosts(input: {
       taskTitle,
       prompt,
       providerOverride: providerOverride?.trim() || settings.workerProvider || settings.provider,
+      workerPermissionMode: settings.workerPermissionMode ?? "auto",
+      ...(modeIdOverride?.trim() ? { modeIdOverride: modeIdOverride.trim() } : {}),
     });
   }
 
@@ -872,6 +912,73 @@ export async function messageWorkerAcrossHosts(
     return { ok: true, hostId: host.serverId, hostLabel: host.label };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export async function approveWorkerAcrossHosts(
+  paseo: PaseoApi,
+  bridge: MultiHostBridge,
+  input: {
+    hostQuery?: string;
+    agentId: string;
+    allow: boolean;
+    message?: string;
+  },
+): Promise<{
+  approved: number;
+  hostId: string;
+  hostLabel: string;
+  error?: string;
+}> {
+  const host = await bridge.resolveHost(paseo, input.hostQuery);
+  if (!host) return { approved: 0, hostId: "", hostLabel: "", error: "Host not found" };
+
+  const respondOnApi = async (api: PaseoApi) => {
+    const handle = api.agents.ref(input.agentId);
+    const snap = await handle.refresh();
+    const pending = snap?.agent?.pendingPermissions ?? [];
+    for (const perm of pending) {
+      await handle.respondToPermission({
+        requestId: perm.id,
+        response: input.allow
+          ? { behavior: "allow" }
+          : {
+              behavior: "deny",
+              interrupt: false,
+              message: input.message || "Denied by Personal Bot.",
+            },
+      });
+    }
+    return pending.length;
+  };
+
+  try {
+    if (host.transport === "self") {
+      const count = await respondOnApi(paseo);
+      return { approved: count, hostId: host.serverId, hostLabel: host.label };
+    }
+    if (host.transport === "daemon") {
+      const remoteApi = await paseo.hosts.client(host.serverId);
+      const count = await respondOnApi(remoteApi);
+      return { approved: count, hostId: host.serverId, hostLabel: host.label };
+    }
+    const res = await bridge.callClientBridge<{ approved: number }>(
+      host.serverId,
+      "approve-worker",
+      {
+        agentId: input.agentId,
+        allow: input.allow,
+        message: input.message,
+      },
+    );
+    return { approved: res.approved, hostId: host.serverId, hostLabel: host.label };
+  } catch (error) {
+    return {
+      approved: 0,
+      hostId: host.serverId,
+      hostLabel: host.label,
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 

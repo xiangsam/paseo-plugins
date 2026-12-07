@@ -62,6 +62,8 @@ function formatToolDisplay(
       return { label: t("toolArchiveAgent"), icon: "Archive" };
     case "personal_bot_archive_workspace":
       return { label: t("toolArchiveWorkspace"), icon: "Trash2" };
+    case "personal_bot_approve_worker":
+      return { label: t("toolApproveWorker"), icon: "ShieldCheck" };
     case "personal_bot_memory_read":
       return { label: t("toolMemoryRead"), icon: "BookOpen" };
     case "personal_bot_memory_update":

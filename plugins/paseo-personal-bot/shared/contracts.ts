@@ -8,11 +8,15 @@ export const BOT_TASK_TITLE_LABEL = "paseo-personal-bot.task-title";
 export const PERSONAL_BOT_CARD_KIND = "personal-bot-dispatch-card";
 export const PERSONAL_BOT_HUB_SCREEN_ID = "personal-bot-hub";
 
+export const WorkerPermissionPolicySchema = z.enum(["auto", "full", "default"]);
+export type WorkerPermissionPolicy = z.infer<typeof WorkerPermissionPolicySchema>;
+
 export const PersonalBotSettingsSchema = z.object({
   botName: z.string().default("Personal Bot"),
   provider: z.string().default(""),
   thinkingOptionId: z.string().default(""),
   workerProvider: z.string().default(""),
+  workerPermissionMode: WorkerPermissionPolicySchema.default("auto"),
   botDirectory: z.string().default(""),
   autoReportWorkers: z.boolean().default(true),
   autoWakeCommander: z.boolean().default(true),
@@ -236,6 +240,7 @@ export const BridgeCommandSchema = z.object({
     "dispatch-worker",
     "inspect-worker",
     "message-worker",
+    "approve-worker",
     "archive-agent",
     "archive-workspace",
   ]),

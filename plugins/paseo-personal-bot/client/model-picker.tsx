@@ -110,6 +110,8 @@ interface ModelPickerProps {
   choices: ModelChoice[];
   providers: string[];
   currentSpec: string;
+  allowClearLabel?: string;
+  onClear?: () => void;
   onSelect: (choice: ModelChoice) => void;
   onClose: () => void;
 }
@@ -121,6 +123,8 @@ export function ModelPickerPanel({
   choices,
   providers,
   currentSpec,
+  allowClearLabel,
+  onClear,
   onSelect,
   onClose,
 }: ModelPickerProps) {
@@ -270,6 +274,35 @@ export function ModelPickerPanel({
 
       <ScrollView style={{ maxHeight: 240 }} keyboardShouldPersistTaps="handled">
         <View style={{ gap: 1 }}>
+          {allowClearLabel && onClear && !query.trim() ? (
+            <Pressable
+              onPress={onClear}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                paddingHorizontal: 8,
+                paddingVertical: 6,
+                borderRadius: 8,
+                backgroundColor: !currentSpec || pressed ? theme.colors.surface2 : "transparent",
+                gap: 8,
+              })}
+            >
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
+                <Icon name="Sparkles" size={12.5} color={theme.colors.foregroundMuted} />
+                <Text
+                  style={{
+                    color: theme.colors.foreground,
+                    fontSize: 12.5,
+                    fontWeight: !currentSpec ? "600" : "400",
+                  }}
+                >
+                  {allowClearLabel}
+                </Text>
+              </View>
+              {!currentSpec ? <Icon name="Check" size={12} color={theme.colors.accent} /> : null}
+            </Pressable>
+          ) : null}
           {loading ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, padding: 8 }}>
               Loading...

@@ -4,22 +4,43 @@ import {
   useTranslation,
 } from "@getpaseo/plugin/client";
 import {
+  Icon,
+  ProviderIcon,
   SettingsCard,
   SettingsInput,
+  SettingsRow,
   SettingsSection,
+  SettingsSelect,
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
-import { useCallback } from "react";
-import { Text, View } from "react-native";
+import { useCallback, useMemo, useState } from "react";
+import { Pressable, Text, View } from "react-native";
 import {
   personalBotSettings,
   type PersonalBotSettings,
+  type WorkerPermissionPolicy,
 } from "../shared/contracts";
+import {
+  formatShortModelLabel,
+  ModelPickerPanel,
+  useHostModels,
+} from "./model-picker";
 import { messages } from "./translations";
 
-export function PersonalBotSettingsScreen({ theme }: PluginSurfaceProps) {
+function splitSpec(spec: string): { provider: string; modelId: string } {
+  const trimmed = spec.trim();
+  const slash = trimmed.indexOf("/");
+  if (slash >= 0) {
+    return { provider: trimmed.slice(0, slash), modelId: trimmed.slice(slash + 1) };
+  }
+  return { provider: trimmed, modelId: "" };
+}
+
+export function PersonalBotSettingsScreen({ theme, host }: PluginSurfaceProps) {
   const { t } = useTranslation(messages);
   const state = useSettings(personalBotSettings);
+  const hostModels = useHostModels(host.id);
+  const [openPicker, setOpenPicker] = useState<"none" | "commander" | "worker">("none");
 
   const update = useCallback(
     (patch: Partial<PersonalBotSettings>) => {
@@ -28,6 +49,14 @@ export function PersonalBotSettingsScreen({ theme }: PluginSurfaceProps) {
     },
     [state],
   );
+
+  const labelBySpec = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of hostModels.choices) {
+      map.set(c.fullSpec, c.label);
+    }
+    return map;
+  }, [hostModels.choices]);
 
   if (state.status === "loading") {
     return (
@@ -46,6 +75,58 @@ export function PersonalBotSettingsScreen({ theme }: PluginSurfaceProps) {
   }
 
   const values = state.values;
+  const renderModelButton = (
+    spec: string,
+    emptyLabel: string,
+    target: "commander" | "worker",
+  ) => {
+    const parsed = splitSpec(spec);
+    const displayLabel = spec
+      ? labelBySpec.get(spec) || formatShortModelLabel(parsed.provider, parsed.modelId || null)
+      : emptyLabel;
+    const isOpen = openPicker === target;
+    return (
+      <Pressable
+        disabled={state.saving}
+        onPress={() => setOpenPicker(isOpen ? "none" : target)}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 7,
+          paddingHorizontal: 11,
+          paddingVertical: 7,
+          borderRadius: 9,
+          borderWidth: 1,
+          borderColor: isOpen ? theme.colors.accent : theme.colors.border,
+          backgroundColor: isOpen || pressed ? theme.colors.surface2 : theme.colors.surface1,
+          maxWidth: 260,
+        })}
+      >
+        {parsed.provider && ProviderIcon ? (
+          <ProviderIcon provider={parsed.provider} hostId={host.id} size={13} />
+        ) : (
+          <Icon name="Sparkles" size={12.5} color={theme.colors.foregroundMuted} />
+        )}
+        <Text
+          style={{
+            color: spec ? theme.colors.foreground : theme.colors.foregroundMuted,
+            fontSize: 12.5,
+            flexShrink: 1,
+          }}
+          numberOfLines={1}
+        >
+          {displayLabel}
+        </Text>
+        <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
+      </Pressable>
+    );
+  };
+
+  const permissionOptions: ReadonlyArray<{ label: string; value: WorkerPermissionPolicy }> = [
+    { value: "auto", label: t("workerPermAuto") },
+    { value: "full", label: t("workerPermFull") },
+    { value: "default", label: t("workerPermDefault") },
+  ];
 
   return (
     <View style={{ gap: 16 }}>
@@ -58,22 +139,74 @@ export function PersonalBotSettingsScreen({ theme }: PluginSurfaceProps) {
             disabled={state.saving}
             onChangeText={(botName) => update({ botName })}
           />
-          <SettingsInput
+
+          <SettingsRow
             label={t("settingProviderLabel")}
             hint={t("settingProviderHint")}
-            initialValue={values.provider}
-            placeholder="e.g. pi/..., claude, codex"
-            disabled={state.saving}
-            onChangeText={(provider) => update({ provider })}
-          />
-          <SettingsInput
+          >
+            {renderModelButton(values.provider, t("modelAutoFollowRecent"), "commander")}
+          </SettingsRow>
+          {openPicker === "commander" ? (
+            <View style={{ paddingHorizontal: 12, paddingBottom: 10 }}>
+              <ModelPickerPanel
+                theme={theme}
+                hostId={host.id}
+                loading={hostModels.loading}
+                choices={hostModels.choices}
+                providers={hostModels.providers}
+                currentSpec={values.provider}
+                allowClearLabel={t("modelAutoFollowRecent")}
+                onClear={() => {
+                  setOpenPicker("none");
+                  update({ provider: "" });
+                }}
+                onClose={() => setOpenPicker("none")}
+                onSelect={(choice) => {
+                  setOpenPicker("none");
+                  update({ provider: choice.fullSpec });
+                }}
+              />
+            </View>
+          ) : null}
+
+          <SettingsRow
             label={t("settingWorkerProviderLabel")}
             hint={t("settingWorkerProviderHint")}
-            initialValue={values.workerProvider}
-            placeholder="e.g. pi/..., claude, codex"
+          >
+            {renderModelButton(values.workerProvider, t("modelFollowCommander"), "worker")}
+          </SettingsRow>
+          {openPicker === "worker" ? (
+            <View style={{ paddingHorizontal: 12, paddingBottom: 10 }}>
+              <ModelPickerPanel
+                theme={theme}
+                hostId={host.id}
+                loading={hostModels.loading}
+                choices={hostModels.choices}
+                providers={hostModels.providers}
+                currentSpec={values.workerProvider}
+                allowClearLabel={t("modelFollowCommander")}
+                onClear={() => {
+                  setOpenPicker("none");
+                  update({ workerProvider: "" });
+                }}
+                onClose={() => setOpenPicker("none")}
+                onSelect={(choice) => {
+                  setOpenPicker("none");
+                  update({ workerProvider: choice.fullSpec });
+                }}
+              />
+            </View>
+          ) : null}
+
+          <SettingsSelect<WorkerPermissionPolicy>
+            label={t("settingWorkerPermLabel")}
+            hint={t("settingWorkerPermHint")}
+            value={values.workerPermissionMode}
+            options={permissionOptions}
             disabled={state.saving}
-            onChangeText={(workerProvider) => update({ workerProvider })}
+            onValueChange={(workerPermissionMode) => update({ workerPermissionMode })}
           />
+
           <SettingsInput
             label={t("settingCustomPromptLabel")}
             hint={t("settingCustomPromptHint")}

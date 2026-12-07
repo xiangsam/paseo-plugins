@@ -11,7 +11,9 @@ import {
   type HubProjectItem,
   type HubWorkerItem,
   type HubWorkspaceItem,
+  type WorkerPermissionPolicy,
 } from "../shared/contracts";
+import { extractProviderId, pickWorkerModeId } from "../shared/worker-mode";
 
 function basenameLike(p: string): string {
   const cleaned = p.replace(/[\\/]+$/, "");
@@ -216,9 +218,31 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       workspaceName = workspace.name || projectName;
     }
     const provider = await resolveProviderForRemote(api, providerOverride);
+    const permissionPolicy: WorkerPermissionPolicy =
+      p.workerPermissionMode === "full" ||
+      p.workerPermissionMode === "default" ||
+      p.workerPermissionMode === "auto"
+        ? p.workerPermissionMode
+        : "auto";
+    const modeIdOverride = typeof p.modeIdOverride === "string" ? p.modeIdOverride.trim() : "";
+
+    let modeId: string | undefined = modeIdOverride || undefined;
+    if (!modeId && permissionPolicy !== "default") {
+      try {
+        const snap = await api.providers.snapshot();
+        const providerId = extractProviderId(provider);
+        const entry = (snap.entries ?? []).find((e) => e.provider === providerId);
+        modeId = pickWorkerModeId(entry?.modes, permissionPolicy);
+      } catch {
+        // Proceed with provider default
+      }
+    }
 
     const worker = await workspace.agents.create({
-      config: { provider },
+      config: {
+        provider,
+        ...(modeId ? { modeId } : {}),
+      },
       title: taskTitle,
       labels: {
         [BOT_DISPATCHED_BY_LABEL]: botAgentId,
@@ -233,6 +257,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       workspaceName,
       agentId: worker.id,
       provider,
+      modeId,
     };
   }
 
@@ -266,6 +291,28 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
     const prompt = String(p.prompt ?? "");
     await api.agents.ref(agentId).send(prompt);
     return { sent: true };
+  }
+
+  if (cmd.action === "approve-worker") {
+    const agentId = String(p.agentId ?? "");
+    const allow = Boolean(p.allow);
+    const message = typeof p.message === "string" ? p.message : undefined;
+    const handle = api.agents.ref(agentId);
+    const snap = await handle.refresh();
+    const pending = snap?.agent?.pendingPermissions ?? [];
+    for (const perm of pending) {
+      await handle.respondToPermission({
+        requestId: perm.id,
+        response: allow
+          ? { behavior: "allow" }
+          : {
+              behavior: "deny",
+              interrupt: false,
+              message: message || "Denied by Personal Bot.",
+            },
+      });
+    }
+    return { approved: pending.length };
   }
 
   if (cmd.action === "archive-agent") {
