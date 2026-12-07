@@ -5,6 +5,7 @@ import {
 } from "@getpaseo/plugin/client";
 import {
   Icon,
+  Modal,
   ProviderIcon,
   SettingsCard,
   SettingsInput,
@@ -84,11 +85,10 @@ export function PersonalBotSettingsScreen({ theme, host }: PluginSurfaceProps) {
     const displayLabel = spec
       ? labelBySpec.get(spec) || formatShortModelLabel(parsed.provider, parsed.modelId || null)
       : emptyLabel;
-    const isOpen = openPicker === target;
     return (
       <Pressable
         disabled={state.saving}
-        onPress={() => setOpenPicker(isOpen ? "none" : target)}
+        onPress={() => setOpenPicker(target)}
         style={({ pressed }) => ({
           flexDirection: "row",
           alignItems: "center",
@@ -97,15 +97,20 @@ export function PersonalBotSettingsScreen({ theme, host }: PluginSurfaceProps) {
           paddingVertical: 7,
           borderRadius: 9,
           borderWidth: 1,
-          borderColor: isOpen ? theme.colors.accent : theme.colors.border,
-          backgroundColor: isOpen || pressed ? theme.colors.surface2 : theme.colors.surface1,
+          borderColor: theme.colors.border,
+          backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
           maxWidth: 260,
         })}
       >
         {parsed.provider && ProviderIcon ? (
-          <ProviderIcon provider={parsed.provider} hostId={host.id} size={13} />
+          <ProviderIcon
+            provider={parsed.provider}
+            hostId={host.id}
+            size={13.5}
+            color={theme.colors.foreground}
+          />
         ) : (
-          <Icon name="Sparkles" size={12.5} color={theme.colors.foregroundMuted} />
+          <Icon name="Sparkles" size={13} color={theme.colors.foregroundMuted} />
         )}
         <Text
           style={{
@@ -117,7 +122,7 @@ export function PersonalBotSettingsScreen({ theme, host }: PluginSurfaceProps) {
         >
           {displayLabel}
         </Text>
-        <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
+        <Icon name="ChevronDown" size={12.5} color={theme.colors.foregroundMuted} />
       </Pressable>
     );
   };
@@ -127,6 +132,11 @@ export function PersonalBotSettingsScreen({ theme, host }: PluginSurfaceProps) {
     { value: "full", label: t("workerPermFull") },
     { value: "default", label: t("workerPermDefault") },
   ];
+
+  const isCommanderPicker = openPicker === "commander";
+  const modalTitle = isCommanderPicker
+    ? t("settingProviderLabel")
+    : t("settingWorkerProviderLabel");
 
   return (
     <View style={{ gap: 16 }}>
@@ -146,28 +156,6 @@ export function PersonalBotSettingsScreen({ theme, host }: PluginSurfaceProps) {
           >
             {renderModelButton(values.provider, t("modelAutoFollowRecent"), "commander")}
           </SettingsRow>
-          {openPicker === "commander" ? (
-            <View style={{ paddingHorizontal: 12, paddingBottom: 10 }}>
-              <ModelPickerPanel
-                theme={theme}
-                hostId={host.id}
-                loading={hostModels.loading}
-                choices={hostModels.choices}
-                providers={hostModels.providers}
-                currentSpec={values.provider}
-                allowClearLabel={t("modelAutoFollowRecent")}
-                onClear={() => {
-                  setOpenPicker("none");
-                  update({ provider: "" });
-                }}
-                onClose={() => setOpenPicker("none")}
-                onSelect={(choice) => {
-                  setOpenPicker("none");
-                  update({ provider: choice.fullSpec });
-                }}
-              />
-            </View>
-          ) : null}
 
           <SettingsRow
             label={t("settingWorkerProviderLabel")}
@@ -175,28 +163,6 @@ export function PersonalBotSettingsScreen({ theme, host }: PluginSurfaceProps) {
           >
             {renderModelButton(values.workerProvider, t("modelFollowCommander"), "worker")}
           </SettingsRow>
-          {openPicker === "worker" ? (
-            <View style={{ paddingHorizontal: 12, paddingBottom: 10 }}>
-              <ModelPickerPanel
-                theme={theme}
-                hostId={host.id}
-                loading={hostModels.loading}
-                choices={hostModels.choices}
-                providers={hostModels.providers}
-                currentSpec={values.workerProvider}
-                allowClearLabel={t("modelFollowCommander")}
-                onClear={() => {
-                  setOpenPicker("none");
-                  update({ workerProvider: "" });
-                }}
-                onClose={() => setOpenPicker("none")}
-                onSelect={(choice) => {
-                  setOpenPicker("none");
-                  update({ workerProvider: choice.fullSpec });
-                }}
-              />
-            </View>
-          ) : null}
 
           <SettingsSelect<WorkerPermissionPolicy>
             label={t("settingWorkerPermLabel")}
@@ -254,6 +220,43 @@ export function PersonalBotSettingsScreen({ theme, host }: PluginSurfaceProps) {
           />
         </SettingsCard>
       </SettingsSection>
+
+      {/* Native Paseo Modal / Mobile Sheet for clean model selection */}
+      <Modal
+        title={modalTitle}
+        icon={<Icon name="Sparkles" size={16} color={theme.colors.accent} />}
+        open={openPicker !== "none"}
+        onOpenChange={(open) => {
+          if (!open) setOpenPicker("none");
+        }}
+      >
+        <Modal.Content scrollable={false}>
+          <ModelPickerPanel
+            theme={theme}
+            hostId={host.id}
+            loading={hostModels.loading}
+            choices={hostModels.choices}
+            providers={hostModels.providers}
+            currentSpec={isCommanderPicker ? values.provider : values.workerProvider}
+            variant="modal"
+            allowClearLabel={
+              isCommanderPicker ? t("modelAutoFollowRecent") : t("modelFollowCommander")
+            }
+            onClear={() => {
+              setOpenPicker("none");
+              update(isCommanderPicker ? { provider: "" } : { workerProvider: "" });
+            }}
+            onSelect={(choice) => {
+              setOpenPicker("none");
+              update(
+                isCommanderPicker
+                  ? { provider: choice.fullSpec }
+                  : { workerProvider: choice.fullSpec },
+              );
+            }}
+          />
+        </Modal.Content>
+      </Modal>
     </View>
   );
 }

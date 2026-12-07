@@ -110,10 +110,11 @@ interface ModelPickerProps {
   choices: ModelChoice[];
   providers: string[];
   currentSpec: string;
+  variant?: "popover" | "modal";
   allowClearLabel?: string;
   onClear?: () => void;
   onSelect: (choice: ModelChoice) => void;
-  onClose: () => void;
+  onClose?: () => void;
 }
 
 export function ModelPickerPanel({
@@ -123,6 +124,7 @@ export function ModelPickerPanel({
   choices,
   providers,
   currentSpec,
+  variant = "popover",
   allowClearLabel,
   onClear,
   onSelect,
@@ -155,43 +157,52 @@ export function ModelPickerPanel({
       ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as Record<string, unknown>)
       : null;
 
+  const isModal = variant === "modal";
   const popoverShadow =
-    Platform.OS === "web"
+    !isModal && Platform.OS === "web"
       ? ({
-          boxShadow: "0 14px 36px rgba(0, 0, 0, 0.34), 0 2px 8px rgba(0, 0, 0, 0.2)",
-          backdropFilter: "blur(18px)",
+          boxShadow: "0 16px 40px rgba(0, 0, 0, 0.42), 0 2px 10px rgba(0, 0, 0, 0.24)",
+          backdropFilter: "blur(20px)",
         } as Record<string, unknown>)
       : null;
 
   return (
     <View
       style={[
-        {
-          alignSelf: "flex-start",
-          width: "100%",
-          maxWidth: 400,
-          borderRadius: 12,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          backgroundColor: theme.colors.surface1,
-          padding: 8,
-          gap: 6,
-        },
+        isModal
+          ? {
+              width: "100%",
+              gap: 10,
+            }
+          : {
+              alignSelf: "flex-start",
+              width: "100%",
+              maxWidth: 420,
+              borderRadius: 14,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              padding: 10,
+              gap: 9,
+            },
         popoverShadow,
       ]}
     >
+      {/* Inset search bar */}
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
-          gap: 7,
-          paddingHorizontal: 6,
-          paddingBottom: 4,
-          borderBottomWidth: 1,
-          borderBottomColor: theme.colors.border,
+          gap: 8,
+          paddingHorizontal: 10,
+          paddingVertical: 7,
+          borderRadius: 10,
+          backgroundColor: theme.colors.surface2,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
         }}
       >
-        <Icon name="Search" size={13} color={theme.colors.foregroundMuted} />
+        <Icon name="Search" size={13.5} color={theme.colors.foregroundMuted} />
         <TextInput
           value={query}
           onChangeText={setQuery}
@@ -202,27 +213,42 @@ export function ModelPickerPanel({
             {
               flex: 1,
               color: theme.colors.foreground,
-              fontSize: 12.5,
-              paddingVertical: 3,
+              fontSize: 13,
+              padding: 0,
               borderWidth: 0,
               backgroundColor: "transparent",
             },
             inputWebReset,
           ]}
         />
-        <Pressable onPress={onClose} style={{ padding: 3 }}>
-          <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
-        </Pressable>
+        {query.length > 0 ? (
+          <Pressable onPress={() => setQuery("")} style={{ padding: 2 }}>
+            <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        ) : !isModal && onClose ? (
+          <Pressable onPress={onClose} style={{ padding: 2 }}>
+            <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        ) : null}
       </View>
 
+      {/* Single-row horizontal scrollable Provider filter strip */}
       {providers.length > 1 ? (
-        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 3, paddingHorizontal: 2 }}>
+        <ScrollView
+          horizontal
+          showsHorizontalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={{ gap: 5, paddingVertical: 1 }}
+        >
           <Pressable
             onPress={() => setSelectedProvider("all")}
             style={{
-              paddingHorizontal: 7,
-              paddingVertical: 3,
-              borderRadius: 6,
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor:
+                selectedProvider === "all" ? theme.colors.border : "transparent",
               backgroundColor:
                 selectedProvider === "all" ? theme.colors.surface2 : "transparent",
             }}
@@ -233,7 +259,7 @@ export function ModelPickerPanel({
                   selectedProvider === "all"
                     ? theme.colors.foreground
                     : theme.colors.foregroundMuted,
-                fontSize: 11,
+                fontSize: 11.5,
                 fontWeight: selectedProvider === "all" ? "600" : "400",
               }}
             >
@@ -249,18 +275,27 @@ export function ModelPickerPanel({
                 style={{
                   flexDirection: "row",
                   alignItems: "center",
-                  gap: 4,
-                  paddingHorizontal: 7,
-                  paddingVertical: 3,
-                  borderRadius: 6,
+                  gap: 5,
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: active ? theme.colors.border : "transparent",
                   backgroundColor: active ? theme.colors.surface2 : "transparent",
                 }}
               >
-                {ProviderIcon ? <ProviderIcon provider={p} hostId={hostId} size={11} /> : null}
+                {ProviderIcon ? (
+                  <ProviderIcon
+                    provider={p}
+                    hostId={hostId}
+                    size={12}
+                    color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
+                  />
+                ) : null}
                 <Text
                   style={{
                     color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                    fontSize: 11,
+                    fontSize: 11.5,
                     fontWeight: active ? "600" : "400",
                   }}
                 >
@@ -269,11 +304,15 @@ export function ModelPickerPanel({
               </Pressable>
             );
           })}
-        </View>
+        </ScrollView>
       ) : null}
 
-      <ScrollView style={{ maxHeight: 240 }} keyboardShouldPersistTaps="handled">
-        <View style={{ gap: 1 }}>
+      {/* Model list */}
+      <ScrollView
+        style={{ maxHeight: isModal ? 380 : 250 }}
+        keyboardShouldPersistTaps="handled"
+      >
+        <View style={{ gap: 2 }}>
           {allowClearLabel && onClear && !query.trim() ? (
             <Pressable
               onPress={onClear}
@@ -281,38 +320,45 @@ export function ModelPickerPanel({
                 flexDirection: "row",
                 alignItems: "center",
                 justifyContent: "space-between",
-                paddingHorizontal: 8,
-                paddingVertical: 6,
-                borderRadius: 8,
-                backgroundColor: !currentSpec || pressed ? theme.colors.surface2 : "transparent",
-                gap: 8,
+                paddingHorizontal: 10,
+                paddingVertical: 9,
+                borderRadius: 10,
+                backgroundColor:
+                  !currentSpec || pressed ? theme.colors.surface2 : "transparent",
+                gap: 10,
+                marginBottom: 4,
               })}
             >
-              <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1 }}>
-                <Icon name="Sparkles" size={12.5} color={theme.colors.foregroundMuted} />
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 9, flex: 1 }}>
+                <Icon
+                  name="Sparkles"
+                  size={14}
+                  color={!currentSpec ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
                 <Text
                   style={{
                     color: theme.colors.foreground,
-                    fontSize: 12.5,
-                    fontWeight: !currentSpec ? "600" : "400",
+                    fontSize: 13,
+                    fontWeight: !currentSpec ? "600" : "500",
                   }}
                 >
                   {allowClearLabel}
                 </Text>
               </View>
-              {!currentSpec ? <Icon name="Check" size={12} color={theme.colors.accent} /> : null}
+              {!currentSpec ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
             </Pressable>
           ) : null}
+
           {loading ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, padding: 8 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5, padding: 12 }}>
               Loading...
             </Text>
           ) : filtered.length === 0 ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, padding: 8 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5, padding: 12 }}>
               {t("noModelsFound")}
             </Text>
           ) : (
-            filtered.slice(0, 80).map((choice) => {
+            filtered.slice(0, 100).map((choice) => {
               const active = choice.fullSpec === currentSpec;
               return (
                 <Pressable
@@ -322,20 +368,35 @@ export function ModelPickerPanel({
                     flexDirection: "row",
                     alignItems: "center",
                     justifyContent: "space-between",
-                    paddingHorizontal: 8,
-                    paddingVertical: 6,
-                    borderRadius: 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: 8,
+                    borderRadius: 10,
                     backgroundColor: active || pressed ? theme.colors.surface2 : "transparent",
-                    gap: 8,
+                    gap: 10,
                   })}
                 >
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
-                    {ProviderIcon ? <ProviderIcon provider={choice.provider} hostId={hostId} size={13} /> : null}
-                    <View style={{ flex: 1, minWidth: 0 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 9,
+                      flex: 1,
+                      minWidth: 0,
+                    }}
+                  >
+                    {ProviderIcon ? (
+                      <ProviderIcon
+                        provider={choice.provider}
+                        hostId={hostId}
+                        size={14}
+                        color={active ? theme.colors.foreground : theme.colors.foregroundMuted}
+                      />
+                    ) : null}
+                    <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
                       <Text
                         style={{
                           color: theme.colors.foreground,
-                          fontSize: 12.5,
+                          fontSize: 13,
                           fontWeight: active ? "600" : "400",
                         }}
                         numberOfLines={1}
@@ -344,7 +405,11 @@ export function ModelPickerPanel({
                       </Text>
                       {choice.modelId && choice.label !== choice.modelId ? (
                         <Text
-                          style={{ color: theme.colors.foregroundMuted, fontSize: 10.5 }}
+                          style={{
+                            color: theme.colors.foregroundMuted,
+                            fontSize: 11,
+                            opacity: 0.72,
+                          }}
                           numberOfLines={1}
                         >
                           {choice.modelId}
@@ -352,9 +417,20 @@ export function ModelPickerPanel({
                       ) : null}
                     </View>
                   </View>
-                  {active ? (
-                    <Icon name="Check" size={12} color={theme.colors.accent} />
-                  ) : null}
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    {selectedProvider === "all" ? (
+                      <Text
+                        style={{
+                          color: theme.colors.foregroundMuted,
+                          fontSize: 11,
+                          opacity: 0.7,
+                        }}
+                      >
+                        {choice.provider}
+                      </Text>
+                    ) : null}
+                    {active ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
+                  </View>
                 </Pressable>
               );
             })
@@ -383,8 +459,8 @@ export function ThinkingPickerPanel({
   const popoverShadow =
     Platform.OS === "web"
       ? ({
-          boxShadow: "0 14px 36px rgba(0, 0, 0, 0.34), 0 2px 8px rgba(0, 0, 0, 0.2)",
-          backdropFilter: "blur(18px)",
+          boxShadow: "0 16px 40px rgba(0, 0, 0, 0.42), 0 2px 10px rgba(0, 0, 0, 0.24)",
+          backdropFilter: "blur(20px)",
         } as Record<string, unknown>)
       : null;
 
@@ -393,7 +469,7 @@ export function ThinkingPickerPanel({
       style={[
         {
           alignSelf: "flex-start",
-          width: 220,
+          width: 224,
           borderRadius: 12,
           borderWidth: 1,
           borderColor: theme.colors.border,
@@ -417,8 +493,8 @@ export function ThinkingPickerPanel({
               flexDirection: "row",
               alignItems: "center",
               justifyContent: "space-between",
-              paddingHorizontal: 9,
-              paddingVertical: 6,
+              paddingHorizontal: 10,
+              paddingVertical: 7,
               borderRadius: 8,
               backgroundColor: active || pressed ? theme.colors.surface2 : "transparent",
               gap: 8,
@@ -443,7 +519,7 @@ export function ThinkingPickerPanel({
                 </Text>
               ) : null}
             </View>
-            {active ? <Icon name="Check" size={12} color={theme.colors.accent} /> : null}
+            {active ? <Icon name="Check" size={13} color={theme.colors.accent} /> : null}
           </Pressable>
         );
       })}

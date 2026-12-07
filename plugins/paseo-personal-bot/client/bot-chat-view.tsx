@@ -641,7 +641,12 @@ export function BotChatView({
               })}
             >
               {activeProvider && ProviderIcon ? (
-                <ProviderIcon provider={activeProvider} hostId={botHostId} size={12.5} />
+                <ProviderIcon
+                  provider={activeProvider}
+                  hostId={botHostId}
+                  size={13}
+                  color={theme.colors.foreground}
+                />
               ) : null}
               <Text
                 style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}
