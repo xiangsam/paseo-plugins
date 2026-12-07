@@ -5,27 +5,25 @@ import {
   useSettings,
   useTranslation,
 } from "@getpaseo/plugin/client";
-import {
-  Icon,
-  ScrollView,
-  TextInput,
-  useToast,
-} from "@getpaseo/plugin/client/ui";
+import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { Pressable, Text, View } from "react-native";
 import {
   archiveWorkspaceRpc,
-  ensureBotRpc,
+  type BotChatThread,
   getHubStateRpc,
   type HubHostItem,
   type HubWorkerItem,
   type HubWorkspaceItem,
+  newBotChatRpc,
   personalBotSettings,
   registerAppHostsRpc,
   sendToBotRpc,
 } from "../shared/contracts";
+import { BotChatView } from "./bot-chat-view";
 import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
 import { messages } from "./translations";
+import { useBotChat } from "./use-bot-chat";
 
 type HubTab = "chat" | "today" | "routines";
 
@@ -39,6 +37,7 @@ interface HubData {
     provider: string;
     title: string;
   } | null;
+  botChats: BotChatThread[];
   hosts: HubHostItem[];
   summary: {
     running: number;
@@ -74,7 +73,7 @@ export function PersonalBotHubScreen({
   const appHosts = useHosts();
   const registerAppHosts = useRpc(registerAppHostsRpc);
   const fetchHub = useRpc(getHubStateRpc);
-  const ensureBot = useRpc(ensureBotRpc);
+  const createNewChat = useRpc(newBotChatRpc);
   const sendToBot = useRpc(sendToBotRpc);
   const archiveWorkspace = useRpc(archiveWorkspaceRpc);
   const settingsState = useSettings(personalBotSettings);
@@ -86,10 +85,10 @@ export function PersonalBotHubScreen({
 
   const [tab, setTab] = useState<HubTab>("chat");
   const [selectedHostId, setSelectedHostId] = useState<string>("all");
+  const [selectedBotAgentId, setSelectedBotAgentId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [prompt, setPrompt] = useState("");
-  const [composerFocused, setComposerFocused] = useState(false);
   const [data, setData] = useState<HubData | null>(null);
 
   const appHostsSig = useMemo(
@@ -112,10 +111,15 @@ export function PersonalBotHubScreen({
       const res = await fetchHub({});
       setData({
         bot: res.bot,
+        botChats: res.botChats,
         hosts: res.hosts,
         summary: res.summary,
         dispatchedWorkers: res.dispatchedWorkers,
         workspaces: res.workspaces,
+      });
+      setSelectedBotAgentId((prev) => {
+        if (prev && res.botChats.some((c) => c.agentId === prev)) return prev;
+        return res.bot?.agentId ?? res.botChats[0]?.agentId ?? null;
       });
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
@@ -127,6 +131,9 @@ export function PersonalBotHubScreen({
   useEffect(() => {
     void loadHub();
   }, [appHostsSig, loadHub]);
+
+  const activeBotAgentId = selectedBotAgentId ?? data?.bot?.agentId ?? null;
+  const chat = useBotChat(host.id, activeBotAgentId);
 
   const hosts = data?.hosts ?? [];
   const multiHost = hosts.length > 1;
@@ -179,51 +186,62 @@ export function PersonalBotHubScreen({
     };
   }, [data?.summary, filteredWorkspaces, hosts, selectedHostId]);
 
-  const handleOpenBotChat = useCallback(async () => {
+  // Never pass focusHost: true so opening a worker or workspace preserves the user's multi-host sidebar filter.
+  const openWorkerInPlace = useCallback(
+    (serverId: string, agentId: string) => {
+      navigation?.openAgent({
+        agentId,
+        serverId,
+      });
+    },
+    [navigation],
+  );
+
+  const handleNewThread = useCallback(async () => {
     setBusy(true);
     try {
-      const res = await ensureBot({});
+      const res = await createNewChat({});
       if (!res.ok || !res.agentId) {
-        toast.error(res.error ?? "Failed to initialize Personal Bot");
+        toast.error(res.error ?? "Failed to create new Personal Bot thread");
         return;
       }
-      navigation?.openAgent({
-        agentId: res.agentId,
-        serverId: host.id,
-        focusHost: true,
-      });
+      setSelectedBotAgentId(res.agentId);
+      setTab("chat");
+      await loadHub();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
       setBusy(false);
     }
-  }, [ensureBot, host.id, navigation, toast]);
+  }, [createNewChat, loadHub, toast]);
 
+  // Stays right inside the Personal Bot screen — never navigates away or opens extra tabs.
   const handleSendPrompt = useCallback(
     async (textOverride?: string) => {
       const text = (textOverride ?? prompt).trim();
       if (!text) return;
       setBusy(true);
       try {
-        const res = await sendToBot({ prompt: text });
+        const res = await sendToBot({
+          prompt: text,
+          ...(activeBotAgentId ? { agentId: activeBotAgentId } : {}),
+        });
         if (!res.ok || !res.agentId) {
           toast.error(res.error ?? "Failed to send prompt");
           return;
         }
         if (!textOverride) setPrompt("");
-        toast.show(t("sentToast"), { variant: "success" });
-        navigation?.openAgent({
-          agentId: res.agentId,
-          serverId: host.id,
-          focusHost: true,
-        });
+        setSelectedBotAgentId(res.agentId);
+        setTab("chat");
+        await loadHub();
+        await chat.refresh();
       } catch (error) {
         toast.error(error instanceof Error ? error.message : String(error));
       } finally {
         setBusy(false);
       }
     },
-    [host.id, navigation, prompt, sendToBot, t, toast],
+    [activeBotAgentId, chat, loadHub, prompt, sendToBot, toast],
   );
 
   const handleArchiveWorkspace = useCallback(
@@ -281,13 +299,13 @@ export function PersonalBotHubScreen({
         alignItems: "center",
       }}
     >
-      <View style={{ width: "100%", maxWidth: 760, gap: 18 }}>
+      <View style={{ width: "100%", maxWidth: 780, gap: 16 }}>
         {/* Centered commander header & segmented switcher */}
-        <View style={{ alignItems: "center", gap: 12, paddingTop: 4 }}>
+        <View style={{ alignItems: "center", gap: 10, paddingTop: 2 }}>
           <View
             style={{
-              width: 44,
-              height: 44,
+              width: 40,
+              height: 40,
               borderRadius: 999,
               borderWidth: 1,
               borderColor: theme.colors.border,
@@ -296,14 +314,14 @@ export function PersonalBotHubScreen({
               justifyContent: "center",
             }}
           >
-            <Icon name="Sparkles" size={20} color={theme.colors.accent} />
+            <Icon name="Sparkles" size={18} color={theme.colors.accent} />
           </View>
 
-          <View style={{ alignItems: "center", gap: 4 }}>
+          <View style={{ alignItems: "center", gap: 3 }}>
             <Text
               style={{
                 color: theme.colors.foreground,
-                fontSize: 20,
+                fontSize: 19,
                 fontWeight: "600",
               }}
             >
@@ -312,11 +330,11 @@ export function PersonalBotHubScreen({
             <Text
               style={{
                 color: theme.colors.foregroundMuted,
-                fontSize: 12.5,
+                fontSize: 12,
                 textAlign: "center",
               }}
             >
-              {data?.bot ? t("botReadyHint") : t("botNotReadyHint")}
+              {t("botReadyHint")}
             </Text>
           </View>
 
@@ -452,114 +470,25 @@ export function PersonalBotHubScreen({
           ) : null}
         </View>
 
-        {/* Tab 1: 对话 / Bot Commander */}
+        {/* Tab 1: 对话 / Full In-Page Embedded Commander Chat + Dispatched Workers */}
         {tab === "chat" ? (
-          <View style={{ gap: 16 }}>
-            {/* Quick Dispatch Box */}
-            <View
-              testID="personal-bot-composer-card"
-              {...(Platform.OS === "web"
-                ? ({
-                    dataSet: {
-                      opComposerCard: "1",
-                      ...(composerFocused ? { opComposerFocused: "1" } : {}),
-                    },
-                  } as Record<string, unknown>)
-                : {})}
-              style={{
-                borderRadius: 14,
-                borderWidth: 1,
-                borderColor: composerFocused ? theme.colors.accent : theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                padding: 14,
-                gap: 10,
-              }}
-            >
-              <TextInput
-                value={prompt}
-                onChangeText={setPrompt}
-                onFocus={() => setComposerFocused(true)}
-                onBlur={() => setComposerFocused(false)}
-                placeholder={t("quickDispatchPlaceholder")}
-                placeholderTextColor={theme.colors.foregroundMuted}
-                multiline
-                {...(Platform.OS === "web"
-                  ? ({
-                      dataSet: { composerInput: "1" },
-                    } as Record<string, unknown>)
-                  : {})}
-                style={[
-                  {
-                    minHeight: 68,
-                    color: theme.colors.foreground,
-                    fontSize: 14,
-                    borderWidth: 0,
-                    backgroundColor: "transparent",
-                  },
-                  Platform.OS === "web"
-                    ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as Record<string, unknown>)
-                    : null,
-                ]}
-              />
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                }}
-              >
-                <Pressable
-                  disabled={busy}
-                  onPress={() => void handleOpenBotChat()}
-                  style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    paddingHorizontal: 12,
-                    paddingVertical: 7,
-                    borderRadius: 999,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
-                    opacity: busy ? 0.55 : 1,
-                  })}
-                >
-                  <Icon name="MessageSquare" size={13} color={theme.colors.foreground} />
-                  <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>
-                    {data?.bot ? t("openFullChat") : t("initBot")}
-                  </Text>
-                </Pressable>
+          <View style={{ gap: 18 }}>
+            <BotChatView
+              theme={theme}
+              botHostId={host.id}
+              threads={data?.botChats ?? []}
+              activeAgentId={activeBotAgentId}
+              chat={chat}
+              prompt={prompt}
+              busy={busy}
+              onChangePrompt={setPrompt}
+              onSend={() => void handleSendPrompt()}
+              onSelectThread={(id) => setSelectedBotAgentId(id)}
+              onNewThread={() => void handleNewThread()}
+              onOpenWorker={openWorkerInPlace}
+            />
 
-                <Pressable
-                  disabled={busy || prompt.trim().length === 0}
-                  onPress={() => void handleSendPrompt()}
-                  style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 6,
-                    paddingHorizontal: 14,
-                    paddingVertical: 7,
-                    borderRadius: 999,
-                    backgroundColor: theme.colors.accent,
-                    opacity: busy || prompt.trim().length === 0 ? 0.45 : pressed ? 0.85 : 1,
-                  })}
-                >
-                  <Icon name="ArrowUp" size={13} color={theme.colors.accentForeground} />
-                  <Text
-                    style={{
-                      color: theme.colors.accentForeground,
-                      fontSize: 12.5,
-                      fontWeight: "600",
-                    }}
-                  >
-                    {t("send")}
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-
-            {/* Dispatched Worker Cards */}
+            {/* Dispatched Worker Cards across all hosts */}
             <View style={{ gap: 10 }}>
               <View
                 style={{
@@ -585,7 +514,7 @@ export function PersonalBotHubScreen({
               {!loading && filteredWorkers.length === 0 ? (
                 <View
                   style={{
-                    padding: 18,
+                    padding: 16,
                     borderRadius: 12,
                     borderWidth: 1,
                     borderColor: theme.colors.border,
@@ -595,8 +524,8 @@ export function PersonalBotHubScreen({
                   <Text
                     style={{
                       color: theme.colors.foregroundMuted,
-                      fontSize: 13,
-                      lineHeight: 20,
+                      fontSize: 12.5,
+                      lineHeight: 19,
                     }}
                   >
                     {t("noDispatchedWorkers")}
@@ -608,13 +537,7 @@ export function PersonalBotHubScreen({
                   return (
                     <Pressable
                       key={`${worker.hostId}:${worker.agentId}`}
-                      onPress={() =>
-                        navigation?.openAgent({
-                          agentId: worker.agentId,
-                          serverId: worker.hostId,
-                          focusHost: true,
-                        })
-                      }
+                      onPress={() => openWorkerInPlace(worker.hostId, worker.agentId)}
                       style={({ pressed }) => ({
                         borderRadius: 12,
                         borderWidth: 1,
@@ -881,12 +804,10 @@ export function PersonalBotHubScreen({
                           ? navigation?.openAgent({
                               agentId: ws.primaryAgentId,
                               serverId: ws.hostId,
-                              focusHost: true,
                             })
                           : navigation?.openWorkspace({
                               workspaceId: ws.id,
                               serverId: ws.hostId,
-                              focusHost: true,
                             })
                       }
                       style={({ pressed }) => ({

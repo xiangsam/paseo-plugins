@@ -11,6 +11,7 @@ import {
   getHubStateRpc,
   hostBridgeReplyRpc,
   hostBridgeSub,
+  newBotChatRpc,
   personalBotSettings,
   registerAppHostsRpc,
   sendToBotRpc,
@@ -21,6 +22,7 @@ import {
   appendDispatchCard,
   archiveWorkspaceAcrossHosts,
   buildMultiHostHubState,
+  createCommanderChat,
   ensureCommanderBot,
 } from "./server/bot-manager";
 import {
@@ -195,9 +197,29 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(sendToBotRpc, async ({ prompt }, { paseo }) => {
+  server.handle(newBotChatRpc, async ({ title }, { paseo }) => {
     try {
       const settings = await readSettings();
+      const created = await createCommanderChat(paseo, settings, title);
+      return { ok: true, ...created };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
+
+  server.handle(sendToBotRpc, async ({ prompt, agentId }, { paseo }) => {
+    try {
+      const settings = await readSettings();
+      if (agentId) {
+        void paseo.agents.ref(agentId).send(prompt).catch(() => undefined);
+        return {
+          ok: true,
+          agentId,
+        };
+      }
       const bot = await ensureCommanderBot(paseo, settings);
       void paseo.agents.ref(bot.agentId).send(prompt).catch(() => undefined);
       return {

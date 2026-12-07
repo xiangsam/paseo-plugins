@@ -107,6 +107,16 @@ export const HubProjectItemSchema = z.object({
 });
 export type HubProjectItem = z.infer<typeof HubProjectItemSchema>;
 
+export const BotChatThreadSchema = z.object({
+  agentId: z.string(),
+  workspaceId: z.string(),
+  title: z.string(),
+  status: z.string(),
+  provider: z.string(),
+  updatedAt: z.string(),
+});
+export type BotChatThread = z.infer<typeof BotChatThreadSchema>;
+
 export const getHubStateRpc = defineRpc({
   name: "personal-bot.get-hub-state",
   input: z.object({}),
@@ -122,6 +132,7 @@ export const getHubStateRpc = defineRpc({
         title: z.string(),
       })
       .nullable(),
+    botChats: z.array(BotChatThreadSchema),
     hosts: z.array(HubHostItemSchema),
     summary: z.object({
       running: z.number().int(),
@@ -156,10 +167,24 @@ export const ensureBotRpc = defineRpc({
   }),
 });
 
+export const newBotChatRpc = defineRpc({
+  name: "personal-bot.new-chat",
+  input: z.object({
+    title: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    workspaceId: z.string().optional(),
+    agentId: z.string().optional(),
+    error: z.string().optional(),
+  }),
+});
+
 export const sendToBotRpc = defineRpc({
   name: "personal-bot.send-prompt",
   input: z.object({
     prompt: z.string().min(1),
+    agentId: z.string().optional(),
   }),
   output: z.object({
     ok: z.boolean(),

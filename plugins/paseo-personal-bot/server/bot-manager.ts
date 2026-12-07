@@ -9,6 +9,7 @@ import {
   BOT_ROLE_LABEL,
   BOT_TASK_TITLE_LABEL,
   PERSONAL_BOT_CARD_KIND,
+  type BotChatThread,
   type DispatchCardData,
   type DispatchCardStatus,
   type HubHostItem,
@@ -115,9 +116,15 @@ export async function resolvePreferredProvider(
   return providers[0]?.id ?? "claude";
 }
 
-export async function findCommanderAgent(paseo: PaseoApi): Promise<PaseoAgent | null> {
-  const list = await paseo.agents.list({ scope: "active" });
-  const commanders = list.entries
+const normalizeDir = (p: string | null | undefined) => (p ?? "").replace(/[\\/]+$/, "");
+
+export async function listCommanderAgents(paseo: PaseoApi): Promise<PaseoAgent[]> {
+  const list = await paseo.agents.list({
+    scope: "active",
+    includeBackground: true,
+    filter: { includeBackground: true },
+  });
+  return list.entries
     .map((entry) => entry.agent)
     .filter(
       (agent) =>
@@ -125,8 +132,68 @@ export async function findCommanderAgent(paseo: PaseoApi): Promise<PaseoAgent | 
         agent.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER,
     )
     .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+}
 
+export async function findCommanderAgent(paseo: PaseoApi): Promise<PaseoAgent | null> {
+  const commanders = await listCommanderAgents(paseo);
   return commanders[0] ?? null;
+}
+
+/**
+ * Creates or reuses a hidden background workspace (modeled after oliexe/paseo-bots)
+ * so Personal Bot never clutters the user's sidebar workspace list.
+ */
+async function ensureBotBackgroundWorkspace(
+  paseo: PaseoApi,
+  settings: PersonalBotSettings,
+) {
+  const botDir = resolveBotDirectory(settings);
+  await ensureDirectoryWithReadme(botDir);
+  const targetNorm = normalizeDir(botDir);
+  const title = settings.botName || "Personal Bot";
+
+  const { entries } = await paseo.workspaces.list({
+    includeBackground: true,
+    filter: { includeBackground: true },
+  });
+  const existingBg = entries.find(
+    (ws) =>
+      ws.background === true &&
+      normalizeDir(ws.workspaceDirectory ?? ws.projectRootPath) === targetNorm,
+  );
+  if (existingBg) {
+    const handle = paseo.workspaces.ref(existingBg);
+    if (existingBg.title !== title) {
+      await handle.setTitle(title).catch(() => undefined);
+    }
+    return handle;
+  }
+
+  return paseo.workspaces.create({
+    title,
+    background: true,
+    source: { kind: "directory", path: botDir },
+  });
+}
+
+export async function createCommanderChat(
+  paseo: PaseoApi,
+  settings: PersonalBotSettings,
+  title?: string,
+): Promise<{ workspaceId: string; agentId: string }> {
+  const workspace = await ensureBotBackgroundWorkspace(paseo, settings);
+  const provider = await resolvePreferredProvider(paseo, settings.provider);
+  const agent = await workspace.agents.create({
+    config: { provider },
+    title: title?.trim() || settings.botName || "Personal Bot",
+    labels: {
+      [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
+    },
+  });
+  return {
+    workspaceId: workspace.id,
+    agentId: agent.id,
+  };
 }
 
 export async function ensureCommanderBot(
@@ -142,28 +209,9 @@ export async function ensureCommanderBot(
     };
   }
 
-  const botDir = resolveBotDirectory(settings);
-  await ensureDirectoryWithReadme(botDir);
-
-  const workspace = await paseo.workspaces.open(botDir);
-  try {
-    await workspace.setTitle(settings.botName || "Personal Bot");
-  } catch {
-    // Best-effort
-  }
-
-  const provider = await resolvePreferredProvider(paseo, settings.provider);
-  const agent = await workspace.agents.create({
-    config: { provider },
-    title: settings.botName || "Personal Bot",
-    labels: {
-      [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
-    },
-  });
-
+  const created = await createCommanderChat(paseo, settings);
   return {
-    workspaceId: workspace.id,
-    agentId: agent.id,
+    ...created,
     created: true,
   };
 }
@@ -356,6 +404,7 @@ export async function buildMultiHostHubState(
     provider: string;
     title: string;
   } | null;
+  botChats: BotChatThread[];
   hosts: HubHostItem[];
   summary: {
     running: number;
@@ -371,11 +420,12 @@ export async function buildMultiHostHubState(
   projects: HubProjectItem[];
   availableProviders: Array<{ id: string; label: string }>;
 }> {
-  const [{ selfId, selfLabel, hosts }, botAgent, availableProviders] = await Promise.all([
+  const [{ selfId, selfLabel, hosts }, commanderAgents, availableProviders] = await Promise.all([
     bridge.listKnownHosts(paseo),
-    findCommanderAgent(paseo),
+    listCommanderAgents(paseo),
     listAvailableProviders(paseo),
   ]);
+  const botAgent = commanderAgents[0] ?? null;
 
   const collectedList = await Promise.all(
     hosts.map((host) =>
@@ -421,6 +471,18 @@ export async function buildMultiHostHubState(
 
   dispatchedWorkers.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 
+  const botChats: BotChatThread[] = commanderAgents
+    .filter((a) => Boolean(a.workspaceId))
+    .slice(0, 15)
+    .map((a) => ({
+      agentId: a.id,
+      workspaceId: a.workspaceId!,
+      title: a.title || settings.botName || "Personal Bot",
+      status: a.status,
+      provider: a.model ? `${a.provider}/${a.model}` : a.provider,
+      updatedAt: a.updatedAt,
+    }));
+
   return {
     bot:
       botAgent && botAgent.workspaceId
@@ -436,6 +498,7 @@ export async function buildMultiHostHubState(
             title: botAgent.title || settings.botName || "Personal Bot",
           }
         : null,
+    botChats,
     hosts,
     summary: {
       running,
