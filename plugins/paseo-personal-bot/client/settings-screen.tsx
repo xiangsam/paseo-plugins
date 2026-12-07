@@ -15,7 +15,7 @@ import {
   SettingsSwitch,
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { Keyboard, Pressable, Text, View } from "react-native";
 import {
   personalBotSettings,
   type PersonalBotSettings,
@@ -89,7 +89,10 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
     return (
       <Pressable
         disabled={state.saving}
-        onPress={() => setOpenPicker(target)}
+        onPress={() => {
+          Keyboard.dismiss();
+          setOpenPicker(target);
+        }}
         style={({ pressed }) => ({
           flexDirection: "row",
           alignItems: "center",

@@ -2,6 +2,58 @@ import { Platform } from "react-native";
 
 export type SendShortcutMode = "enter" | "mod-enter";
 
+const DRAFT_STORAGE_PREFIX = "paseo-personal-bot:draft:";
+const memoryDraftStore = new Map<string, string>();
+
+export function readBotDraft(hostId: string): string {
+  if (!hostId) return "";
+  const inMem = memoryDraftStore.get(hostId);
+  if (inMem !== undefined) return inMem;
+  if (Platform.OS === "web") {
+    try {
+      const storage = (globalThis as { localStorage?: { getItem?: (k: string) => string | null } })
+        .localStorage;
+      const stored = storage?.getItem?.(`${DRAFT_STORAGE_PREFIX}${hostId}`);
+      if (typeof stored === "string") {
+        memoryDraftStore.set(hostId, stored);
+        return stored;
+      }
+    } catch {
+      // Ignore storage access errors
+    }
+  }
+  return "";
+}
+
+export function writeBotDraft(hostId: string, text: string): void {
+  if (!hostId) return;
+  if (text.length === 0) {
+    memoryDraftStore.delete(hostId);
+  } else {
+    memoryDraftStore.set(hostId, text);
+  }
+  if (Platform.OS === "web") {
+    try {
+      const storage = (
+        globalThis as {
+          localStorage?: {
+            setItem?: (k: string, v: string) => void;
+            removeItem?: (k: string) => void;
+          };
+        }
+      ).localStorage;
+      const key = `${DRAFT_STORAGE_PREFIX}${hostId}`;
+      if (text.length === 0) {
+        storage?.removeItem?.(key);
+      } else {
+        storage?.setItem?.(key, text);
+      }
+    } catch {
+      // Ignore storage write errors
+    }
+  }
+}
+
 export interface WebAppearanceOverrides {
   uiBaseFontSize?: number;
   contentFontSize?: number;

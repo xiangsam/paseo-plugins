@@ -400,11 +400,15 @@ export default function contribute(server: PluginServerContext) {
     try {
       const settings = await readSettings();
       if (agentId) {
-        await paseo.agents.ref(agentId).send(prompt);
-        return {
-          ok: true,
-          agentId,
-        };
+        const snap = await paseo.agents.ref(agentId).refresh().catch(() => null);
+        if (snap?.agent && !snap.agent.archivedAt) {
+          await paseo.agents.ref(agentId).send(prompt);
+          return {
+            ok: true,
+            workspaceId: snap.agent.workspaceId ?? undefined,
+            agentId,
+          };
+        }
       }
       const bot = await ensureCommanderBot(paseo, settings);
       await paseo.agents.ref(bot.agentId).send(prompt);

@@ -24,7 +24,7 @@ import {
 import { messages } from "./translations";
 import { type PaseoTypography, usePaseoTypography } from "./typography";
 import type { BotChatEntry, BotChatState } from "./use-bot-chat";
-import { subscribeWebImeComposition } from "./web";
+import { readBotDraft, subscribeWebImeComposition, writeBotDraft } from "./web";
 
 type PluginTheme = PluginScreenProps["theme"];
 type TranslateFn = ReturnType<typeof useTranslation<typeof messages.resources.en>>["t"];
@@ -43,7 +43,7 @@ interface BotChatViewProps {
   dispatchedWorkers: HubWorkerItem[];
   chat: BotChatState;
   busy: boolean;
-  onSend: (text: string) => void;
+  onSend: (text: string) => Promise<boolean> | boolean | void;
   onSelectModel: (choice: ModelChoice) => void;
   onSelectThinking: (choice: ThinkingChoice) => void;
   onOpenWorker: (hostId: string, agentId: string) => void;
@@ -730,13 +730,15 @@ const BotComposer = memo(function BotComposer({
   currentThinkingLabel: string;
   thinkingOptions: ThinkingChoice[];
   hostModels: ReturnType<typeof useHostModels>;
-  onSend: (text: string) => void;
+  onSend: (text: string) => Promise<boolean> | boolean | void;
   onStop: () => void;
   onSelectModel: (choice: ModelChoice) => void;
   onSelectThinking: (choice: ThinkingChoice) => void;
 }) {
   const { t } = useTranslation(messages);
-  const [prompt, setPrompt] = useState("");
+  const [prompt, setPrompt] = useState(() => readBotDraft(botHostId));
+  const promptRef = useRef(prompt);
+  promptRef.current = prompt;
   const [composerFocused, setComposerFocused] = useState(false);
   const [openMenu, setOpenMenu] = useState<"none" | "model" | "thinking" | "settings">("none");
   const [mobileModelCameFromSettings, setMobileModelCameFromSettings] = useState(false);
@@ -769,6 +771,19 @@ const BotComposer = memo(function BotComposer({
   }, []);
 
   useEffect(() => {
+    const next = readBotDraft(botHostId);
+    setPrompt(next);
+  }, [botHostId]);
+
+  const handleChangeText = useCallback(
+    (nextText: string) => {
+      setPrompt(nextText);
+      writeBotDraft(botHostId, nextText);
+    },
+    [botHostId],
+  );
+
+  useEffect(() => {
     if (prompt.length === 0) {
       setInputHeight(baseMinHeight);
     }
@@ -778,9 +793,21 @@ const BotComposer = memo(function BotComposer({
     const trimmed = prompt.trim();
     if (!trimmed || busy) return;
     setPrompt("");
+    writeBotDraft(botHostId, "");
     setInputHeight(baseMinHeight);
-    onSend(trimmed);
-  }, [baseMinHeight, busy, onSend, prompt]);
+    const maybeResult = onSend(trimmed);
+    if (maybeResult && typeof (maybeResult as Promise<boolean>).then === "function") {
+      void (maybeResult as Promise<boolean>).then((ok) => {
+        if (ok === false && promptRef.current.length === 0) {
+          setPrompt(trimmed);
+          writeBotDraft(botHostId, trimmed);
+        }
+      });
+    } else if (maybeResult === false && promptRef.current.length === 0) {
+      setPrompt(trimmed);
+      writeBotDraft(botHostId, trimmed);
+    }
+  }, [baseMinHeight, botHostId, busy, onSend, prompt]);
 
   const handleKeyPress = useCallback(
     (event: {
@@ -1028,7 +1055,7 @@ const BotComposer = memo(function BotComposer({
       >
         <TextInput
           value={prompt}
-          onChangeText={setPrompt}
+          onChangeText={handleChangeText}
           onFocus={() => setComposerFocused(true)}
           onBlur={() => setComposerFocused(false)}
           onKeyPress={handleKeyPress as never}
@@ -1143,7 +1170,7 @@ const BotComposer = memo(function BotComposer({
                       : "transparent",
                 })}
               >
-                <Icon name="Sparkles" size={11} color={theme.colors.foregroundMuted} />
+                <Icon name="Brain" size={12.5} color={theme.colors.foregroundMuted} />
                 <Text
                   style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}
                   numberOfLines={1}

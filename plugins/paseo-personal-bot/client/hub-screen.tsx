@@ -132,8 +132,15 @@ export function PersonalBotHubScreen({
       : t("hubTitle");
 
   const [tab, setTab] = useState<HubTab>("chat");
+  const [confirmReset, setConfirmReset] = useState(false);
   const [selectedHostId, setSelectedHostId] = useState<string>("all");
   const [liveComposer, setLiveComposer] = useState<PluginComposer | null>(null);
+
+  useEffect(() => {
+    if (!confirmReset) return;
+    const timer = setTimeout(() => setConfirmReset(false), 4_000);
+    return () => clearTimeout(timer);
+  }, [confirmReset]);
   const [selectedBotAgentId, setSelectedBotAgentId] = useState<string | null>(
     () => selectedBotCache.get(host.id) ?? null,
   );
@@ -255,6 +262,16 @@ export function PersonalBotHubScreen({
   );
 
   const handleNewThread = useCallback(async () => {
+    if (chat.entries.length === 0 && !pendingUserText) {
+      setConfirmReset(false);
+      toast.show(t("alreadyFreshChatToast"), { variant: "info" });
+      return;
+    }
+    if (!confirmReset) {
+      setConfirmReset(true);
+      return;
+    }
+    setConfirmReset(false);
     setBusy(true);
     try {
       const res = await createNewChat({
@@ -277,7 +294,7 @@ export function PersonalBotHubScreen({
     } finally {
       setBusy(false);
     }
-  }, [activeBotAgentId, createNewChat, host.id, loadHub, t, toast]);
+  }, [activeBotAgentId, chat.entries.length, confirmReset, createNewChat, host.id, loadHub, pendingUserText, t, toast]);
 
   const handleSelectModel = useCallback(
     async (choice: ModelChoice) => {
@@ -431,9 +448,10 @@ export function PersonalBotHubScreen({
   );
 
   const handleSendPrompt = useCallback(
-    async (rawText: string) => {
+    async (rawText: string): Promise<boolean> => {
       const text = rawText.trim();
-      if (!text) return;
+      if (!text) return false;
+      setConfirmReset(false);
       setBusy(true);
       setPendingUserText(text);
       setTab("chat");
@@ -445,15 +463,17 @@ export function PersonalBotHubScreen({
         if (!res.ok || !res.agentId) {
           setPendingUserText(null);
           toast.error(res.error ?? "Failed to send prompt");
-          return;
+          return false;
         }
         selectedBotCache.set(host.id, res.agentId);
         setSelectedBotAgentId(res.agentId);
         await loadHub();
         await chat.refresh();
+        return true;
       } catch (error) {
         setPendingUserText(null);
         toast.error(error instanceof Error ? error.message : String(error));
+        return false;
       } finally {
         setBusy(false);
       }
@@ -569,15 +589,35 @@ export function PersonalBotHubScreen({
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 5,
-                paddingHorizontal: layout.compact ? 8 : 10,
+                paddingHorizontal: confirmReset ? 9 : layout.compact ? 8 : 10,
                 paddingVertical: 5,
                 borderRadius: 8,
-                backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                borderWidth: confirmReset ? 1 : 0,
+                borderColor: confirmReset ? theme.colors.statusWarning : "transparent",
+                backgroundColor: confirmReset
+                  ? theme.colors.surface2
+                  : pressed
+                    ? theme.colors.surface2
+                    : "transparent",
                 opacity: busy ? 0.5 : 1,
               })}
             >
-              <Icon name="SquarePen" size={14} color={theme.colors.foregroundMuted} />
-              {!layout.compact ? (
+              <Icon
+                name="SquarePen"
+                size={14}
+                color={confirmReset ? theme.colors.statusWarning : theme.colors.foregroundMuted}
+              />
+              {confirmReset ? (
+                <Text
+                  style={{
+                    color: theme.colors.statusWarning,
+                    fontSize: 12,
+                    fontWeight: "600",
+                  }}
+                >
+                  {t("confirmResetChat")}
+                </Text>
+              ) : !layout.compact ? (
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
                   {t("newChat")}
                 </Text>
@@ -618,7 +658,7 @@ export function PersonalBotHubScreen({
           dispatchedWorkers={data?.dispatchedWorkers ?? []}
           chat={chat}
           busy={busy}
-          onSend={(text) => void handleSendPrompt(text)}
+          onSend={handleSendPrompt}
           onSelectModel={(choice) => void handleSelectModel(choice)}
           onSelectThinking={(choice) => void handleSelectThinking(choice)}
           onOpenWorker={openWorkerPreservingSidebar}
@@ -911,6 +951,7 @@ export function PersonalBotHubScreen({
               theme={theme}
               activeBotAgentId={activeBotAgentId}
               onRoutineStarted={(agentId) => {
+                selectedBotCache.set(host.id, agentId);
                 setSelectedBotAgentId(agentId);
                 setTab("chat");
                 void loadHub();

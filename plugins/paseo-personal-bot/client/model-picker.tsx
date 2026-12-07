@@ -890,7 +890,7 @@ export function MobileAgentSettingsPanel({
             }}
           >
             <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-              <Icon name="Sparkles" size={15} color={theme.colors.foregroundMuted} />
+              <Icon name="Brain" size={15} color={theme.colors.foregroundMuted} />
               <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "500" }}>
                 {t("thinkingRowLabel")}
               </Text>

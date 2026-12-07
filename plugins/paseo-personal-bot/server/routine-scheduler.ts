@@ -3,6 +3,7 @@ import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  PERSONAL_BOT_HUB_SCREEN_ID,
   RoutineItemSchema,
   type PersonalBotSettings,
   type RoutineItem,
@@ -224,6 +225,12 @@ export class RoutineScheduler {
     try {
       const settings = await this.readSettings();
       let targetAgentId = preferredAgentId;
+      if (targetAgentId) {
+        const snap = await paseo.agents.ref(targetAgentId).refresh().catch(() => null);
+        if (!snap?.agent || snap.agent.archivedAt) {
+          targetAgentId = undefined;
+        }
+      }
       if (!targetAgentId) {
         const bot = await ensureCommanderBot(paseo, settings);
         targetAgentId = bot.agentId;
@@ -249,7 +256,7 @@ export class RoutineScheduler {
             title: `${settings.botName || "Personal Bot"} · ${routine.title}`,
             body: "Scheduled routine started in Personal Bot.",
             key: `pb-routine-${routine.id}-${now.getTime()}`,
-            open: { type: "agent", agentId: targetAgentId },
+            open: { type: "screen", screenId: PERSONAL_BOT_HUB_SCREEN_ID },
           })
           .catch(() => undefined);
       }
