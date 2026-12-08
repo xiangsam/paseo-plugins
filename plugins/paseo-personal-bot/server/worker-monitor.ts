@@ -94,6 +94,11 @@ export interface RemoteWorkerMonitorOptions {
   inspectWorker?: typeof inspectWorkerAcrossHosts;
   appendCard?: typeof appendDispatchCard;
   reconcileRunning?: (paseo: PaseoApi) => Promise<ObservedRemoteWorker[]>;
+  clearAttention?: (input: {
+    hostId: string;
+    hostLabel: string;
+    agentId: string;
+  }) => Promise<boolean>;
 }
 
 function basenameLike(p: string): string {
@@ -131,6 +136,9 @@ export class RemoteWorkerMonitor {
   private readonly nowFn: () => number;
   private readonly inspectWorkerFn: typeof inspectWorkerAcrossHosts;
   private readonly appendCardFn: typeof appendDispatchCard;
+  private readonly clearAttentionFn:
+    | ((input: { hostId: string; hostLabel: string; agentId: string }) => Promise<boolean>)
+    | null;
 
   constructor(
     private readonly readSettings: () => Promise<PersonalBotSettings>,
@@ -148,6 +156,7 @@ export class RemoteWorkerMonitor {
     this.inspectWorkerFn = options?.inspectWorker ?? inspectWorkerAcrossHosts;
     this.appendCardFn = options?.appendCard ?? appendDispatchCard;
     this.reconcileRunningFn = options?.reconcileRunning ?? null;
+    this.clearAttentionFn = options?.clearAttention ?? null;
   }
 
   setReconcileRunning(fn: ((paseo: PaseoApi) => Promise<ObservedRemoteWorker[]>) | null): void {
@@ -716,6 +725,17 @@ export class RemoteWorkerMonitor {
             // Keep persisted entry so the next poll or post-restart reconnect retries auto-report.
             continue;
           }
+        }
+
+        // Clear the worker's unread/attention dot once Personal Bot has ingested a clean
+        // completion so the user doesn't get duplicate red dots across workspaces.
+        // Keep attention intact on failures or permission waits that still need direct action.
+        if (nextStatus === "completed" && this.clearAttentionFn) {
+          void this.clearAttentionFn({
+            hostId: entry.hostId,
+            hostLabel: entry.hostLabel,
+            agentId: entry.agentId,
+          }).catch(() => false);
         }
 
         // Only remove after auto-report has been delivered (or disabled/deduped),

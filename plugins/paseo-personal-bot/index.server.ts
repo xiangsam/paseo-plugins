@@ -48,6 +48,7 @@ import {
   buildPersonalBotSystemPrompt,
   createPersonalBotTools,
 } from "./server/bot-tools";
+import { clearWorkerAttention } from "./server/attention-cleaner";
 import { CommanderWaker, shouldSendWorkerNotification } from "./server/commander-wake";
 import { readFilePreview } from "./server/file-preview";
 import { MultiHostBridge } from "./server/host-bridge";
@@ -73,6 +74,17 @@ export default function contribute(server: PluginServerContext) {
     reconcileRunning: async (paseo) => {
       const settings = await readSettings();
       return discoverRunningRemoteWorkers(paseo, bridge, settings);
+    },
+    clearAttention: async ({ hostId, hostLabel, agentId }) => {
+      const settings = await readSettings();
+      return clearWorkerAttention({
+        agentId,
+        isLocal: false,
+        hostId,
+        hostLabel,
+        remoteSshHosts: settings.remoteSshHosts,
+        remoteHosts: [{ serverId: hostId, label: hostLabel, status: "online" }],
+      });
     },
   });
   const heartbeat = new ProactiveHeartbeat(readSettings, bridge);
@@ -246,6 +258,15 @@ export default function contribute(server: PluginServerContext) {
             : agent.provider,
           eventKey: `${snapshot?.updatedAt ?? ""}:${outcome.kind}`,
         });
+      }
+
+      // Auto-clear the local worker's unread dot once Personal Bot has ingested its clean completion
+      if (
+        outcome.kind === "completed" &&
+        !isExternalSession &&
+        (settings.autoWakeCommander || settings.autoReportWorkers)
+      ) {
+        void clearWorkerAttention({ agentId: agent.id, isLocal: true }).catch(() => false);
       }
     }),
   );

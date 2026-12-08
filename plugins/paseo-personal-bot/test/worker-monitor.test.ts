@@ -1041,4 +1041,129 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
       waker.dispose();
     }
   });
+
+  it("auto-clears worker workspace attention on clean completion but preserves it on failure", async () => {
+    const { dir, file } = await makeTempStoragePath("clear-attn");
+    let nowMs = Date.parse("2026-12-08T11:20:00Z");
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const notices: Array<{ title: string; body: string }> = [];
+    const clearedAgents: string[] = [];
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const paseo = makeMockPaseo({ sentPrompts });
+    const bridge = new MultiHostBridge();
+    const remoteHostId = "srv_U6vcWvLIk8pd";
+
+    bridge.updateAppHosts([
+      { serverId: remoteHostId, label: "VM-8-247-tencentos", status: "online" },
+    ]);
+
+    const states = new Map<string, MockRemoteWorkerState>([
+      [
+        "worker-ok",
+        {
+          agentId: "worker-ok",
+          workspaceId: "wks_ok",
+          cwd: "/data/ok",
+          provider: "claude",
+          model: "sonnet-4",
+          title: "Clean Completion",
+          labels: {},
+          archivedAt: null,
+          status: "idle",
+          requiresAttention: true,
+          attentionReason: "finished",
+          pendingPermissions: 0,
+          updatedAt: "2026-12-08T11:20:10Z",
+          recentMessages: [
+            { type: "assistant_message", text: "All tests passed." },
+          ],
+        },
+      ],
+      [
+        "worker-err",
+        {
+          agentId: "worker-err",
+          workspaceId: "wks_err",
+          cwd: "/data/err",
+          provider: "claude",
+          model: "sonnet-4",
+          title: "Failed Job",
+          labels: {},
+          archivedAt: null,
+          status: "error",
+          requiresAttention: true,
+          attentionReason: "error",
+          pendingPermissions: 0,
+          updatedAt: "2026-12-08T11:20:10Z",
+          recentMessages: [
+            { type: "assistant_message", text: "Process exited with code 1." },
+          ],
+        },
+      ],
+    ]);
+
+    const bridgeAc = attachBridgeHandler(bridge, (cmd) => {
+      const s = states.get(String(cmd.payload.agentId));
+      return s ? { ...s, recentMessages: [...s.recentMessages] } : null;
+    });
+
+    const waker = new CommanderWaker({ now: () => nowMs });
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications(notices),
+      waker,
+      {
+        storagePath: file,
+        pollIntervalMs: 60_000,
+        now: () => nowMs,
+        appendCard: async () => {},
+        clearAttention: async ({ agentId }) => {
+          clearedAgents.push(agentId);
+          return true;
+        },
+      },
+    );
+
+    try {
+      monitor.attachPaseo(paseo);
+      monitor.track({
+        hostId: remoteHostId,
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: "wks_ok",
+        workspaceName: "ok",
+        agentId: "worker-ok",
+        botAgentId: "bot-main",
+        taskTitle: "Clean Completion",
+        riskLevel: "medium",
+        provider: "claude/sonnet-4",
+        observedRunning: true,
+      });
+      monitor.track({
+        hostId: remoteHostId,
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: "wks_err",
+        workspaceName: "err",
+        agentId: "worker-err",
+        botAgentId: "bot-main",
+        taskTitle: "Failed Job",
+        riskLevel: "medium",
+        provider: "claude/sonnet-4",
+        observedRunning: true,
+      });
+
+      await monitor.pollNow();
+      assert.deepEqual(
+        clearedAgents,
+        ["worker-ok"],
+        "must clear attention only for cleanly completed workers and preserve it on failures",
+      );
+    } finally {
+      bridgeAc.abort();
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });
