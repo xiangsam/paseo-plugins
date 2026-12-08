@@ -209,13 +209,6 @@ export const messages = defineTranslations({
       cmdOpenHub: "Personal Bot: Open Control Hub",
       cmdOpenChat: "Personal Bot: Jump to Commander Chat",
 
-      pillTitle: "Personal Bot status",
-      pillSheetTitle: "Personal Bot · Live Pulse",
-      pillDispatchedLabel: "Bot · Dispatched",
-      pillDispatchedHereBadge: "Dispatched by Personal Bot",
-      pillNeedsCallHeading: "Needs Your Call",
-      pillAllQuietHint: "All tracked tracks are quiet right now.",
-      pillOpenBotAction: "Open Bot",
     },
     "zh-CN": {
       sidebarTitle: "Personal Bot",
@@ -424,13 +417,6 @@ export const messages = defineTranslations({
       cmdOpenHub: "Personal Bot：打开总管中心",
       cmdOpenChat: "Personal Bot：直达总管对话",
 
-      pillTitle: "Personal Bot 实时状态",
-      pillSheetTitle: "Personal Bot · 实时脉搏",
-      pillDispatchedLabel: "Bot · 派发任务",
-      pillDispatchedHereBadge: "由 Personal Bot 派发",
-      pillNeedsCallHeading: "待你拍板",
-      pillAllQuietHint: "当前各条项目线均平稳无阻滞。",
-      pillOpenBotAction: "打开 Bot",
     },
   },
 });

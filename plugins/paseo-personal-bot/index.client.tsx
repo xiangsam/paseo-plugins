@@ -4,10 +4,8 @@ import {
   ensureBotRpc,
   hostBridgeSub,
   PERSONAL_BOT_CARD_KIND,
-  PERSONAL_BOT_COMPOSER_PILL_ID,
   PERSONAL_BOT_HUB_SCREEN_ID,
 } from "./shared/contracts";
-import { PersonalBotComposerPill } from "./client/composer-pill";
 import { DispatchCard } from "./client/dispatch-card";
 import { handleHostBridgeCommand } from "./client/host-bridge-runner";
 import { PersonalBotHubScreen } from "./client/hub-screen";
@@ -46,17 +44,6 @@ export default function contribute(client: PluginClientContext) {
       Component: PersonalBotSidebarItem,
     }),
   );
-
-  // Paseo 0.20.2: Quiet, context-aware Composer Pill (renders null when idle -> 0px footprint)
-  if (typeof client.addComposerPillItem === "function") {
-    cleanups.push(
-      client.addComposerPillItem({
-        id: PERSONAL_BOT_COMPOSER_PILL_ID,
-        title: msg("pillTitle"),
-        Component: PersonalBotComposerPill,
-      }),
-    );
-  }
 
   cleanups.push(
     client.addTimelineRenderer({
