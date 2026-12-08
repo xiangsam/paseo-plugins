@@ -6,7 +6,7 @@ import {
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
-import { getMemoryRpc, saveMemoryRpc } from "../shared/contracts";
+import { getMemoryRpc, saveMemoryRpc, undoMemoryRpc } from "../shared/contracts";
 import { MarkdownView } from "./markdown";
 import { messages } from "./translations";
 
@@ -27,6 +27,7 @@ export function MemoryTab({ theme }: MemoryTabProps) {
   const toast = useToast();
   const fetchMemory = useRpc(getMemoryRpc);
   const saveMemory = useRpc(saveMemoryRpc);
+  const undoMemory = useRpc(undoMemoryRpc);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -35,6 +36,7 @@ export function MemoryTab({ theme }: MemoryTabProps) {
   const [draft, setDraft] = useState("");
   const [filePath, setFilePath] = useState("~/.paseo/personal-bot/MEMORY.md");
   const [updatedAt, setUpdatedAt] = useState<string | null>(null);
+  const [undoCount, setUndoCount] = useState(0);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -45,6 +47,7 @@ export function MemoryTab({ theme }: MemoryTabProps) {
         setDraft(res.content);
         if (res.filePath) setFilePath(res.filePath);
         setUpdatedAt(res.updatedAt ?? null);
+        setUndoCount(res.undoCount ?? 0);
       } else if (res.error) {
         toast.error(res.error);
       }
@@ -70,14 +73,40 @@ export function MemoryTab({ theme }: MemoryTabProps) {
       setContent(res.content);
       setDraft(res.content);
       setUpdatedAt(res.updatedAt ?? null);
+      setUndoCount(res.undoCount ?? 0);
       setEditing(false);
-      toast.show(t("memorySavedToast"), { variant: "success" });
+      if (res.redactedSecrets && res.redactedSecrets > 0) {
+        toast.show(t("memoryRedactedToast"), { variant: "warning" });
+      } else {
+        toast.show(t("memorySavedToast"), { variant: "success" });
+      }
     } catch (error) {
       toast.error(error instanceof Error ? error.message : String(error));
     } finally {
       setSaving(false);
     }
   }, [draft, saveMemory, t, toast]);
+
+  const handleUndo = useCallback(async () => {
+    setSaving(true);
+    try {
+      const res = await undoMemory({});
+      if (!res.ok || res.content === undefined) {
+        toast.error(res.error ?? "No previous snapshot");
+        return;
+      }
+      setContent(res.content);
+      setDraft(res.content);
+      setUpdatedAt(res.updatedAt ?? null);
+      setUndoCount(res.undoCount ?? 0);
+      setEditing(false);
+      toast.show(t("memoryUndoneToast"), { variant: "success" });
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
+    }
+  }, [t, toast, undoMemory]);
 
   const inputWebReset =
     Platform.OS === "web"
@@ -152,6 +181,28 @@ export function MemoryTab({ theme }: MemoryTabProps) {
             </>
           ) : (
             <>
+              {undoCount > 0 ? (
+                <Pressable
+                  disabled={loading || saving}
+                  onPress={() => void handleUndo()}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    paddingHorizontal: 10,
+                    paddingVertical: 6,
+                    borderRadius: 8,
+                    borderWidth: 1,
+                    borderColor: theme.colors.border,
+                    backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+                  })}
+                >
+                  <Icon name="Undo2" size={12.5} color={theme.colors.foregroundMuted} />
+                  <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                    {t("memoryUndoAction")} ({undoCount})
+                  </Text>
+                </Pressable>
+              ) : null}
               <Pressable
                 disabled={loading}
                 onPress={() => void load()}

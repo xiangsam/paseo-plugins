@@ -23,7 +23,11 @@ import {
   registerAppHostsRpc,
   sendToBotRpc,
 } from "../shared/contracts";
-import { BotChatView } from "./bot-chat-view";
+import {
+  BotChatView,
+  type ComposerInsertRequest,
+  type FailedSendState,
+} from "./bot-chat-view";
 import { FilePreviewModal, type FilePreviewRequest } from "./file-preview-modal";
 import type { MarkdownEntityIndex } from "./markdown";
 import { MemoryTab } from "./memory-tab";
@@ -140,6 +144,8 @@ export function PersonalBotHubScreen({
   const [selectedHostId, setSelectedHostId] = useState<string>("all");
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
   const [filePreviewTarget, setFilePreviewTarget] = useState<FilePreviewRequest | null>(null);
+  const [composerInsert, setComposerInsert] = useState<ComposerInsertRequest | null>(null);
+  const [failedSend, setFailedSend] = useState<FailedSendState | null>(null);
   const [liveComposer, setLiveComposer] = useState<PluginComposer | null>(null);
 
   useEffect(() => {
@@ -506,6 +512,7 @@ export function PersonalBotHubScreen({
       const text = rawText.trim();
       if (!text) return false;
       setConfirmReset(false);
+      setFailedSend(null);
       setBusy(true);
       setPendingUserText(text);
       setTab("chat");
@@ -515,8 +522,10 @@ export function PersonalBotHubScreen({
           ...(activeBotAgentId ? { agentId: activeBotAgentId } : {}),
         });
         if (!res.ok || !res.agentId) {
+          const errMsg = res.error ?? "Failed to send prompt";
           setPendingUserText(null);
-          toast.error(res.error ?? "Failed to send prompt");
+          setFailedSend({ text, error: errMsg });
+          toast.error(errMsg);
           return false;
         }
         selectedBotCache.set(host.id, res.agentId);
@@ -525,8 +534,10 @@ export function PersonalBotHubScreen({
         await chat.refresh();
         return true;
       } catch (error) {
+        const errMsg = error instanceof Error ? error.message : String(error);
         setPendingUserText(null);
-        toast.error(error instanceof Error ? error.message : String(error));
+        setFailedSend({ text, error: errMsg });
+        toast.error(errMsg);
         return false;
       } finally {
         setBusy(false);
@@ -734,6 +745,14 @@ export function PersonalBotHubScreen({
           busy={busy}
           onSend={handleSendPrompt}
           entityIndex={markdownEntityIndex}
+          insertRequest={composerInsert}
+          failedSend={failedSend}
+          onRetryFailedSend={() => {
+            if (failedSend) {
+              void handleSendPrompt(failedSend.text);
+            }
+          }}
+          onDismissFailedSend={() => setFailedSend(null)}
           onSelectModel={(choice) => void handleSelectModel(choice)}
           onSelectThinking={(choice) => void handleSelectThinking(choice)}
           onOpenWorker={openWorkerPreservingSidebar}
@@ -1192,6 +1211,10 @@ export function PersonalBotHubScreen({
         typography={typography}
         compact={layout.compact}
         onOpenFile={(next) => setFilePreviewTarget(next)}
+        onQuoteToChat={(snippet) => {
+          setTab("chat");
+          setComposerInsert({ id: Date.now(), text: snippet, mode: "append" });
+        }}
         onClose={() => setFilePreviewTarget(null)}
       />
     </View>

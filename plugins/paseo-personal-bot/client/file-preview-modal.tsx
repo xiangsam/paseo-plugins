@@ -52,6 +52,7 @@ export const FilePreviewModal = memo(function FilePreviewModal({
   typography,
   compact = false,
   onOpenFile,
+  onQuoteToChat,
   onClose,
 }: {
   target: FilePreviewRequest | null;
@@ -59,6 +60,7 @@ export const FilePreviewModal = memo(function FilePreviewModal({
   typography: PaseoTypography;
   compact?: boolean;
   onOpenFile?: (next: FilePreviewRequest) => void;
+  onQuoteToChat?: (snippet: string) => void;
   onClose: () => void;
 }) {
   const { t } = useTranslation(messages);
@@ -260,6 +262,49 @@ export const FilePreviewModal = memo(function FilePreviewModal({
             }}
           >
             {wrapLines ? t("fileWrapLines") : t("fileNoWrapLines")}
+          </Text>
+        </Pressable>
+      ) : null}
+
+      {target && onQuoteToChat ? (
+        <Pressable
+          onPress={() => {
+            let selected = "";
+            if (Platform.OS === "web") {
+              const win = globalThis as unknown as {
+                getSelection?: () => { toString: () => string } | null;
+              };
+              selected = win.getSelection?.()?.toString().trim() ?? "";
+            }
+            const anchor =
+              target.lineStart !== undefined
+                ? target.lineEnd && target.lineEnd !== target.lineStart
+                  ? `#L${target.lineStart}-L${target.lineEnd}`
+                  : `#L${target.lineStart}`
+                : "";
+            const fileLink = `[${title}${anchor ? ` (${anchor.slice(1)})` : ""}](file://${target.path}${anchor})`;
+            const snippet = selected
+              ? `${fileLink}\n\`\`\`\n${selected.slice(0, 1600)}\n\`\`\`\n`
+              : `${fileLink} `;
+            onQuoteToChat(snippet);
+            toast.show(t("fileQuotedToast"), { variant: "success" });
+            onClose();
+          }}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 5,
+            paddingHorizontal: dense ? 9 : 10,
+            paddingVertical: dense ? 4 : 5,
+            borderRadius: 7,
+            borderWidth: 1,
+            borderColor: theme.colors.accent,
+            backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+          })}
+        >
+          <Icon name="MessageSquarePlus" size={12} color={theme.colors.accent} />
+          <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "600" }}>
+            {t("fileQuoteToChat")}
           </Text>
         </Pressable>
       ) : null}

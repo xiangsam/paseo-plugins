@@ -35,6 +35,33 @@ export default function contribute(client: PluginClientContext) {
   const cleanups: Array<() => void> = [];
   const controllers = new Map<string, WorkspaceController>();
   const busyWorkspaces = new Set<string>();
+  const pendingForceConfirm = new Map<
+    string,
+    { reason: "agent-running" | "terminal-busy"; timer: ReturnType<typeof setTimeout> }
+  >();
+
+  function armForceConfirm(
+    workspaceId: string,
+    confirmKey: string,
+    reason: "agent-running" | "terminal-busy",
+  ) {
+    const existing = pendingForceConfirm.get(confirmKey);
+    if (existing) clearTimeout(existing.timer);
+    const timer = setTimeout(() => {
+      pendingForceConfirm.delete(confirmKey);
+      controllers.get(workspaceId)?.refreshButton();
+    }, 6_000);
+    pendingForceConfirm.set(confirmKey, { reason, timer });
+    controllers.get(workspaceId)?.refreshButton();
+  }
+
+  function consumeForceConfirm(confirmKey: string): boolean {
+    const existing = pendingForceConfirm.get(confirmKey);
+    if (!existing) return false;
+    clearTimeout(existing.timer);
+    pendingForceConfirm.delete(confirmKey);
+    return true;
+  }
   cleanups.push(
     subscribeTerminalHandoffs(() => {
       for (const ctrl of controllers.values()) ctrl.refreshButton();
@@ -72,6 +99,8 @@ export default function contribute(client: PluginClientContext) {
     target?: TuiTarget,
   ) {
     if (busyWorkspaces.has(workspaceId)) return;
+    const confirmKey = `agent:${workspaceId}:${agentId}`;
+    const force = consumeForceConfirm(confirmKey);
     busyWorkspaces.add(workspaceId);
     controllers.get(workspaceId)?.refreshButton();
 
@@ -80,8 +109,14 @@ export default function contribute(client: PluginClientContext) {
         workspaceId,
         agentId,
         target,
+        ...(force ? { force: true } : {}),
       });
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (res.conflict) {
+          armForceConfirm(workspaceId, confirmKey, res.conflictReason ?? "agent-running");
+        }
+        return;
+      }
 
       if (res.target === "paseo" && res.terminalId) {
         setTerminalHandoff(res.terminalId, agentId);
@@ -113,6 +148,8 @@ export default function contribute(client: PluginClientContext) {
     agentId?: string,
   ) {
     if (busyWorkspaces.has(workspaceId)) return;
+    const confirmKey = `term:${workspaceId}:${terminalId}`;
+    const force = consumeForceConfirm(confirmKey);
     busyWorkspaces.add(workspaceId);
     controllers.get(workspaceId)?.refreshButton();
 
@@ -121,8 +158,12 @@ export default function contribute(client: PluginClientContext) {
         workspaceId,
         terminalId,
         ...(agentId ? { agentId } : {}),
+        ...(force ? { force: true } : {}),
       });
       if (!res.ok) {
+        if (res.conflict) {
+          armForceConfirm(workspaceId, confirmKey, res.conflictReason ?? "terminal-busy");
+        }
         return;
       }
       clearTerminalHandoff(terminalId);
@@ -157,10 +198,15 @@ export default function contribute(client: PluginClientContext) {
     ) {
       const terminalId = focused.params.terminalId;
       const mappedAgentId = getAgentForTerminal(terminalId);
+      const confirmPending = pendingForceConfirm.has(`term:${workspaceId}:${terminalId}`);
       return {
-        title: msg("toggleToChatTitle"),
-        label: msg("toggleToChat"),
-        icon: "MessageSquare" as const,
+        title: confirmPending
+          ? msg("conflictTermBusyTitle")
+          : msg("toggleToChatTitle"),
+        label: confirmPending
+          ? msg("confirmForceToChat")
+          : msg("toggleToChat"),
+        icon: confirmPending ? ("AlertTriangle" as const) : ("MessageSquare" as const),
         disabled: busy,
         behavior: {
           kind: "action" as const,
@@ -172,10 +218,15 @@ export default function contribute(client: PluginClientContext) {
     // Case 2: Active tab is an Agent chat -> 1-click in-place switch to TUI terminal
     if (focused?.panelId === "paseo/agent" && typeof focused.params.agentId === "string") {
       const agentId = focused.params.agentId;
+      const confirmPending = pendingForceConfirm.has(`agent:${workspaceId}:${agentId}`);
       return {
-        title: msg("toggleToTuiTitle"),
-        label: msg("toggleToTui"),
-        icon: "Terminal" as const,
+        title: confirmPending
+          ? msg("conflictAgentRunningTitle")
+          : msg("toggleToTuiTitle"),
+        label: confirmPending
+          ? msg("confirmForceToTui")
+          : msg("toggleToTui"),
+        icon: confirmPending ? ("AlertTriangle" as const) : ("Terminal" as const),
         disabled: busy,
         behavior: {
           kind: "action" as const,
@@ -391,6 +442,10 @@ export default function contribute(client: PluginClientContext) {
 
   return () => {
     disposed = true;
+    for (const pending of pendingForceConfirm.values()) {
+      clearTimeout(pending.timer);
+    }
+    pendingForceConfirm.clear();
     for (const ctrl of controllers.values()) {
       ctrl.unsubscribeLayout();
       ctrl.button.remove();

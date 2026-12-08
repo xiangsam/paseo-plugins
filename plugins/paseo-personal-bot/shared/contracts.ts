@@ -448,6 +448,7 @@ export const getMemoryRpc = defineRpc({
     updatedAt: z.string().optional(),
     filePath: z.string().optional(),
     charCount: z.number().optional(),
+    undoCount: z.number().int().nonnegative().optional(),
     error: z.string().optional(),
   }),
 });
@@ -463,6 +464,22 @@ export const saveMemoryRpc = defineRpc({
     updatedAt: z.string().optional(),
     filePath: z.string().optional(),
     charCount: z.number().optional(),
+    undoCount: z.number().int().nonnegative().optional(),
+    redactedSecrets: z.number().int().nonnegative().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const undoMemoryRpc = defineRpc({
+  name: "personal-bot.undo-memory",
+  input: z.object({}),
+  output: z.object({
+    ok: z.boolean(),
+    content: z.string().optional(),
+    updatedAt: z.string().optional(),
+    filePath: z.string().optional(),
+    charCount: z.number().optional(),
+    undoCount: z.number().int().nonnegative().optional(),
     error: z.string().optional(),
   }),
 });

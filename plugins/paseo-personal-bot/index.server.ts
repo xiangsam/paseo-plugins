@@ -25,6 +25,7 @@ import {
   runRoutineNowRpc,
   saveMemoryRpc,
   sendToBotRpc,
+  undoMemoryRpc,
   toggleRoutineRpc,
   upsertRoutineRpc,
   type DispatchCardStatus,
@@ -48,7 +49,7 @@ import {
 import { CommanderWaker } from "./server/commander-wake";
 import { readFilePreview } from "./server/file-preview";
 import { MultiHostBridge } from "./server/host-bridge";
-import { readMemory, writeMemory } from "./server/memory-store";
+import { readMemory, undoMemory, writeMemory } from "./server/memory-store";
 import { RoutineScheduler } from "./server/routine-scheduler";
 import { RemoteWorkerMonitor } from "./server/worker-monitor";
 
@@ -368,6 +369,18 @@ export default function contribute(server: PluginServerContext) {
     try {
       const snap = await writeMemory(content);
       return { ok: true, ...snap };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    }
+  });
+
+  server.handle(undoMemoryRpc, async () => {
+    try {
+      const res = await undoMemory();
+      if (!res.ok || !res.snapshot) {
+        return { ok: false, error: res.error ?? "No previous snapshot" };
+      }
+      return { ok: true, ...res.snapshot };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }

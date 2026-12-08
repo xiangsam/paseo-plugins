@@ -169,6 +169,10 @@ export function useBotChat(
         } else {
           setEntriesState((prev) => {
             const base = prev.key === key ? prev.list : entriesMemoryCache.get(key) ?? [];
+            // Retain settled transcript during transient empty reconnect snapshots
+            if (page.entries.length === 0 && base.length > 0 && !page.agent) {
+              return prev;
+            }
             const next = stabilizeEntries(base, page.entries);
             entriesMemoryCache.set(key, next);
             return prev.key === key && prev.list === next ? prev : { key, list: next };
@@ -205,10 +209,8 @@ export function useBotChat(
 
   useEffect(() => {
     if (!hostId || !agentId) {
-      setEntriesState({ key: "", list: [] });
-      setAgentState({ key: "", snap: null });
+      // Keep the previously rendered transcript during brief daemon reconnects so UI never flashes blank
       setLoading(false);
-      setError(null);
       return;
     }
 

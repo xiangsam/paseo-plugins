@@ -1,5 +1,5 @@
 import { type PluginScreenProps, useTranslation } from "@getpaseo/plugin/client";
-import { Icon, Modal, ProviderIcon, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
+import { Icon, Modal, ProviderIcon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Animated, Easing, Keyboard, KeyboardAvoidingView, Platform, Pressable, Text, View } from "react-native";
 import {
@@ -16,6 +16,13 @@ import {
 } from "./question-permission-card";
 import { useLiveWorkerStatus } from "./live-worker-status";
 import type { ParsedFileUrlTarget } from "../shared/markdown-parser";
+import {
+  type AnsweredReceipt,
+  AnsweredReceiptsRow,
+  LiveWorkerStrip,
+  type QueuedFollowUp,
+  QueuedMessagesStrip,
+} from "./live-worker-strip";
 import { type MarkdownEntityIndex, MarkdownView } from "./markdown";
 import {
   formatShortModelLabel,
@@ -28,11 +35,72 @@ import {
 } from "./model-picker";
 import { messages } from "./translations";
 import { type PaseoTypography, usePaseoTypography } from "./typography";
-import type { BotChatEntry, BotChatState } from "./use-bot-chat";
+import type { BotChatEntry, BotChatState, BotPermissionResponse } from "./use-bot-chat";
 import { ensureWebButterflyStyles, readBotDraft, subscribeWebImeComposition, writeBotDraft } from "./web";
 
 type PluginTheme = PluginScreenProps["theme"];
 type TranslateFn = ReturnType<typeof useTranslation<typeof messages.resources.en>>["t"];
+
+export interface ComposerInsertRequest {
+  id: number;
+  text: string;
+  mode?: "append" | "replace";
+}
+
+export interface FailedSendState {
+  text: string;
+  error: string;
+}
+
+export interface ReplyQuoteTarget {
+  role: "user" | "assistant";
+  preview: string;
+}
+
+const receiptsMemoryCache = new Map<string, AnsweredReceipt[]>();
+
+function summarizePermissionReceipt(
+  perm: PendingPermissionLike,
+  response: boolean | BotPermissionResponse,
+): { title: string; summary: string; decision: "allow" | "deny" } {
+  const title = perm.title || perm.name || "Permission";
+  if (typeof response === "boolean") {
+    return {
+      title,
+      summary: title,
+      decision: response ? "allow" : "deny",
+    };
+  }
+  const decision = response.behavior === "allow" ? "allow" : "deny";
+  const answersObj =
+    response.behavior === "allow" &&
+    response.updatedInput &&
+    typeof response.updatedInput.answers === "object" &&
+    response.updatedInput.answers !== null
+      ? (response.updatedInput.answers as Record<string, string>)
+      : null;
+  if (answersObj) {
+    const parts = Object.entries(answersObj)
+      .map(([q, a]) => {
+        const shortQ = q.length > 26 ? `${q.slice(0, 26)}…` : q;
+        return `${shortQ}: ${a}`;
+      })
+      .slice(0, 3);
+    return {
+      title,
+      summary: parts.join(" · ") || title,
+      decision,
+    };
+  }
+  return {
+    title,
+    summary:
+      response.selectedActionId
+        ? `${title} (${response.selectedActionId})`
+        : title,
+    decision,
+  };
+}
 
 interface BotChatViewProps {
   theme: PluginTheme;
@@ -50,6 +118,10 @@ interface BotChatViewProps {
   busy: boolean;
   onSend: (text: string) => Promise<boolean> | boolean | void;
   entityIndex?: MarkdownEntityIndex;
+  insertRequest?: ComposerInsertRequest | null;
+  failedSend?: FailedSendState | null;
+  onRetryFailedSend?: () => void;
+  onDismissFailedSend?: () => void;
   onSelectModel: (choice: ModelChoice) => void;
   onSelectThinking: (choice: ThinkingChoice) => void;
   onOpenWorker: (hostId: string, agentId: string) => void;
@@ -646,12 +718,14 @@ const UserMessageBlock = memo(function UserMessageBlock({
   typography,
   t,
   pending = false,
+  onReply,
 }: {
   text: string;
   theme: PluginTheme;
   typography: PaseoTypography;
   t: TranslateFn;
   pending?: boolean;
+  onReply?: (quote: ReplyQuoteTarget) => void;
 }) {
   if (text.startsWith("[Worker Event · Auto-Report]")) {
     const firstLine = text.split("\n")[0]?.replace("[Worker Event · Auto-Report]", "").trim();
@@ -724,6 +798,31 @@ const UserMessageBlock = memo(function UserMessageBlock({
             {text}
           </Text>
         </View>
+        {!pending && onReply ? (
+          <Pressable
+            onPress={() =>
+              onReply({
+                role: "user",
+                preview: text.replace(/\s+/g, " ").trim().slice(0, 140),
+              })
+            }
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 6,
+              paddingVertical: 2,
+              marginTop: 2,
+              borderRadius: 6,
+              opacity: pressed ? 1 : 0.45,
+            })}
+          >
+            <Icon name="CornerUpLeft" size={11} color={theme.colors.foregroundMuted} />
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {t("replyAction")}
+            </Text>
+          </Pressable>
+        ) : null}
       </View>
     </View>
   );
@@ -733,18 +832,22 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   text,
   theme,
   typography,
+  t,
   entityIndex,
   onOpenAgent,
   onOpenWorkspace,
   onOpenFile,
+  onReply,
 }: {
   text: string;
   theme: PluginTheme;
   typography: PaseoTypography;
+  t: TranslateFn;
   entityIndex?: MarkdownEntityIndex;
   onOpenAgent?: (hostId: string, agentId: string) => void;
   onOpenWorkspace?: (hostId: string, workspaceId: string) => void;
   onOpenFile?: (target: ParsedFileUrlTarget) => void;
+  onReply?: (quote: ReplyQuoteTarget) => void;
 }) {
   return (
     <View
@@ -753,6 +856,7 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
         alignSelf: "flex-start",
         width: "100%",
         paddingVertical: 2,
+        gap: 4,
       }}
     >
       <MarkdownView
@@ -764,6 +868,32 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
         onOpenWorkspace={onOpenWorkspace}
         onOpenFile={onOpenFile}
       />
+      {onReply && text.trim().length > 0 ? (
+        <View style={{ flexDirection: "row", alignItems: "center" }}>
+          <Pressable
+            onPress={() =>
+              onReply({
+                role: "assistant",
+                preview: text.replace(/\s+/g, " ").trim().slice(0, 140),
+              })
+            }
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingHorizontal: 6,
+              paddingVertical: 2,
+              borderRadius: 6,
+              opacity: pressed ? 1 : 0.45,
+            })}
+          >
+            <Icon name="CornerUpLeft" size={11} color={theme.colors.foregroundMuted} />
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {t("replyAction")}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
     </View>
   );
 });
@@ -874,7 +1004,14 @@ const BotComposer = memo(function BotComposer({
   currentThinkingLabel,
   thinkingOptions,
   hostModels,
+  sentHistory,
+  replyQuote,
+  insertRequest,
+  hasQueuedItems,
+  onClearReplyQuote,
   onSend,
+  onQueue,
+  onSteerFirstQueued,
   onStop,
   onSelectModel,
   onSelectThinking,
@@ -893,7 +1030,14 @@ const BotComposer = memo(function BotComposer({
   currentThinkingLabel: string;
   thinkingOptions: ThinkingChoice[];
   hostModels: ReturnType<typeof useHostModels>;
+  sentHistory: readonly string[];
+  replyQuote: ReplyQuoteTarget | null;
+  insertRequest: ComposerInsertRequest | null;
+  hasQueuedItems: boolean;
+  onClearReplyQuote: () => void;
   onSend: (text: string) => Promise<boolean> | boolean | void;
+  onQueue: (text: string) => void;
+  onSteerFirstQueued: () => void;
   onStop: () => void;
   onSelectModel: (choice: ModelChoice) => void;
   onSelectThinking: (choice: ThinkingChoice) => void;
@@ -920,6 +1064,9 @@ const BotComposer = memo(function BotComposer({
   const [inputHeight, setInputHeight] = useState<number>(baseMinHeight);
   const isComposingRef = useRef(false);
   const lastCompositionEndRef = useRef(0);
+  const historyIdxRef = useRef(-1);
+  const savedDraftBeforeHistoryRef = useRef("");
+  const lastInsertIdRef = useRef(0);
 
   useEffect(() => {
     return subscribeWebImeComposition({
@@ -940,6 +1087,7 @@ const BotComposer = memo(function BotComposer({
 
   const handleChangeText = useCallback(
     (nextText: string) => {
+      historyIdxRef.current = -1;
       setPrompt(nextText);
       writeBotDraft(botHostId, nextText);
     },
@@ -947,30 +1095,71 @@ const BotComposer = memo(function BotComposer({
   );
 
   useEffect(() => {
+    if (!insertRequest || insertRequest.id === lastInsertIdRef.current) return;
+    lastInsertIdRef.current = insertRequest.id;
+    historyIdxRef.current = -1;
+    setPrompt((prev) => {
+      const next =
+        insertRequest.mode === "replace" || !prev.trim()
+          ? insertRequest.text
+          : `${prev.trimEnd()}\n\n${insertRequest.text}`;
+      writeBotDraft(botHostId, next);
+      return next;
+    });
+  }, [botHostId, insertRequest]);
+
+  useEffect(() => {
     if (prompt.length === 0) {
       setInputHeight(baseMinHeight);
     }
   }, [baseMinHeight, prompt.length]);
 
-  const submit = useCallback(() => {
-    const trimmed = prompt.trim();
-    if (!trimmed || busy) return;
-    setPrompt("");
-    writeBotDraft(botHostId, "");
-    setInputHeight(baseMinHeight);
-    const maybeResult = onSend(trimmed);
-    if (maybeResult && typeof (maybeResult as Promise<boolean>).then === "function") {
-      void (maybeResult as Promise<boolean>).then((ok) => {
-        if (ok === false && promptRef.current.length === 0) {
-          setPrompt(trimmed);
-          writeBotDraft(botHostId, trimmed);
+  const composeWithQuote = useCallback(
+    (rawText: string) => {
+      if (!replyQuote) return rawText;
+      return `> ${replyQuote.preview}\n\n${rawText}`;
+    },
+    [replyQuote],
+  );
+
+  const submit = useCallback(
+    (forceSteer = false) => {
+      const trimmed = prompt.trim();
+      if (!trimmed) {
+        if (forceSteer && hasQueuedItems) {
+          onSteerFirstQueued();
         }
-      });
-    } else if (maybeResult === false && promptRef.current.length === 0) {
-      setPrompt(trimmed);
-      writeBotDraft(botHostId, trimmed);
-    }
-  }, [baseMinHeight, botHostId, busy, onSend, prompt]);
+        return;
+      }
+      const composed = composeWithQuote(trimmed);
+      historyIdxRef.current = -1;
+      setPrompt("");
+      writeBotDraft(botHostId, "");
+      setInputHeight(baseMinHeight);
+      if (replyQuote) onClearReplyQuote();
+
+      if ((isRunning || busy) && !forceSteer) {
+        onQueue(composed);
+        return;
+      }
+
+      void onSend(composed);
+    },
+    [
+      baseMinHeight,
+      botHostId,
+      busy,
+      composeWithQuote,
+      hasQueuedItems,
+      isRunning,
+      onClearReplyQuote,
+      onQueue,
+      onSend,
+      onSteerFirstQueued,
+      prompt,
+      replyQuote,
+    ],
+  );
 
   const handleKeyPress = useCallback(
     (event: {
@@ -989,7 +1178,7 @@ const BotComposer = memo(function BotComposer({
       const ne = event.nativeEvent;
       if (!ne) return;
 
-      // Never intercept CJK/IME composition Enter (macOS Pinyin / Sogou / Rime / WeType)
+      // Never intercept CJK/IME composition keys (macOS Pinyin / Sogou / Rime / WeType)
       if (
         ne.isComposing ||
         ne.keyCode === 229 ||
@@ -1000,24 +1189,65 @@ const BotComposer = memo(function BotComposer({
         return;
       }
 
+      if (ne.key === "Escape" && replyQuote) {
+        event.preventDefault?.();
+        onClearReplyQuote();
+        return;
+      }
+
+      if (
+        (ne.key === "ArrowUp" || ne.key === "ArrowDown") &&
+        !ne.shiftKey &&
+        !ne.metaKey &&
+        !ne.ctrlKey &&
+        !ne.altKey &&
+        sentHistory.length > 0 &&
+        (promptRef.current.length === 0 || historyIdxRef.current >= 0)
+      ) {
+        if (ne.key === "ArrowUp") {
+          const nextIdx = historyIdxRef.current + 1;
+          if (nextIdx < sentHistory.length) {
+            event.preventDefault?.();
+            if (historyIdxRef.current === -1) {
+              savedDraftBeforeHistoryRef.current = promptRef.current;
+            }
+            historyIdxRef.current = nextIdx;
+            const recalled = sentHistory[nextIdx]!;
+            setPrompt(recalled);
+            writeBotDraft(botHostId, recalled);
+          }
+          return;
+        }
+        if (ne.key === "ArrowDown" && historyIdxRef.current >= 0) {
+          event.preventDefault?.();
+          const nextIdx = historyIdxRef.current - 1;
+          historyIdxRef.current = nextIdx;
+          const restored =
+            nextIdx >= 0 ? sentHistory[nextIdx]! : savedDraftBeforeHistoryRef.current;
+          setPrompt(restored);
+          writeBotDraft(botHostId, restored);
+          return;
+        }
+      }
+
       if (ne.key !== "Enter") return;
 
       const hasMod = Boolean(ne.metaKey || ne.ctrlKey);
       if (typography.sendShortcut === "mod-enter") {
         if (hasMod && !ne.shiftKey && !ne.altKey) {
           event.preventDefault?.();
-          submit();
+          submit(isRunning && hasMod);
         }
         return;
       }
 
-      // Default "enter" mode: plain Enter or Cmd/Ctrl+Enter sends; Shift+Enter / Alt+Enter inserts newline
+      // Default "enter" mode: plain Enter queues when running; Cmd/Ctrl+Enter steers immediately
       if (!ne.shiftKey && !ne.altKey) {
         event.preventDefault?.();
-        submit();
+        submit(hasMod);
       }
     },
-    [submit, typography.sendShortcut],
+    [botHostId, isRunning, onClearReplyQuote, replyQuote, sentHistory, submit, typography.sendShortcut],
   );
 
   const inputWebReset =
@@ -1346,6 +1576,23 @@ const BotComposer = memo(function BotComposer({
           </View>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {isRunning && prompt.trim().length > 0 ? (
+              <Pressable
+                onPress={() => submit(false)}
+                accessibilityLabel={t("queueWaitingLabel")}
+                style={({ pressed }) => ({
+                  width: 30,
+                  height: 30,
+                  borderRadius: 999,
+                  backgroundColor: theme.colors.accent,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: pressed ? 0.85 : 1,
+                })}
+              >
+                <Icon name="Clock" size={13.5} color={theme.colors.accentForeground} />
+              </Pressable>
+            ) : null}
             {isRunning ? (
               <Pressable
                 onPress={onStop}
@@ -1366,14 +1613,14 @@ const BotComposer = memo(function BotComposer({
               </Pressable>
             ) : (
               <Pressable
-                disabled={busy || prompt.trim().length === 0}
-                onPress={submit}
+                disabled={prompt.trim().length === 0}
+                onPress={() => submit(false)}
                 style={({ pressed }) => ({
                   width: 30,
                   height: 30,
                   borderRadius: 999,
                   backgroundColor:
-                    busy || prompt.trim().length === 0
+                    prompt.trim().length === 0
                       ? theme.colors.surface2
                       : theme.colors.accent,
                   alignItems: "center",
@@ -1385,7 +1632,7 @@ const BotComposer = memo(function BotComposer({
                   name="ArrowUp"
                   size={15}
                   color={
-                    busy || prompt.trim().length === 0
+                    prompt.trim().length === 0
                       ? theme.colors.foregroundMuted
                       : theme.colors.accentForeground
                   }
@@ -1414,6 +1661,10 @@ export function BotChatView({
   chat,
   busy,
   entityIndex,
+  insertRequest,
+  failedSend,
+  onRetryFailedSend,
+  onDismissFailedSend,
   onSend,
   onSelectModel,
   onSelectThinking,
@@ -1522,6 +1773,149 @@ export function BotChatView({
     }
   }, [activeBotAgentId, hasMessages]);
 
+  const toast = useToast();
+  const [replyQuote, setReplyQuote] = useState<ReplyQuoteTarget | null>(null);
+  const [localInsert, setLocalInsert] = useState<ComposerInsertRequest | null>(null);
+  const insertSeqRef = useRef(1000);
+  const effectiveInsert = useMemo(() => {
+    if (!insertRequest) return localInsert;
+    if (!localInsert) return insertRequest;
+    return insertRequest.id >= localInsert.id ? insertRequest : localInsert;
+  }, [insertRequest, localInsert]);
+
+  const pushComposerInsert = useCallback((text: string, mode: "append" | "replace" = "replace") => {
+    insertSeqRef.current += 1;
+    setLocalInsert({ id: insertSeqRef.current, text, mode });
+  }, []);
+
+  const [queuedItems, setQueuedItems] = useState<QueuedFollowUp[]>([]);
+  const [queuePausedOnError, setQueuePausedOnError] = useState(false);
+  const prevRunningRef = useRef(isRunning);
+  const drainingQueueRef = useRef(false);
+
+  const enqueueFollowUp = useCallback(
+    (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      setQueuedItems((prev) => [
+        ...prev,
+        { id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, text: trimmed, createdAt: Date.now() },
+      ]);
+      toast.show(t("queueAddedToast"), { variant: "info" });
+    },
+    [t, toast],
+  );
+
+  const steerQueuedItem = useCallback(
+    (id: string) => {
+      setQueuePausedOnError(false);
+      let targetText = "";
+      setQueuedItems((prev) => {
+        const hit = prev.find((q) => q.id === id);
+        if (hit) targetText = hit.text;
+        return prev.filter((q) => q.id !== id);
+      });
+      if (targetText) {
+        void onSend(targetText);
+      }
+    },
+    [onSend],
+  );
+
+  const steerFirstQueued = useCallback(() => {
+    const first = queuedItems[0];
+    if (first) steerQueuedItem(first.id);
+  }, [queuedItems, steerQueuedItem]);
+
+  const editQueuedItem = useCallback(
+    (id: string) => {
+      let targetText = "";
+      setQueuedItems((prev) => {
+        const hit = prev.find((q) => q.id === id);
+        if (hit) targetText = hit.text;
+        return prev.filter((q) => q.id !== id);
+      });
+      if (targetText) {
+        pushComposerInsert(targetText, "replace");
+      }
+    },
+    [pushComposerInsert],
+  );
+
+  const removeQueuedItem = useCallback((id: string) => {
+    setQueuedItems((prev) => prev.filter((q) => q.id !== id));
+  }, []);
+
+  useEffect(() => {
+    const wasRunning = prevRunningRef.current;
+    prevRunningRef.current = isRunning;
+
+    if (wasRunning && !isRunning && queuedItems.length > 0) {
+      if (chat.error || chat.agent?.status === "error") {
+        setQueuePausedOnError(true);
+        return;
+      }
+      if (!queuePausedOnError && !busy && !drainingQueueRef.current) {
+        const [next, ...rest] = queuedItems;
+        if (!next) return;
+        drainingQueueRef.current = true;
+        setQueuedItems(rest);
+        void Promise.resolve(onSend(next.text)).finally(() => {
+          drainingQueueRef.current = false;
+        });
+      }
+    }
+  }, [busy, chat.agent?.status, chat.error, isRunning, onSend, queuePausedOnError, queuedItems]);
+
+  const sentHistory = useMemo(() => {
+    const list: string[] = [];
+    for (let i = chat.entries.length - 1; i >= 0 && list.length < 40; i--) {
+      const item = chat.entries[i]?.item;
+      if (item?.type === "user_message" && "text" in item && typeof item.text === "string") {
+        const txt = item.text.trim();
+        if (txt && !txt.startsWith("[Worker Event · Auto-Report]")) {
+          if (list[list.length - 1] !== txt) list.push(txt);
+        }
+      }
+    }
+    return list;
+  }, [chat.entries]);
+
+  const receiptThreadKey = activeBotAgentId || botHostId;
+  const [receipts, setReceipts] = useState<AnsweredReceipt[]>(
+    () => receiptsMemoryCache.get(receiptThreadKey) ?? [],
+  );
+  useEffect(() => {
+    setReceipts(receiptsMemoryCache.get(receiptThreadKey) ?? []);
+  }, [receiptThreadKey]);
+
+  const handleRespondPermissionWithReceipt = useCallback(
+    async (
+      perm: PendingPermissionLike,
+      requestId: string,
+      response: boolean | BotPermissionResponse,
+    ) => {
+      const res = await chat.respondPermission(requestId, response);
+      if (res.ok) {
+        const summary = summarizePermissionReceipt(perm, response);
+        const nextReceipt: AnsweredReceipt = {
+          id: requestId,
+          title: summary.title,
+          summary: summary.summary,
+          decision: summary.decision,
+          answeredAt: Date.now(),
+        };
+        setReceipts((prev) => {
+          const updated = [...prev.filter((r) => r.id !== requestId), nextReceipt].slice(-20);
+          receiptsMemoryCache.set(receiptThreadKey, updated);
+          return updated;
+        });
+      }
+      return res;
+    },
+    [chat, receiptThreadKey],
+  );
+
   const handleStop = useCallback(() => {
     void chat.stop();
   }, [chat]);
@@ -1551,26 +1945,171 @@ export function BotChatView({
   );
 
   const composerElement = (
-    <BotComposer
-      theme={theme}
-      typography={typography}
-      compact={compact}
-      botHostId={botHostId}
-      hasMessages={hasMessages}
-      isRunning={isRunning}
-      busy={busy}
-      activeProvider={activeProvider}
-      currentModelSpec={currentModelSpec}
-      currentModelLabel={currentModelLabel}
-      currentThinkingId={currentThinkingId}
-      currentThinkingLabel={currentThinkingLabel}
-      thinkingOptions={thinkingOptions}
-      hostModels={hostModels}
-      onSend={onSend}
-      onStop={handleStop}
-      onSelectModel={onSelectModel}
-      onSelectThinking={onSelectThinking}
-    />
+    <View style={{ width: "100%" }}>
+      {hasMessages ? (
+        <LiveWorkerStrip
+          workers={dispatchedWorkers}
+          theme={theme}
+          t={t as unknown as (key: string) => string}
+          onOpenWorker={onOpenWorker}
+        />
+      ) : null}
+
+      <QueuedMessagesStrip
+        items={queuedItems}
+        pausedOnError={queuePausedOnError}
+        theme={theme}
+        t={t as unknown as (key: string) => string}
+        onSteer={steerQueuedItem}
+        onEdit={editQueuedItem}
+        onRemove={removeQueuedItem}
+        onResume={() => {
+          setQueuePausedOnError(false);
+          const first = queuedItems[0];
+          if (first) steerQueuedItem(first.id);
+        }}
+      />
+
+      {failedSend ? (
+        <View
+          style={{
+            marginBottom: 8,
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: theme.colors.statusDanger,
+            backgroundColor: theme.colors.surface1,
+            paddingHorizontal: 11,
+            paddingVertical: 8,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+            <Text style={{ color: theme.colors.statusDanger, fontSize: 11.5, fontWeight: "600" }}>
+              {t("sendFailedBanner")} · {failedSend.error}
+            </Text>
+            <Text
+              numberOfLines={1}
+              style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+            >
+              {failedSend.text}
+            </Text>
+          </View>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexShrink: 0 }}>
+            {onRetryFailedSend ? (
+              <Pressable
+                onPress={onRetryFailedSend}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderRadius: 6,
+                  backgroundColor: pressed ? theme.colors.surface2 : theme.colors.accent,
+                })}
+              >
+                <Text style={{ color: theme.colors.accentForeground, fontSize: 11.5, fontWeight: "600" }}>
+                  {t("retrySendAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+            <Pressable
+              onPress={() => {
+                pushComposerInsert(failedSend.text, "replace");
+                onDismissFailedSend?.();
+              }}
+              style={({ pressed }) => ({
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                borderRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+              })}
+            >
+              <Text style={{ color: theme.colors.foreground, fontSize: 11.5 }}>
+                {t("editFailedAction")}
+              </Text>
+            </Pressable>
+            {onDismissFailedSend ? (
+              <Pressable onPress={onDismissFailedSend} style={{ padding: 3 }}>
+                <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      ) : null}
+
+      {replyQuote ? (
+        <View
+          style={{
+            marginBottom: 8,
+            borderRadius: 10,
+            borderLeftWidth: 3,
+            borderLeftColor: theme.colors.accent,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+            paddingHorizontal: 10,
+            paddingVertical: 6,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+            <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
+              {t("replyingToLabel")}
+            </Text>
+            <Text
+              numberOfLines={1}
+              style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+            >
+              {replyQuote.preview}
+            </Text>
+          </View>
+          <Pressable
+            onPress={() => setReplyQuote(null)}
+            style={({ pressed }) => ({
+              padding: 4,
+              borderRadius: 6,
+              backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+            })}
+          >
+            <Icon name="X" size={13} color={theme.colors.foregroundMuted} />
+          </Pressable>
+        </View>
+      ) : null}
+
+      <BotComposer
+        theme={theme}
+        typography={typography}
+        compact={compact}
+        botHostId={botHostId}
+        hasMessages={hasMessages}
+        isRunning={isRunning}
+        busy={busy}
+        activeProvider={activeProvider}
+        currentModelSpec={currentModelSpec}
+        currentModelLabel={currentModelLabel}
+        currentThinkingId={currentThinkingId}
+        currentThinkingLabel={currentThinkingLabel}
+        thinkingOptions={thinkingOptions}
+        hostModels={hostModels}
+        sentHistory={sentHistory}
+        replyQuote={replyQuote}
+        insertRequest={effectiveInsert}
+        hasQueuedItems={queuedItems.length > 0}
+        onClearReplyQuote={() => setReplyQuote(null)}
+        onSend={onSend}
+        onQueue={enqueueFollowUp}
+        onSteerFirstQueued={steerFirstQueued}
+        onStop={handleStop}
+        onSelectModel={onSelectModel}
+        onSelectThinking={onSelectThinking}
+      />
+    </View>
   );
 
   if (!hasMessages && !isHydrating) {
@@ -1769,6 +2308,7 @@ export function BotChatView({
                   theme={theme}
                   typography={typography}
                   t={t}
+                  onReply={setReplyQuote}
                 />
               );
             }
@@ -1779,10 +2319,12 @@ export function BotChatView({
                   text={block.text}
                   theme={theme}
                   typography={typography}
+                  t={t}
                   entityIndex={entityIndex}
                   onOpenAgent={onOpenWorker}
                   onOpenWorkspace={onOpenWorkspace}
                   onOpenFile={onOpenFile}
+                  onReply={setReplyQuote}
                 />
               );
             }
@@ -1862,9 +2404,21 @@ export function BotChatView({
               perm={perm as unknown as PendingPermissionLike}
               theme={theme}
               t={t as unknown as (key: string) => string}
-              onRespond={chat.respondPermission}
+              onRespond={(reqId, resp) =>
+                handleRespondPermissionWithReceipt(
+                  perm as unknown as PendingPermissionLike,
+                  reqId,
+                  resp,
+                )
+              }
             />
           ))}
+
+          <AnsweredReceiptsRow
+            receipts={receipts}
+            theme={theme}
+            t={t as unknown as (key: string) => string}
+          />
         </View>
       </ScrollView>
 
