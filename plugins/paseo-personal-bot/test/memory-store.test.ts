@@ -186,6 +186,8 @@ describe("Memory snapshots, Undo rollback, and Security guardrails", () => {
       assert.match(prompt, /Session Decoupling/);
       assert.match(prompt, /Elevator Briefs/);
       assert.match(prompt, /Single-Turn Autonomous Closure/);
+      assert.match(prompt, /Anti-Mixup & New-Direction Routing Guardrail/);
+      assert.match(prompt, /Tiered Autonomy/);
       assert.match(prompt, /hot_graphv3/);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
