@@ -328,3 +328,57 @@ export function parsePaseoDeepLink(url: string): PaseoDeepLinkTarget | null {
   }
   return null;
 }
+
+export interface ParsedSystemWakeBanner {
+  kind: "worker" | "sync" | "heartbeat" | "routine";
+  summary: string;
+}
+
+/**
+ * Recognizes system-generated wake/sync/heartbeat/routine prompts injected into
+ * Personal Bot's thread so the UI renders them as compact 1-line banners instead of
+ * sprawling raw user bubbles, and keeps them out of composer Up-Arrow input history.
+ */
+export function parseSystemWakeBanner(rawText: string): ParsedSystemWakeBanner | null {
+  const trimmed = rawText.trim();
+  if (!trimmed) return null;
+  const firstLine = trimmed.split("\n")[0]?.trim() ?? "";
+
+  if (firstLine.startsWith("[Worker Event · Auto-Report]")) {
+    return {
+      kind: "worker",
+      summary: firstLine.slice("[Worker Event · Auto-Report]".length).trim(),
+    };
+  }
+  if (firstLine.startsWith("[Worker Events · Batched Auto-Report")) {
+    const countMatch = firstLine.match(/\((\d+)\)/);
+    return {
+      kind: "worker",
+      summary: countMatch ? `${countMatch[1]} updates` : "",
+    };
+  }
+  if (firstLine.startsWith("[Session Activity · Auto-Sync]")) {
+    return {
+      kind: "sync",
+      summary: firstLine.slice("[Session Activity · Auto-Sync]".length).trim(),
+    };
+  }
+  if (firstLine.startsWith("[Proactive Chief-of-Staff Heartbeat")) {
+    const secondNonEmpty = trimmed
+      .split("\n")
+      .slice(1)
+      .map((l) => l.trim())
+      .find((l) => l.startsWith("- "));
+    return {
+      kind: "heartbeat",
+      summary: secondNonEmpty ? secondNonEmpty.replace(/^-\s+/, "").slice(0, 80) : "",
+    };
+  }
+  if (firstLine.startsWith("[Scheduled Routine:")) {
+    return {
+      kind: "routine",
+      summary: firstLine.replace(/^\[Scheduled Routine:\s*/, "").replace(/\]$/, "").trim(),
+    };
+  }
+  return null;
+}

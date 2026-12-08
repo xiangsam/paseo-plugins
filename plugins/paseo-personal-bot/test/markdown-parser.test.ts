@@ -6,6 +6,7 @@ import {
   parseMarkdownBlocks,
   parseMarkdownInline,
   parsePaseoDeepLink,
+  parseSystemWakeBanner,
 } from "../shared/markdown-parser";
 import { buildWorkerWakePrompt } from "../server/commander-wake";
 import {
@@ -152,5 +153,31 @@ describe("Markdown parser & auto-report readability", () => {
 
     // POSIX quoting protects filenames with spaces & single quotes
     assert.equal(shellQuotePosix("/cfs/a b/it's.md"), "'/cfs/a b/it'\\''s.md'");
+  });
+
+  it("collapses all automated wake/sync/heartbeat/routine prompts into compact banners while leaving normal user prompts untouched", () => {
+    assert.deepEqual(
+      parseSystemWakeBanner("[Worker Event · Auto-Report] [COMPLETED] Task A\n- detail"),
+      { kind: "worker", summary: "[COMPLETED] Task A" },
+    );
+    assert.deepEqual(
+      parseSystemWakeBanner("[Worker Events · Batched Auto-Report (3)]\n- a\n- b"),
+      { kind: "worker", summary: "3 updates" },
+    );
+    assert.deepEqual(
+      parseSystemWakeBanner("[Session Activity · Auto-Sync] [COMPLETED] master流程接入easygraph\n- detail"),
+      { kind: "sync", summary: "[COMPLETED] master流程接入easygraph" },
+    );
+    const hb = parseSystemWakeBanner(
+      "[Proactive Chief-of-Staff Heartbeat · Tiered Autonomy]\n\nUninvestigated Error Sessions:\n- [sft · c1e526d4](paseo://agent/srv/c1)",
+    );
+    assert.equal(hb?.kind, "heartbeat");
+    assert.match(hb!.summary, /sft/);
+
+    assert.deepEqual(
+      parseSystemWakeBanner("[Scheduled Routine: Daily Wrap-up]\n\nPrompt body"),
+      { kind: "routine", summary: "Daily Wrap-up" },
+    );
+    assert.equal(parseSystemWakeBanner("帮我看看 hot_graphv3 最新进度"), null);
   });
 });

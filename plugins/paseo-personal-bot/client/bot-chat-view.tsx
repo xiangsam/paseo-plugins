@@ -15,7 +15,7 @@ import {
   type PendingPermissionLike,
 } from "./question-permission-card";
 import { useLiveWorkerStatus } from "./live-worker-status";
-import type { ParsedFileUrlTarget } from "../shared/markdown-parser";
+import { type ParsedFileUrlTarget, parseSystemWakeBanner } from "../shared/markdown-parser";
 import {
   type AnsweredReceipt,
   AnsweredReceiptsRow,
@@ -740,8 +740,24 @@ const UserMessageBlock = memo(function UserMessageBlock({
   pending?: boolean;
   onReply?: (quote: ReplyQuoteTarget) => void;
 }) {
-  if (text.startsWith("[Worker Event · Auto-Report]")) {
-    const firstLine = text.split("\n")[0]?.replace("[Worker Event · Auto-Report]", "").trim();
+  const systemWake = parseSystemWakeBanner(text);
+  if (systemWake) {
+    const label =
+      systemWake.kind === "sync"
+        ? t("autoSyncBannerLabel")
+        : systemWake.kind === "heartbeat"
+          ? t("autoHeartbeatBannerLabel")
+          : systemWake.kind === "routine"
+            ? t("autoRoutineBannerLabel")
+            : t("autoWakeBannerLabel");
+    const iconName =
+      systemWake.kind === "sync"
+        ? ("RefreshCw" as const)
+        : systemWake.kind === "heartbeat"
+          ? ("Activity" as const)
+          : systemWake.kind === "routine"
+            ? ("Clock" as const)
+            : ("Bell" as const);
     return (
       <View
         style={{
@@ -757,7 +773,7 @@ const UserMessageBlock = memo(function UserMessageBlock({
           opacity: 0.88,
         }}
       >
-        <Icon name="Bell" size={12.5} color={theme.colors.accent} />
+        <Icon name={iconName} size={12.5} color={theme.colors.accent} />
         <Text
           style={{
             color: theme.colors.foregroundMuted,
@@ -766,7 +782,7 @@ const UserMessageBlock = memo(function UserMessageBlock({
           }}
           numberOfLines={1}
         >
-          {t("autoWakeBannerLabel")} · {firstLine}
+          {systemWake.summary ? `${label} · ${systemWake.summary}` : label}
         </Text>
       </View>
     );
@@ -1886,7 +1902,7 @@ export function BotChatView({
       const item = chat.entries[i]?.item;
       if (item?.type === "user_message" && "text" in item && typeof item.text === "string") {
         const txt = item.text.trim();
-        if (txt && !txt.startsWith("[Worker Event · Auto-Report]")) {
+        if (txt && !parseSystemWakeBanner(txt)) {
           if (list[list.length - 1] !== txt) list.push(txt);
         }
       }
