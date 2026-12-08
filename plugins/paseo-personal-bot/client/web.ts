@@ -184,10 +184,7 @@ export function ensureWebChatPolishStyles(): void {
     };
   }).document;
   if (!doc?.createElement || !doc?.head?.appendChild) return;
-  if (doc.getElementById?.(CHAT_POLISH_STYLE_ID)) return;
-  const style = doc.createElement("style");
-  style.id = CHAT_POLISH_STYLE_ID;
-  style.textContent = `
+  const css = `
 @media (hover: hover) {
   [data-testid="pb-msg-turn"] [data-testid="pb-msg-actions"] {
     opacity: 0;
@@ -204,6 +201,14 @@ export function ensureWebChatPolishStyles(): void {
   }
 }
 `;
+  const existing = doc.getElementById?.(CHAT_POLISH_STYLE_ID) as { textContent?: string } | null;
+  if (existing) {
+    if (existing.textContent !== css) existing.textContent = css;
+    return;
+  }
+  const style = doc.createElement("style");
+  style.id = CHAT_POLISH_STYLE_ID;
+  style.textContent = css;
   doc.head.appendChild(style);
 }
 
