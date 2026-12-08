@@ -4,10 +4,8 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Animated, Easing, Keyboard, Platform, Pressable, Text, View } from "react-native";
 import {
   type DispatchCardData,
-  DispatchCardDataSchema,
   type HubHostItem,
   type HubWorkerItem,
-  PERSONAL_BOT_CARD_KIND,
 } from "../shared/contracts";
 import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
 import {
@@ -18,6 +16,8 @@ import { useLiveWorkerStatus } from "./live-worker-status";
 import {
   type ActivityStepItem,
   type ActivityToolCallItem,
+  buildChatFeedBlocks,
+  type ChatFeedBlock,
   extractToolDetailText,
   extractToolInlinePreview,
   formatActivitySummaryLabel,
@@ -27,7 +27,6 @@ import {
 import {
   type ParsedFileUrlTarget,
   parseSystemWakeBanner,
-  shouldFoldSystemWakeIntoDispatch,
   stripMarkdownForPreview,
 } from "../shared/markdown-parser";
 import {
@@ -51,7 +50,13 @@ import { PASEO_BUTTERFLY_ICON } from "./butterfly-icon";
 import { messages } from "./translations";
 import { type PaseoTypography, usePaseoTypography } from "./typography";
 import type { BotChatEntry, BotChatState, BotPermissionResponse } from "./use-bot-chat";
-import { ensureWebButterflyStyles, readBotDraft, subscribeWebImeComposition, writeBotDraft } from "./web";
+import {
+  ensureWebButterflyStyles,
+  ensureWebChatPolishStyles,
+  readBotDraft,
+  subscribeWebImeComposition,
+  writeBotDraft,
+} from "./web";
 
 type PluginTheme = PluginScreenProps["theme"];
 type TranslateFn = ReturnType<typeof useTranslation<typeof messages.resources.en>>["t"];
@@ -693,24 +698,160 @@ const NativeActivityGroupBlock = memo(function NativeActivityGroupBlock({
  * Live-updating inline DispatchCard: subscribes to the worker's real-time status
  * across local & remote hosts so historical cards update in-place to "已完成".
  */
-function formatCompactProviderLabel(raw?: string): string {
-  const trimmed = (raw || "").trim();
-  if (!trimmed) return "";
-  const parts = trimmed.split("/").filter(Boolean);
-  if (parts.length <= 2) return trimmed;
-  return `${parts[0]} · ${parts[parts.length - 1]}`;
-}
+/**
+ * Whisper-quiet message footer shared by User Q&A replies and Chief-of-Staff Briefing cards:
+ * - On desktop web (@media hover: hover): invisible at rest, fades in on hover so
+ *   the timeline stays completely free of permanent bottom-left micro-text clutter.
+ * - Keeps itself visible automatically whenever tool details are expanded or an error occurred.
+ */
+const MessageQuietFooter = memo(function MessageQuietFooter({
+  activity,
+  text,
+  theme,
+  t,
+  compact = false,
+  onReply,
+}: {
+  activity?: ActivityStepItem[];
+  text?: string;
+  theme: PluginTheme;
+  t: TranslateFn;
+  compact?: boolean;
+  onReply?: (quote: ReplyQuoteTarget) => void;
+}) {
+  const [activityExpanded, setActivityExpanded] = useState(false);
+  const hasActivity = Boolean(activity && activity.length > 0);
+  const summary = useMemo(
+    () => (activity && activity.length > 0 ? summarizeActivitySteps(activity) : null),
+    [activity],
+  );
+  const locale = t("activityLocale") === "zh" ? "zh" : "en";
+  const activityLabel = useMemo(
+    () => (summary ? formatActivitySummaryLabel(summary, locale) : ""),
+    [locale, summary],
+  );
+  const canReply = Boolean(onReply && text && text.trim().length > 0);
 
-const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
+  if (!hasActivity && !canReply) return null;
+
+  const isLoneReasoning =
+    activity !== undefined && activity.length === 1 && activity[0]!.kind === "reasoning";
+  const keepVisible = activityExpanded || Boolean(summary?.hasError);
+
+  return (
+    <View style={{ alignSelf: "stretch", gap: 6 }}>
+      <View
+        testID={keepVisible ? "pb-msg-actions-open" : "pb-msg-actions"}
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: compact ? "flex-end" : "flex-start",
+          gap: 12,
+          paddingTop: 2,
+          opacity: compact && !keepVisible ? 0.56 : 1,
+        }}
+      >
+        {hasActivity && summary ? (
+          <Pressable
+            onPress={() => setActivityExpanded((v) => !v)}
+            hitSlop={4}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              paddingVertical: 2,
+              opacity: pressed ? 1 : summary.hasError ? 0.92 : 0.68,
+            })}
+          >
+            {activityExpanded ? (
+              <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
+            ) : isLoneReasoning ? (
+              <PaseoButterflyIcon size={12.5} flapping={false} color={theme.colors.foregroundMuted} />
+            ) : (
+              <Icon
+                name={summary.hasError ? "AlertCircle" : "ListEnd"}
+                size={12.5}
+                color={summary.hasError ? theme.colors.statusDanger : theme.colors.foregroundMuted}
+              />
+            )}
+            <Text
+              numberOfLines={1}
+              style={{
+                color: summary.hasError ? theme.colors.statusDanger : theme.colors.foregroundMuted,
+                fontSize: 11.5,
+              }}
+            >
+              {activityLabel}
+            </Text>
+          </Pressable>
+        ) : null}
+
+        {canReply && onReply && text ? (
+          <Pressable
+            onPress={() =>
+              onReply({
+                role: "assistant",
+                preview: text.replace(/\s+/g, " ").trim().slice(0, 140),
+              })
+            }
+            hitSlop={4}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingVertical: 2,
+              opacity: pressed ? 1 : 0.68,
+            })}
+          >
+            <Icon name="CornerUpLeft" size={11.5} color={theme.colors.foregroundMuted} />
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
+              {t("replyAction")}
+            </Text>
+          </Pressable>
+        ) : null}
+      </View>
+
+      {activityExpanded && activity && activity.length > 0 ? (
+        <View
+          style={{
+            marginLeft: 6,
+            paddingLeft: 12,
+            borderLeftWidth: 1,
+            borderLeftColor: theme.colors.border,
+            gap: 5,
+          }}
+        >
+          {activity.map((step) =>
+            step.kind === "reasoning" ? (
+              <PrismReasoningBlock
+                key={step.key}
+                text={step.text}
+                isStreaming={false}
+                theme={theme}
+                t={t}
+              />
+            ) : (
+              <NativeToolCallRow key={step.key} item={step} theme={theme} t={t} />
+            ),
+          )}
+        </View>
+      ) : null}
+    </View>
+  );
+});
+
+/**
+ * Sleek compact task receipt for standalone worker dispatches (when Bot launches
+ * a worker during Q&A without an auto-report briefing attached yet).
+ */
+const CompactDispatchRow = memo(function CompactDispatchRow({
   data,
-  wakeKind,
   botHostId,
   theme,
   t,
   onOpenWorker,
 }: {
   data: DispatchCardData;
-  wakeKind?: "worker" | "sync";
   botHostId: string;
   theme: PluginTheme;
   t: TranslateFn;
@@ -719,143 +860,383 @@ const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
   const targetHostId = data.hostId || botHostId;
   const liveStatus = useLiveWorkerStatus(targetHostId, data.agentId, data.status);
   const statusColor = resolveStatusColor(liveStatus, theme.colors);
-  const providerLabel = formatCompactProviderLabel(data.provider);
-  const cleanSummary = data.summary ? stripMarkdownForPreview(data.summary) : "";
-  const headerBase =
-    wakeKind === "sync"
-      ? t("cardHeaderAutoSync")
-      : wakeKind === "worker"
-        ? t("cardHeaderAutoReport")
-        : t("cardHeader");
+  const location = data.hostLabel
+    ? `${data.hostLabel} / ${data.workspaceName}`
+    : data.workspaceName;
 
   return (
     <Pressable
       onPress={() => onOpenWorker(targetHostId, data.agentId)}
       style={({ pressed }) => ({
         width: "100%",
-        overflow: "hidden",
-        borderRadius: 16,
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 10,
+        borderRadius: 12,
         borderWidth: 1,
         borderColor: theme.colors.border,
         backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-        padding: 12,
-        gap: 8,
+        paddingHorizontal: 12,
+        paddingVertical: 9,
       })}
     >
       <View
         style={{
+          width: 7,
+          height: 7,
+          borderRadius: 999,
+          backgroundColor: statusColor,
+          flexShrink: 0,
+        }}
+      />
+      <View style={{ flexShrink: 0 }}>
+        {data.provider && ProviderIcon ? (
+          <ProviderIcon
+            provider={data.provider.split("/")[0] || data.provider}
+            hostId={targetHostId}
+            size={13.5}
+            color={theme.colors.foregroundMuted}
+          />
+        ) : (
+          <Icon icon={PASEO_BUTTERFLY_ICON} size={13.5} color={theme.colors.foregroundMuted} />
+        )}
+      </View>
+      <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}
+        >
+          {data.taskTitle}
+        </Text>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}
+        >
+          {`${formatStatusLabel(liveStatus, t)} · ${location}`}
+        </Text>
+      </View>
+      <Icon name="ArrowUpRight" size={14} color={theme.colors.foregroundMuted} />
+    </Pressable>
+  );
+});
+
+/**
+ * Clickable 1-line provenance header inside a unified Chief-of-Staff Briefing card.
+ */
+const BriefingSourceRow = memo(function BriefingSourceRow({
+  data,
+  botHostId,
+  theme,
+  t,
+  compact,
+  onOpenWorker,
+}: {
+  data: DispatchCardData;
+  botHostId: string;
+  theme: PluginTheme;
+  t: TranslateFn;
+  compact: boolean;
+  onOpenWorker: (hostId: string, agentId: string) => void;
+}) {
+  const targetHostId = data.hostId || botHostId;
+  const liveStatus = useLiveWorkerStatus(targetHostId, data.agentId, data.status);
+  const statusColor = resolveStatusColor(liveStatus, theme.colors);
+  const location = data.hostLabel
+    ? `${data.hostLabel} · ${data.workspaceName}`
+    : data.workspaceName;
+
+  return (
+    <Pressable
+      onPress={() => onOpenWorker(targetHostId, data.agentId)}
+      style={({ pressed }) => ({
+        flexDirection: compact ? "column" : "row",
+        alignItems: compact ? "stretch" : "center",
+        gap: compact ? 3 : 8,
+        paddingVertical: 2,
+        opacity: pressed ? 0.65 : 1,
+      })}
+    >
+      <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 0 }}>
+        <View
+          style={{
+            width: 6.5,
+            height: 6.5,
+            borderRadius: 999,
+            backgroundColor: statusColor,
+            flexShrink: 0,
+          }}
+        />
+        <Text
+          numberOfLines={1}
+          style={{
+            color: statusColor,
+            fontSize: 11.5,
+            fontWeight: "600",
+            flexShrink: 0,
+          }}
+        >
+          {formatStatusLabel(liveStatus, t)}
+        </Text>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{
+            color: theme.colors.foreground,
+            fontSize: 12.5,
+            fontWeight: "600",
+            flex: 1,
+            minWidth: 0,
+          }}
+        >
+          {data.taskTitle}
+        </Text>
+        {compact ? (
+          <Icon name="ArrowUpRight" size={13} color={theme.colors.foregroundMuted} />
+        ) : null}
+      </View>
+      <View
+        style={{
           flexDirection: "row",
           alignItems: "center",
-          justifyContent: "space-between",
+          gap: 5,
+          flexShrink: 0,
+          paddingLeft: compact ? 13 : 0,
+        }}
+      >
+        {data.provider && ProviderIcon ? (
+          <ProviderIcon
+            provider={data.provider.split("/")[0] || data.provider}
+            hostId={targetHostId}
+            size={11.5}
+            color={theme.colors.foregroundMuted}
+          />
+        ) : null}
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{
+            color: theme.colors.foregroundMuted,
+            fontSize: 11.5,
+            maxWidth: compact ? undefined : 220,
+          }}
+        >
+          {location}
+        </Text>
+        {!compact ? (
+          <Icon name="ArrowUpRight" size={12.5} color={theme.colors.foregroundMuted} />
+        ) : null}
+      </View>
+    </Pressable>
+  );
+});
+
+/**
+ * Unified Chief-of-Staff Briefing Card:
+ * Inverts the old broken hierarchy so Bot's synthesized briefing is the focal point
+ * inside a calm elevated card, while the triggering worker event / heartbeat / routine
+ * sits quietly in a clickable 1-line provenance header strip above it.
+ */
+const BriefingCardBlock = memo(function BriefingCardBlock({
+  block,
+  botHostId,
+  isRunning,
+  isTail,
+  theme,
+  typography,
+  t,
+  compact,
+  entityIndex,
+  onOpenWorker,
+  onOpenWorkspace,
+  onOpenFile,
+  onReply,
+}: {
+  block: Extract<ChatFeedBlock, { kind: "briefing" }>;
+  botHostId: string;
+  isRunning: boolean;
+  isTail: boolean;
+  theme: PluginTheme;
+  typography: PaseoTypography;
+  t: TranslateFn;
+  compact: boolean;
+  entityIndex?: MarkdownEntityIndex;
+  onOpenWorker: (hostId: string, agentId: string) => void;
+  onOpenWorkspace?: (hostId: string, workspaceId: string) => void;
+  onOpenFile?: (target: ParsedFileUrlTarget) => void;
+  onReply?: (quote: ReplyQuoteTarget) => void;
+}) {
+  const { sources, wakeBanner, activity, activitySealed, assistantText } = block;
+  const activitySummary = useMemo(() => summarizeActivitySteps(activity), [activity]);
+  const isActivelyWorking =
+    !activitySealed && isTail && (isRunning || activitySummary.hasRunning);
+  const fallbackSnippet =
+    !assistantText && !isActivelyWorking && sources[0]?.summary
+      ? stripMarkdownForPreview(sources[0].summary)
+      : "";
+
+  const bannerLabel =
+    wakeBanner.kind === "sync"
+      ? t("autoSyncBannerLabel")
+      : wakeBanner.kind === "heartbeat"
+        ? t("autoHeartbeatBannerLabel")
+        : wakeBanner.kind === "routine"
+          ? t("autoRoutineBannerLabel")
+          : t("autoWakeBannerLabel");
+  const bannerIcon =
+    wakeBanner.kind === "sync"
+      ? ("RefreshCw" as const)
+      : wakeBanner.kind === "heartbeat"
+        ? ("Activity" as const)
+        : wakeBanner.kind === "routine"
+          ? ("Clock" as const)
+          : ("Bell" as const);
+
+  return (
+    <View
+      testID="pb-msg-turn"
+      style={{
+        alignSelf: "stretch",
+        width: "100%",
+        borderRadius: 16,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        backgroundColor: theme.colors.surface1,
+        overflow: "hidden",
+      }}
+    >
+      {/* Quiet provenance header strip (worker link(s) or heartbeat/routine badge) */}
+      <View
+        style={{
+          paddingHorizontal: 14,
+          paddingVertical: 9,
+          borderBottomWidth: 1,
+          borderBottomColor: theme.colors.border,
+          backgroundColor: theme.colors.surface2,
+          gap: 5,
+        }}
+      >
+        {sources.length > 0 ? (
+          sources.map((src, idx) => (
+            <BriefingSourceRow
+              key={`${src.agentId}-${idx}`}
+              data={src}
+              botHostId={botHostId}
+              theme={theme}
+              t={t}
+              compact={compact}
+              onOpenWorker={onOpenWorker}
+            />
+          ))
+        ) : (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 7 }}>
+            <Icon name={bannerIcon} size={13} color={theme.colors.accent} />
+            <Text
+              numberOfLines={1}
+              style={{
+                color: theme.colors.foreground,
+                fontSize: 12,
+                fontWeight: "600",
+                flexShrink: 0,
+              }}
+            >
+              {bannerLabel}
+            </Text>
+            {wakeBanner.summary ? (
+              <Text
+                numberOfLines={1}
+                ellipsizeMode="tail"
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: 12,
+                  flex: 1,
+                  minWidth: 0,
+                }}
+              >
+                {`· ${wakeBanner.summary}`}
+              </Text>
+            ) : null}
+          </View>
+        )}
+      </View>
+
+      {/* Briefing body — the unmistakable focal point */}
+      <View
+        style={{
+          paddingHorizontal: compact ? 14 : 16,
+          paddingTop: 13,
+          paddingBottom: 11,
           gap: 8,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
-          <View style={{ flexShrink: 0 }}>
-            {data.provider && ProviderIcon ? (
-              <ProviderIcon
-                provider={data.provider.split("/")[0] || data.provider}
-                hostId={targetHostId}
-                size={13.5}
-                color={theme.colors.accent}
-              />
-            ) : (
-              <Icon icon={PASEO_BUTTERFLY_ICON} size={13} color={theme.colors.accent} />
+        {assistantText ? (
+          <MarkdownView
+            text={assistantText}
+            theme={theme}
+            typography={typography}
+            entityIndex={entityIndex}
+            onOpenAgent={onOpenWorker}
+            onOpenWorkspace={onOpenWorkspace}
+            onOpenFile={onOpenFile}
+          />
+        ) : isActivelyWorking && activity.length > 0 ? (
+          <View style={{ alignSelf: "stretch", gap: 6 }}>
+            {activity.map((step, idx) =>
+              step.kind === "reasoning" ? (
+                <PrismReasoningBlock
+                  key={step.key}
+                  text={step.text}
+                  isStreaming={isRunning && isTail && idx === activity.length - 1}
+                  theme={theme}
+                  t={t}
+                />
+              ) : (
+                <NativeToolCallRow key={step.key} item={step} theme={theme} t={t} />
+              ),
             )}
           </View>
+        ) : fallbackSnippet ? (
           <Text
-            numberOfLines={1}
-            ellipsizeMode="tail"
             style={{
               color: theme.colors.foregroundMuted,
-              fontSize: 11.5,
-              flex: 1,
-              minWidth: 0,
+              fontSize: typography.sm,
+              lineHeight: Math.round(typography.sm * 1.5),
             }}
+            numberOfLines={4}
           >
-            {providerLabel ? `${headerBase} · ${providerLabel}` : headerBase}
+            {fallbackSnippet}
           </Text>
-        </View>
-        <View style={{ flexShrink: 0 }}>
-          <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />
-        </View>
-      </View>
-      <Text
-        style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}
-        numberOfLines={2}
-        ellipsizeMode="tail"
-      >
-        {data.taskTitle}
-      </Text>
-      <View style={{ flexDirection: "row", gap: 8 }}>
-        <View
-          style={{
-            flex: 1,
-            minWidth: 0,
-            borderRadius: 8,
-            backgroundColor: theme.colors.surface2,
-            paddingHorizontal: 10,
-            paddingVertical: 6,
-          }}
-        >
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5 }}>
-            {t("workspaceLabel")}
-          </Text>
-          <Text
-            style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}
-            numberOfLines={1}
-            ellipsizeMode="tail"
-          >
-            {data.hostLabel ? `${data.hostLabel} · ${data.workspaceName}` : data.workspaceName}
-          </Text>
-        </View>
-        <View
-          style={{
-            flex: 1,
-            minWidth: 0,
-            borderRadius: 8,
-            backgroundColor: theme.colors.surface2,
-            paddingHorizontal: 10,
-            paddingVertical: 6,
-          }}
-        >
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5 }}>
-            {t("statusLabel")}
-          </Text>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
-            <View
-              style={{
-                width: 7,
-                height: 7,
-                borderRadius: 999,
-                backgroundColor: statusColor,
-                flexShrink: 0,
-              }}
-            />
-            <Text
-              style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500", flex: 1 }}
-              numberOfLines={1}
-              ellipsizeMode="tail"
-            >
-              {formatStatusLabel(liveStatus, t)}
+        ) : isRunning && isTail ? (
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingVertical: 2 }}>
+            <PaseoButterflyIcon size={14} flapping color={theme.colors.accent} />
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
+              {t("thinkingLabel")}
             </Text>
           </View>
-        </View>
+        ) : null}
+
+        {isActivelyWorking && assistantText && activity.length > 0 ? (
+          <NativeActivityGroupBlock
+            items={activity}
+            sealed={false}
+            isRunning={isRunning}
+            isTail={isTail}
+            theme={theme}
+            t={t}
+          />
+        ) : (
+          <MessageQuietFooter
+            activity={activity.length > 0 ? activity : undefined}
+            text={assistantText}
+            theme={theme}
+            t={t}
+            compact={compact}
+            onReply={onReply}
+          />
+        )}
       </View>
-      {cleanSummary ? (
-        <Text
-          style={{
-            color: theme.colors.foregroundMuted,
-            fontSize: 12,
-            lineHeight: 18,
-          }}
-          numberOfLines={3}
-          ellipsizeMode="tail"
-        >
-          {cleanSummary}
-        </Text>
-      ) : null}
-    </Pressable>
+    </View>
   );
 });
 
@@ -968,6 +1349,7 @@ const UserMessageBlock = memo(function UserMessageBlock({
 
 const AssistantMessageBlock = memo(function AssistantMessageBlock({
   text,
+  activity,
   theme,
   typography,
   t,
@@ -979,6 +1361,7 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   onReply,
 }: {
   text: string;
+  activity?: ActivityStepItem[];
   theme: PluginTheme;
   typography: PaseoTypography;
   t: TranslateFn;
@@ -991,7 +1374,7 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
 }) {
   return (
     <View
-      testID="assistant-message"
+      testID="pb-msg-turn"
       style={{
         alignSelf: "stretch",
         width: "100%",
@@ -1026,144 +1409,25 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
           onOpenFile={onOpenFile}
         />
       </View>
-      {onReply && text.trim().length > 0 ? (
-        <View style={{ flexDirection: "row", alignItems: "center" }}>
-          <Pressable
-            onPress={() =>
-              onReply({
-                role: "assistant",
-                preview: text.replace(/\s+/g, " ").trim().slice(0, 140),
-              })
-            }
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              paddingHorizontal: 6,
-              paddingVertical: 2,
-              borderRadius: 6,
-              opacity: pressed ? 1 : 0.45,
-            })}
-          >
-            <Icon name="CornerUpLeft" size={11} color={theme.colors.foregroundMuted} />
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {t("replyAction")}
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
+      <MessageQuietFooter
+        activity={activity}
+        text={text}
+        theme={theme}
+        t={t}
+        compact={compact}
+        onReply={onReply}
+      />
     </View>
   );
 });
 
-type RenderBlock =
-  | { kind: "user"; key: string; text: string }
-  | { kind: "assistant"; key: string; text: string }
-  | { kind: "activity_group"; key: string; items: ActivityStepItem[]; sealed: boolean }
-  | { kind: "dispatch"; key: string; data: DispatchCardData; wakeKind?: "worker" | "sync" };
-
-function groupTimelineEntries(entries: BotChatEntry[]): RenderBlock[] {
-  const blocks: RenderBlock[] = [];
-  let pendingActivity: ActivityStepItem[] = [];
-  let pendingActivityKey = "";
-
-  const flushActivity = (sealed: boolean) => {
-    if (pendingActivity.length > 0) {
-      blocks.push({
-        kind: "activity_group",
-        key: pendingActivityKey,
-        items: pendingActivity,
-        sealed,
-      });
-      pendingActivity = [];
-      pendingActivityKey = "";
-    }
-  };
-
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    const item = entry.item;
-
-    if (item.type === "reasoning") {
-      const text = "text" in item && typeof item.text === "string" ? item.text.trim() : "";
-      if (text) {
-        if (!pendingActivityKey) pendingActivityKey = `ag-${entry.seqStart}`;
-        pendingActivity.push({
-          kind: "reasoning",
-          key: `r-${entry.seqStart}-${i}`,
-          text,
-        });
-      }
-      continue;
-    }
-
-    if (item.type === "tool_call") {
-      const name = "name" in item && typeof item.name === "string" ? item.name : "tool";
-      const status =
-        "status" in item && typeof item.status === "string" ? item.status : "completed";
-      const detail = "detail" in item ? item.detail : undefined;
-      const error = "error" in item ? item.error : undefined;
-      if (!pendingActivityKey) pendingActivityKey = `ag-${entry.seqStart}`;
-      pendingActivity.push({
-        kind: "tool_call",
-        key: `tc-${entry.seqStart}-${i}`,
-        name,
-        status,
-        detail,
-        error,
-      });
-      continue;
-    }
-
-    flushActivity(true);
-
-    if (item.type === "user_message") {
-      const text = "text" in item && typeof item.text === "string" ? item.text : "";
-      if (text.trim()) {
-        const wake = parseSystemWakeBanner(text);
-        if (
-          shouldFoldSystemWakeIntoDispatch(wake) &&
-          blocks.length > 0 &&
-          blocks[blocks.length - 1]!.kind === "dispatch"
-        ) {
-          // Fold redundant worker/sync auto-wake banner into the immediately preceding
-          // DispatchCard(s) so each worker completion renders as a single unified card.
-          for (let j = blocks.length - 1; j >= 0; j--) {
-            const prev = blocks[j]!;
-            if (prev.kind !== "dispatch") break;
-            if (!prev.wakeKind) {
-              prev.wakeKind = wake.kind;
-            }
-          }
-          continue;
-        }
-        blocks.push({ kind: "user", key: `u-${entry.seqStart}`, text });
-      }
-      continue;
-    }
-
-    if (item.type === "assistant_message") {
-      const text = "text" in item && typeof item.text === "string" ? item.text : "";
-      if (text.trim()) {
-        blocks.push({ kind: "assistant", key: `a-${entry.seqStart}`, text });
-      }
-      continue;
-    }
-
-    if (item.type === "plugin" && "kind" in item && item.kind === PERSONAL_BOT_CARD_KIND) {
-      const parsed = DispatchCardDataSchema.safeParse("data" in item ? item.data : null);
-      if (parsed.success) {
-        blocks.push({
-          kind: "dispatch",
-          key: `p-${entry.seqStart}`,
-          data: parsed.data,
-        });
-      }
-    }
-  }
-
-  flushActivity(false);
-  return blocks;
+function groupTimelineEntries(entries: BotChatEntry[]): ChatFeedBlock[] {
+  return buildChatFeedBlocks(
+    entries.map((entry) => ({
+      seqStart: entry.seqStart,
+      item: entry.item as Record<string, unknown>,
+    })),
+  );
 }
 
 /**
@@ -2037,6 +2301,10 @@ export function BotChatView({
     }
   }, [activeBotAgentId, hasMessages]);
 
+  useEffect(() => {
+    ensureWebChatPolishStyles();
+  }, []);
+
   const toast = useToast();
   const [replyQuote, setReplyQuote] = useState<ReplyQuoteTarget | null>(null);
   const [localInsert, setLocalInsert] = useState<ComposerInsertRequest | null>(null);
@@ -2585,12 +2853,33 @@ export function BotChatView({
                 <AssistantMessageBlock
                   key={block.key}
                   text={block.text}
+                  activity={block.activity}
                   theme={theme}
                   typography={typography}
                   t={t}
                   compact={compact}
                   entityIndex={entityIndex}
                   onOpenAgent={onOpenWorker}
+                  onOpenWorkspace={onOpenWorkspace}
+                  onOpenFile={onOpenFile}
+                  onReply={setReplyQuote}
+                />
+              );
+            }
+            if (block.kind === "briefing") {
+              return (
+                <BriefingCardBlock
+                  key={block.key}
+                  block={block}
+                  botHostId={botHostId}
+                  isRunning={isRunning}
+                  isTail={blockIdx === blocks.length - 1}
+                  theme={theme}
+                  typography={typography}
+                  t={t}
+                  compact={compact}
+                  entityIndex={entityIndex}
+                  onOpenWorker={onOpenWorker}
                   onOpenWorkspace={onOpenWorkspace}
                   onOpenFile={onOpenFile}
                   onReply={setReplyQuote}
@@ -2611,10 +2900,9 @@ export function BotChatView({
               );
             }
             return (
-              <LiveDispatchCardBlock
+              <CompactDispatchRow
                 key={block.key}
                 data={block.data}
-                wakeKind={block.wakeKind}
                 botHostId={botHostId}
                 theme={theme}
                 t={t}

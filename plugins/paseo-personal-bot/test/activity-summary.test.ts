@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  buildChatFeedBlocks,
   extractToolInlinePreview,
   formatActivitySummaryLabel,
   summarizeActivitySteps,
   type ActivityStepItem,
 } from "../shared/activity-summary";
+import { PERSONAL_BOT_CARD_KIND } from "../shared/contracts";
 
 describe("Native Paseo activity grouping & summary formatting", () => {
   it("classifies edits, commands, reads, searches, and other tools and formats zh/en labels", () => {
@@ -88,5 +90,56 @@ describe("Native Paseo activity grouping & summary formatting", () => {
       }),
       "Check Phase 5 progress",
     );
+  });
+
+  it("folds User Q&A tools into the assistant reply and merges Worker Auto-Report turns into one unified BriefingCard", () => {
+    const blocks = buildChatFeedBlocks([
+      { seqStart: 1, item: { type: "user_message", text: "更新一下 iWiki 文档" } },
+      { seqStart: 2, item: { type: "tool_call", name: "personal_bot_message_worker", status: "completed" } },
+      { seqStart: 3, item: { type: "tool_call", name: "personal_bot_projects_update", status: "completed" } },
+      { seqStart: 4, item: { type: "assistant_message", text: "已派发 story-00 更新 iWiki。" } },
+      {
+        seqStart: 5,
+        item: {
+          type: "plugin",
+          kind: PERSONAL_BOT_CARD_KIND,
+          data: {
+            taskTitle: "修复本地流程整集单分场(Story 00)问题",
+            hostId: "srv_dev",
+            hostLabel: "VM-8-247-tencentos",
+            workspaceId: "wks_1",
+            workspaceName: "story-00",
+            agentId: "agt_1",
+            status: "completed",
+            summary: "旧摘要",
+            provider: "pi/gemini-4-neon",
+          },
+        },
+      },
+      {
+        seqStart: 6,
+        item: {
+          type: "user_message",
+          text: "[Worker Event · Auto-Report] [COMPLETED] 修复本地流程整集单分场(Story 00)问题\n- detail",
+        },
+      },
+      { seqStart: 7, item: { type: "tool_call", name: "personal_bot_projects_update", status: "completed" } },
+      { seqStart: 8, item: { type: "assistant_message", text: "已更新并回读核验 iWiki v4 -> v5。" } },
+    ]);
+
+    assert.equal(blocks.length, 3);
+    assert.equal(blocks[0]!.kind, "user");
+    assert.equal(blocks[1]!.kind, "assistant");
+    if (blocks[1]!.kind === "assistant") {
+      assert.equal(blocks[1]!.activity?.length, 2);
+    }
+    assert.equal(blocks[2]!.kind, "briefing");
+    if (blocks[2]!.kind === "briefing") {
+      assert.equal(blocks[2]!.sources.length, 1);
+      assert.equal(blocks[2]!.sources[0]!.workspaceName, "story-00");
+      assert.equal(blocks[2]!.activity.length, 1);
+      assert.equal(blocks[2]!.activitySealed, true);
+      assert.match(blocks[2]!.assistantText, /v4 -> v5/);
+    }
   });
 });

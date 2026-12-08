@@ -6,6 +6,17 @@
  *   summary row ("Edited 1 file, ran 1 command, and used 1 other tool").
  */
 
+import {
+  type DispatchCardData,
+  DispatchCardDataSchema,
+  PERSONAL_BOT_CARD_KIND,
+} from "./contracts";
+import {
+  type ParsedSystemWakeBanner,
+  parseSystemWakeBanner,
+  shouldFoldSystemWakeIntoDispatch,
+} from "./markdown-parser";
+
 export interface ActivityToolCallItem {
   kind: "tool_call";
   key: string;
@@ -326,4 +337,176 @@ export function extractToolDetailText(detail: unknown, error: unknown): string {
     }
   }
   return sections.join("\n\n").trim();
+}
+
+export type ChatFeedBlock =
+  | { kind: "user"; key: string; text: string }
+  | { kind: "assistant"; key: string; text: string; activity?: ActivityStepItem[] }
+  | { kind: "activity_group"; key: string; items: ActivityStepItem[]; sealed: boolean }
+  | { kind: "dispatch"; key: string; data: DispatchCardData }
+  | {
+      kind: "briefing";
+      key: string;
+      sources: DispatchCardData[];
+      wakeBanner: ParsedSystemWakeBanner;
+      activity: ActivityStepItem[];
+      activitySealed: boolean;
+      assistantText: string;
+    };
+
+export interface TimelineEntryLike {
+  seqStart: number;
+  item: Record<string, unknown>;
+}
+
+/**
+ * Groups raw timeline entries into a calm Chief-of-Staff feed:
+ * - User Q&A turns attach their completed tool/thinking steps directly onto the
+ *   assistant reply (so they stay tucked in the reply's quiet hover footer).
+ * - Automated wakes (Worker Auto-Report, Session Sync, Heartbeat, Routine) fold
+ *   preceding DispatchCard(s) + wake prompt + tool steps + Bot's Elevator Brief
+ *   into ONE unified BriefingCard where Bot's conclusion is the visual star.
+ */
+export function buildChatFeedBlocks(
+  entries: readonly TimelineEntryLike[],
+): ChatFeedBlock[] {
+  const blocks: ChatFeedBlock[] = [];
+  let pendingActivity: ActivityStepItem[] = [];
+  let pendingActivityKey = "";
+  let activeBriefing: Extract<ChatFeedBlock, { kind: "briefing" }> | null = null;
+
+  const flushPendingActivity = (sealed: boolean) => {
+    if (pendingActivity.length === 0) return;
+    if (activeBriefing) {
+      activeBriefing.activity.push(...pendingActivity);
+      if (sealed) activeBriefing.activitySealed = true;
+    } else {
+      blocks.push({
+        kind: "activity_group",
+        key: pendingActivityKey,
+        items: pendingActivity,
+        sealed,
+      });
+    }
+    pendingActivity = [];
+    pendingActivityKey = "";
+  };
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
+    const item = entry.item;
+    const type = typeof item.type === "string" ? item.type : "";
+
+    if (type === "reasoning") {
+      const text = typeof item.text === "string" ? item.text.trim() : "";
+      if (text) {
+        if (!pendingActivityKey) pendingActivityKey = `ag-${entry.seqStart}`;
+        pendingActivity.push({
+          kind: "reasoning",
+          key: `r-${entry.seqStart}-${i}`,
+          text,
+        });
+      }
+      continue;
+    }
+
+    if (type === "tool_call") {
+      const name = typeof item.name === "string" ? item.name : "tool";
+      const status = typeof item.status === "string" ? item.status : "completed";
+      if (!pendingActivityKey) pendingActivityKey = `ag-${entry.seqStart}`;
+      pendingActivity.push({
+        kind: "tool_call",
+        key: `tc-${entry.seqStart}-${i}`,
+        name,
+        status,
+        detail: item.detail,
+        error: item.error,
+      });
+      continue;
+    }
+
+    if (type === "user_message") {
+      const text = typeof item.text === "string" ? item.text : "";
+      if (!text.trim()) continue;
+      flushPendingActivity(true);
+      if (activeBriefing) {
+        activeBriefing.activitySealed = true;
+        activeBriefing = null;
+      }
+
+      const wake = parseSystemWakeBanner(text);
+      if (wake) {
+        const sources: DispatchCardData[] = [];
+        if (shouldFoldSystemWakeIntoDispatch(wake)) {
+          while (blocks.length > 0 && blocks[blocks.length - 1]!.kind === "dispatch") {
+            const popped = blocks.pop() as Extract<ChatFeedBlock, { kind: "dispatch" }>;
+            sources.unshift(popped.data);
+          }
+        }
+        const briefing: Extract<ChatFeedBlock, { kind: "briefing" }> = {
+          kind: "briefing",
+          key: `b-${entry.seqStart}`,
+          sources,
+          wakeBanner: wake,
+          activity: [],
+          activitySealed: false,
+          assistantText: "",
+        };
+        blocks.push(briefing);
+        activeBriefing = briefing;
+      } else {
+        blocks.push({ kind: "user", key: `u-${entry.seqStart}`, text });
+      }
+      continue;
+    }
+
+    if (type === "assistant_message") {
+      const text = typeof item.text === "string" ? item.text : "";
+      if (!text.trim()) continue;
+      if (activeBriefing) {
+        if (pendingActivity.length > 0) {
+          activeBriefing.activity.push(...pendingActivity);
+          pendingActivity = [];
+          pendingActivityKey = "";
+        }
+        activeBriefing.activitySealed = true;
+        activeBriefing.assistantText = activeBriefing.assistantText
+          ? `${activeBriefing.assistantText}\n\n${text}`
+          : text;
+      } else {
+        const attached = pendingActivity.length > 0 ? pendingActivity : undefined;
+        pendingActivity = [];
+        pendingActivityKey = "";
+        blocks.push({
+          kind: "assistant",
+          key: `a-${entry.seqStart}`,
+          text,
+          activity: attached,
+        });
+      }
+      continue;
+    }
+
+    if (type === "plugin" && item.kind === PERSONAL_BOT_CARD_KIND) {
+      flushPendingActivity(true);
+      if (activeBriefing) {
+        activeBriefing.activitySealed = true;
+        activeBriefing = null;
+      }
+      const parsed = DispatchCardDataSchema.safeParse(item.data ?? null);
+      if (parsed.success) {
+        blocks.push({
+          kind: "dispatch",
+          key: `p-${entry.seqStart}`,
+          data: parsed.data,
+        });
+      }
+    }
+  }
+
+  flushPendingActivity(false);
+  if (activeBriefing && activeBriefing.assistantText && pendingActivity.length === 0) {
+    activeBriefing.activitySealed = true;
+  }
+  return blocks;
 }

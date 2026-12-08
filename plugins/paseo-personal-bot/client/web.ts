@@ -167,6 +167,40 @@ export function subscribeWebImeComposition(callbacks: {
 }
 
 const BUTTERFLY_STYLE_ID = "paseo-personal-bot-butterfly-style";
+const CHAT_POLISH_STYLE_ID = "paseo-personal-bot-chat-polish-style";
+
+/**
+ * Injects desktop hover-reveal CSS for quiet message footers (tool summary + reply)
+ * so resting chat turns stay completely free of bottom-left micro-text clutter,
+ * while touch devices (@media hover: none) keep actions directly accessible.
+ */
+export function ensureWebChatPolishStyles(): void {
+  if (Platform.OS !== "web") return;
+  const doc = (globalThis as {
+    document?: {
+      getElementById?: (id: string) => unknown;
+      createElement?: (tag: string) => { id: string; textContent: string };
+      head?: { appendChild?: (node: unknown) => void };
+    };
+  }).document;
+  if (!doc?.createElement || !doc?.head?.appendChild) return;
+  if (doc.getElementById?.(CHAT_POLISH_STYLE_ID)) return;
+  const style = doc.createElement("style");
+  style.id = CHAT_POLISH_STYLE_ID;
+  style.textContent = `
+@media (hover: hover) {
+  [data-testid="pb-msg-turn"] [data-testid="pb-msg-actions"] {
+    opacity: 0;
+    transition: opacity 140ms ease;
+  }
+  [data-testid="pb-msg-turn"]:hover [data-testid="pb-msg-actions"],
+  [data-testid="pb-msg-turn"]:focus-within [data-testid="pb-msg-actions"] {
+    opacity: 1;
+  }
+}
+`;
+  doc.head.appendChild(style);
+}
 
 /**
  * Ensures the GPU-composited Paseo butterfly wing-flutter keyframes exist on Web
