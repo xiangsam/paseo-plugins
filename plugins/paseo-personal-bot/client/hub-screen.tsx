@@ -1200,7 +1200,17 @@ export function PersonalBotHubScreen({
           }}
         >
           <View style={{ width: "100%", maxWidth: typography.contentMaxWidth }}>
-            <MemoryTab theme={theme} />
+            <MemoryTab
+              theme={theme}
+              activeBotAgentId={activeBotAgentId}
+              onTidyStarted={(agentId) => {
+                selectedBotCache.set(host.id, agentId);
+                setSelectedBotAgentId(agentId);
+                setTab("chat");
+                void loadHub();
+                void chat.refresh();
+              }}
+            />
           </View>
         </ScrollView>
       ) : null}

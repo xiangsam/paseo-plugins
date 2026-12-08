@@ -31,6 +31,7 @@
     "server/host-bridge.ts",
     "server/memory-store.ts",
     "server/file-preview.ts",
+    "server/routine-scheduler.ts",
     "server/bot-manager.ts",
     "server/bot-tools.ts",
     "server/worker-monitor.ts",

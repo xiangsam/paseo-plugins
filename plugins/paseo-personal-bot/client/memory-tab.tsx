@@ -6,7 +6,7 @@ import {
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
-import { getMemoryRpc, saveMemoryRpc, undoMemoryRpc } from "../shared/contracts";
+import { getMemoryRpc, runRoutineNowRpc, saveMemoryRpc, undoMemoryRpc } from "../shared/contracts";
 import { MarkdownView } from "./markdown";
 import { messages } from "./translations";
 
@@ -20,14 +20,18 @@ const MONO_FONT = Platform.select({
 
 interface MemoryTabProps {
   theme: PluginTheme;
+  activeBotAgentId?: string | null;
+  onTidyStarted?: (agentId: string) => void;
 }
 
-export function MemoryTab({ theme }: MemoryTabProps) {
+export function MemoryTab({ theme, activeBotAgentId, onTidyStarted }: MemoryTabProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const fetchMemory = useRpc(getMemoryRpc);
   const saveMemory = useRpc(saveMemoryRpc);
   const undoMemory = useRpc(undoMemoryRpc);
+  const runRoutineNow = useRpc(runRoutineNowRpc);
+  const [tidying, setTidying] = useState(false);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -108,6 +112,28 @@ export function MemoryTab({ theme }: MemoryTabProps) {
     }
   }, [t, toast, undoMemory]);
 
+  const handleTidyNow = useCallback(async () => {
+    setTidying(true);
+    try {
+      const res = await runRoutineNow({
+        id: "builtin-memory-upkeep",
+        ...(activeBotAgentId ? { agentId: activeBotAgentId } : {}),
+      });
+      if (!res.ok) {
+        toast.error(res.error ?? "Failed to start memory tidy");
+        return;
+      }
+      toast.show(t("memoryTidyStartedToast"), { variant: "success" });
+      if (res.agentId && onTidyStarted) {
+        onTidyStarted(res.agentId);
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      setTidying(false);
+    }
+  }, [activeBotAgentId, onTidyStarted, runRoutineNow, t, toast]);
+
   const inputWebReset =
     Platform.OS === "web"
       ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as Record<string, unknown>)
@@ -181,6 +207,27 @@ export function MemoryTab({ theme }: MemoryTabProps) {
             </>
           ) : (
             <>
+              <Pressable
+                disabled={loading || saving || tidying}
+                onPress={() => void handleTidyNow()}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+                  opacity: tidying ? 0.6 : 1,
+                })}
+              >
+                <Icon name="Sparkles" size={12.5} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>
+                  {t("memoryTidyAction")}
+                </Text>
+              </Pressable>
               {undoCount > 0 ? (
                 <Pressable
                   disabled={loading || saving}
