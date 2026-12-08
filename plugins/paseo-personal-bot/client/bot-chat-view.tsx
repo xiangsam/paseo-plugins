@@ -2345,7 +2345,7 @@ export function BotChatView({
         style={{ flex: 1 }}
         contentContainerStyle={{
           paddingHorizontal: compact ? 14 : 28,
-          paddingTop: 18,
+          paddingTop: compact ? 54 : 18,
           paddingBottom: 24,
           alignItems: "center",
         }}
