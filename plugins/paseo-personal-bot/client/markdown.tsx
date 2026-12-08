@@ -6,6 +6,12 @@ import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
 import { Fragment, memo, useMemo, type ReactNode } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
+  fileUrlToDisplayPath,
+  parseMarkdownBlocks,
+  parseMarkdownInline,
+  type MarkdownInlineNode,
+} from "../shared/markdown-parser";
+import {
   resolvePaseoTypography,
   type PaseoTypography,
   usePaseoTypography,
@@ -13,172 +19,22 @@ import {
 
 type PluginTheme = PluginScreenProps["theme"];
 
-type Block =
-  | { type: "heading"; level: number; text: string }
-  | { type: "code"; lang: string; content: string }
-  | { type: "hr" }
-  | { type: "quote"; lines: string[] }
-  | { type: "list"; ordered: boolean; items: string[] }
-  | { type: "table"; headers: string[]; rows: string[][] }
-  | { type: "paragraph"; text: string };
-
-
-
-function splitTableRow(line: string): string[] {
-  return line
-    .trim()
-    .replace(/^\|/, "")
-    .replace(/\|$/, "")
-    .split("|")
-    .map((c) => c.trim());
-}
-
-function isTableSeparator(line: string): boolean {
-  return /^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(line.trim());
-}
-
-function parseBlocks(raw: string): Block[] {
-  const lines = raw.replace(/\r\n/g, "\n").split("\n");
-  const blocks: Block[] = [];
-  let i = 0;
-
-  while (i < lines.length) {
-    const line = lines[i] ?? "";
-    const trimmed = line.trim();
-
-    if (!trimmed) {
-      i++;
-      continue;
-    }
-
-    // Fenced code block
-    const fence = trimmed.match(/^(`{3,}|~{3,})\s*([\w.+-]*)/);
-    if (fence) {
-      const marker = fence[1]!;
-      const lang = fence[2] ?? "";
-      const buf: string[] = [];
-      i++;
-      while (i < lines.length && !(lines[i] ?? "").trim().startsWith(marker)) {
-        buf.push(lines[i] ?? "");
-        i++;
-      }
-      if (i < lines.length) i++;
-      blocks.push({ type: "code", lang, content: buf.join("\n") });
-      continue;
-    }
-
-    // Horizontal rule
-    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
-      blocks.push({ type: "hr" });
-      i++;
-      continue;
-    }
-
-    // Heading
-    const heading = trimmed.match(/^(#{1,4})\s+(.+)$/);
-    if (heading) {
-      blocks.push({ type: "heading", level: heading[1]!.length, text: heading[2]! });
-      i++;
-      continue;
-    }
-
-    // Table
-    if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1] ?? "")) {
-      const headers = splitTableRow(trimmed);
-      i += 2;
-      const rows: string[][] = [];
-      while (i < lines.length && (lines[i] ?? "").trim().includes("|")) {
-        rows.push(splitTableRow(lines[i]!));
-        i++;
-      }
-      blocks.push({ type: "table", headers, rows });
-      continue;
-    }
-
-    // Blockquote
-    if (trimmed.startsWith(">")) {
-      const qLines: string[] = [];
-      while (i < lines.length && (lines[i] ?? "").trim().startsWith(">")) {
-        qLines.push((lines[i] ?? "").trim().replace(/^>\s?/, ""));
-        i++;
-      }
-      blocks.push({ type: "quote", lines: qLines });
-      continue;
-    }
-
-    // Unordered list
-    if (/^[-*+]\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i] ?? "")) {
-        items.push((lines[i] ?? "").replace(/^\s*[-*+]\s+/, ""));
-        i++;
-      }
-      blocks.push({ type: "list", ordered: false, items });
-      continue;
-    }
-
-    // Ordered list
-    if (/^\d+\.\s+/.test(trimmed)) {
-      const items: string[] = [];
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i] ?? "")) {
-        items.push((lines[i] ?? "").replace(/^\s*\d+\.\s+/, ""));
-        i++;
-      }
-      blocks.push({ type: "list", ordered: true, items });
-      continue;
-    }
-
-    // Paragraph (coalesce contiguous plain lines)
-    const pLines: string[] = [];
-    while (i < lines.length) {
-      const cur = (lines[i] ?? "").trim();
-      if (
-        !cur ||
-        /^(`{3,}|~{3,})/.test(cur) ||
-        /^#{1,4}\s+/.test(cur) ||
-        /^(-{3,}|\*{3,}|_{3,})$/.test(cur) ||
-        cur.startsWith(">") ||
-        /^[-*+]\s+/.test(cur) ||
-        /^\d+\.\s+/.test(cur)
-      ) {
-        break;
-      }
-      pLines.push(lines[i]!);
-      i++;
-    }
-    blocks.push({ type: "paragraph", text: pLines.join("\n") });
-  }
-
-  return blocks;
-}
-
-const INLINE_PATTERN =
-  /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|~~[^~\n]+~~|\*[^*\n]+\*|\[[^\]\n]+\]\(https?:\/\/[^)\s]+\))/g;
-
-function renderInline(
-  text: string,
+function renderInlineNodes(
+  nodes: readonly MarkdownInlineNode[],
   theme: PluginTheme,
   typo: PaseoTypography,
   keyPrefix: string,
+  onPressFileLink: (fileUrl: string) => void,
 ): ReactNode[] {
-  const parts: ReactNode[] = [];
-  let lastIndex = 0;
-  let idx = 0;
-
-  for (const match of text.matchAll(INLINE_PATTERN)) {
-    const start = match.index ?? 0;
-    if (start > lastIndex) {
-      parts.push(
-        <Fragment key={`${keyPrefix}-t-${idx++}`}>
-          {text.slice(lastIndex, start)}
-        </Fragment>,
-      );
+  return nodes.map((node, idx) => {
+    const key = `${keyPrefix}-${idx}`;
+    if (node.type === "text") {
+      return <Fragment key={key}>{node.text}</Fragment>;
     }
-    const token = match[0]!;
-    if (token.startsWith("`") && token.endsWith("`")) {
-      parts.push(
+    if (node.type === "code") {
+      return (
         <Text
-          key={`${keyPrefix}-c-${idx++}`}
+          key={key}
           style={{
             fontFamily: typo.monoFontFamily,
             fontSize: typo.code,
@@ -188,69 +44,67 @@ function renderInline(
             borderRadius: 4,
           }}
         >
-          {token.slice(1, -1)}
-        </Text>,
+          {node.text}
+        </Text>
       );
-    } else if (
-      (token.startsWith("**") && token.endsWith("**")) ||
-      (token.startsWith("__") && token.endsWith("__"))
-    ) {
-      parts.push(
+    }
+    if (node.type === "bold") {
+      return (
         <Text
-          key={`${keyPrefix}-b-${idx++}`}
+          key={key}
           style={{ fontWeight: "700", color: theme.colors.foreground }}
         >
-          {token.slice(2, -2)}
-        </Text>,
+          {renderInlineNodes(node.children, theme, typo, key, onPressFileLink)}
+        </Text>
       );
-    } else if (token.startsWith("~~") && token.endsWith("~~")) {
-      parts.push(
+    }
+    if (node.type === "strike") {
+      return (
         <Text
-          key={`${keyPrefix}-s-${idx++}`}
+          key={key}
           style={{
             textDecorationLine: "line-through",
             color: theme.colors.foregroundMuted,
           }}
         >
-          {token.slice(2, -2)}
-        </Text>,
+          {renderInlineNodes(node.children, theme, typo, key, onPressFileLink)}
+        </Text>
       );
-    } else if (token.startsWith("*") && token.endsWith("*")) {
-      parts.push(
-        <Text key={`${keyPrefix}-i-${idx++}`} style={{ fontStyle: "italic" }}>
-          {token.slice(1, -1)}
-        </Text>,
-      );
-    } else if (token.startsWith("[")) {
-      const linkMatch = token.match(/^\[([^\]]+)\]\((https?:\/\/[^)]+)\)$/);
-      if (linkMatch) {
-        const [, label, url] = linkMatch;
-        parts.push(
-          <Text
-            key={`${keyPrefix}-l-${idx++}`}
-            onPress={() => void openExternalUrl(url!)}
-            style={{
-              color: theme.colors.accent,
-              textDecorationLine: "underline",
-            }}
-          >
-            {label}
-          </Text>,
-        );
-      } else {
-        parts.push(<Fragment key={`${keyPrefix}-r-${idx++}`}>{token}</Fragment>);
-      }
-    } else {
-      parts.push(<Fragment key={`${keyPrefix}-r-${idx++}`}>{token}</Fragment>);
     }
-    lastIndex = start + token.length;
-  }
+    if (node.type === "italic") {
+      return (
+        <Text key={key} style={{ fontStyle: "italic" }}>
+          {renderInlineNodes(node.children, theme, typo, key, onPressFileLink)}
+        </Text>
+      );
+    }
+    // Link (http/https/mailto/paseo or file://)
+    return (
+      <Text
+        key={key}
+        onPress={() => {
+          if (node.isFile) {
+            onPressFileLink(node.url);
+          } else {
+            void openExternalUrl(node.url);
+          }
+        }}
+        style={{
+          color: theme.colors.accent,
+          textDecorationLine: "underline",
+          ...(node.isFile ? { fontFamily: typo.monoFontFamily, fontSize: typo.code } : {}),
+        }}
+      >
+        {renderInlineNodes(node.children, theme, typo, key, onPressFileLink)}
+      </Text>
+    );
+  });
+}
 
-  if (lastIndex < text.length) {
-    parts.push(<Fragment key={`${keyPrefix}-e-${idx++}`}>{text.slice(lastIndex)}</Fragment>);
-  }
-
-  return parts;
+function bulletForDepth(depth: number): string {
+  if (depth <= 0) return "•";
+  if (depth === 1) return "◦";
+  return "–";
 }
 
 export const MarkdownView = memo(function MarkdownView({
@@ -265,11 +119,27 @@ export const MarkdownView = memo(function MarkdownView({
   const toast = useToast();
   const defaultTypo = usePaseoTypography(false);
   const typo = explicitTypography ?? defaultTypo ?? resolvePaseoTypography(false);
-  const blocks = useMemo(() => parseBlocks(text), [text]);
+  const blocks = useMemo(() => parseMarkdownBlocks(text), [text]);
   const uiFont = typo.uiFontFamily ? { fontFamily: typo.uiFontFamily } : undefined;
 
+  const handlePressFileLink = (fileUrl: string) => {
+    const cleanPath = fileUrlToDisplayPath(fileUrl);
+    void copyText(cleanPath);
+    const shortName = cleanPath.split("/").pop() || cleanPath;
+    toast.show(`Copied ${shortName}`, { variant: "success" });
+  };
+
+  const renderInline = (inlineText: string, keyPrefix: string) =>
+    renderInlineNodes(
+      parseMarkdownInline(inlineText),
+      theme,
+      typo,
+      keyPrefix,
+      handlePressFileLink,
+    );
+
   return (
-    <View style={{ gap: 10, width: "100%" }}>
+    <View style={{ gap: 11, width: "100%" }}>
       {blocks.map((block, bi) => {
         if (block.type === "heading") {
           const size = typo.headingSize(block.level);
@@ -281,18 +151,18 @@ export const MarkdownView = memo(function MarkdownView({
               style={[
                 {
                   color:
-                    block.level === 6
+                    block.level >= 5
                       ? theme.colors.foregroundMuted
                       : theme.colors.foreground,
                   fontSize: size,
                   fontWeight: "700",
                   lineHeight,
-                  marginTop: bi > 0 ? 6 : 0,
+                  marginTop: bi > 0 ? 8 : 0,
                 },
                 uiFont,
               ]}
             >
-              {renderInline(block.text, theme, typo, `h-${bi}`)}
+              {renderInline(block.text, `h-${bi}`)}
             </Text>
           );
         }
@@ -321,7 +191,7 @@ export const MarkdownView = memo(function MarkdownView({
                 borderRadius: 10,
                 borderWidth: 1,
                 borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface0,
+                backgroundColor: theme.colors.surface1,
                 overflow: "hidden",
               }}
             >
@@ -397,7 +267,7 @@ export const MarkdownView = memo(function MarkdownView({
                     uiFont,
                   ]}
                 >
-                  {renderInline(line, theme, typo, `q-${bi}-${qi}`)}
+                  {renderInline(line, `q-${bi}-${qi}`)}
                 </Text>
               ))}
             </View>
@@ -406,41 +276,55 @@ export const MarkdownView = memo(function MarkdownView({
 
         if (block.type === "list") {
           return (
-            <View key={`l-${bi}`} style={{ gap: 4, paddingLeft: 4 }}>
-              {block.items.map((item, li) => (
-                <View
-                  key={`li-${li}`}
-                  style={{ flexDirection: "row", alignItems: "flex-start", gap: 7 }}
-                >
-                  <Text
-                    style={[
-                      {
-                        color: theme.colors.foregroundMuted,
-                        fontSize: typo.content,
-                        lineHeight: typo.contentLineHeight,
-                        minWidth: block.ordered ? 20 : 12,
-                      },
-                      uiFont,
-                    ]}
+            <View key={`l-${bi}`} style={{ gap: 5, paddingLeft: 2 }}>
+              {block.items.map((item, li) => {
+                const indentPx = item.depth === 0 ? 0 : 18 + (item.depth - 1) * 16;
+                const topGap = li > 0 && item.depth === 0 ? 4 : 0;
+                return (
+                  <View
+                    key={`li-${li}`}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "flex-start",
+                      gap: 8,
+                      paddingLeft: indentPx,
+                      marginTop: topGap,
+                    }}
                   >
-                    {block.ordered ? `${li + 1}.` : "•"}
-                  </Text>
-                  <Text
-                    selectable
-                    style={[
-                      {
-                        flex: 1,
-                        color: theme.colors.foreground,
-                        fontSize: typo.content,
-                        lineHeight: typo.contentLineHeight,
-                      },
-                      uiFont,
-                    ]}
-                  >
-                    {renderInline(item, theme, typo, `l-${bi}-${li}`)}
-                  </Text>
-                </View>
-              ))}
+                    <Text
+                      style={[
+                        {
+                          color:
+                            item.depth === 0
+                              ? theme.colors.foregroundMuted
+                              : theme.colors.foregroundMuted,
+                          opacity: item.depth === 0 ? 0.9 : 0.72,
+                          fontSize: typo.content,
+                          lineHeight: typo.contentLineHeight,
+                          minWidth: item.ordered ? 20 : 12,
+                        },
+                        uiFont,
+                      ]}
+                    >
+                      {item.ordered ? item.marker : bulletForDepth(item.depth)}
+                    </Text>
+                    <Text
+                      selectable
+                      style={[
+                        {
+                          flex: 1,
+                          color: theme.colors.foreground,
+                          fontSize: typo.content,
+                          lineHeight: typo.contentLineHeight,
+                        },
+                        uiFont,
+                      ]}
+                    >
+                      {renderInline(item.text, `l-${bi}-${li}`)}
+                    </Text>
+                  </View>
+                );
+              })}
             </View>
           );
         }
@@ -462,8 +346,8 @@ export const MarkdownView = memo(function MarkdownView({
                   backgroundColor: theme.colors.surface2,
                   borderBottomWidth: 1,
                   borderBottomColor: theme.colors.border,
-                  paddingHorizontal: 8,
-                  paddingVertical: 6,
+                  paddingHorizontal: 10,
+                  paddingVertical: 7,
                   gap: 8,
                 }}
               >
@@ -481,7 +365,7 @@ export const MarkdownView = memo(function MarkdownView({
                       uiFont,
                     ]}
                   >
-                    {renderInline(h, theme, typo, `th-${bi}-${hi}`)}
+                    {renderInline(h, `th-${bi}-${hi}`)}
                   </Text>
                 ))}
               </View>
@@ -511,7 +395,7 @@ export const MarkdownView = memo(function MarkdownView({
                         uiFont,
                       ]}
                     >
-                      {renderInline(row[ci] ?? "", theme, typo, `td-${bi}-${ri}-${ci}`)}
+                      {renderInline(row[ci] ?? "", `td-${bi}-${ri}-${ci}`)}
                     </Text>
                   ))}
                 </View>
@@ -533,7 +417,7 @@ export const MarkdownView = memo(function MarkdownView({
               uiFont,
             ]}
           >
-            {renderInline(block.text, theme, typo, `p-${bi}`)}
+            {renderInline(block.text, `p-${bi}`)}
           </Text>
         );
       })}

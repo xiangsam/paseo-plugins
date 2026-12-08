@@ -75,18 +75,18 @@ export function buildWorkerWakePrompt(
     );
   } else if (applyRigor) {
     instructions.push(
-      "1. Give a tight, high-signal report (omit any item that has nothing meaningful to say — never write filler):",
-      "   - **Outcome & Evidence**: what was actually verified (commands/tests/output), plus 1 short note on what remains unverified if anything matters.",
-      "   - **Assumptions / Tradeoffs**: only list non-obvious decisions or defaults the worker chose on the user's behalf.",
-      "   - **Worth a quick glance**: 1 specific spot or failure mode if this change carries real risk.",
+      "1. Give a crisp, scannable report in the user's language (NEVER paste English boilerplate labels like 'Outcome & Evidence' or 'Worth a quick glance' into a Chinese reply; omit any section with nothing meaningful):",
+      "   - Start with a 1-line bottom-line conclusion naming host + workspace.",
+      "   - Use clean short `####` subheadings and flat 1-level bullets (or a compact Markdown table when comparing 2+ items/metrics) instead of deeply nested bullet walls; keep file references concise (use `[filename](file:///...)` or plain filename rather than dumping raw multi-line paths).",
+      "   - Cover only what matters: verified results & key metrics (plus any unverified gap), non-obvious assumptions/tradeoffs (skip if none), and real risks/blockers worth a quick glance.",
     );
     if (senseGuard === "strict" && risk === "high") {
       instructions.push(
-        "   - **Quick sanity check**: add 1–2 short questions so the user can confirm they stand behind the key decision before shipping.",
+        "   - End with 1–2 short confirmation questions so the user can sign off on the key decision before shipping.",
       );
     }
   } else {
-    instructions.push("1. Report the outcome concisely in 1–3 lines of clean Markdown.");
+    instructions.push("1. Report the outcome concisely in 1–3 lines of clean Markdown in the user's language.");
   }
 
   instructions.push(

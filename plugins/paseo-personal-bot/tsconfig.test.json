@@ -26,6 +26,7 @@
     "shared/contracts.ts",
     "shared/worker-mode.ts",
     "shared/question-form.ts",
+    "shared/markdown-parser.ts",
     "server/commander-wake.ts",
     "server/host-bridge.ts",
     "server/memory-store.ts",

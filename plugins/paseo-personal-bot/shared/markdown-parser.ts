@@ -1,0 +1,274 @@
+export interface MarkdownListItem {
+  depth: number;
+  ordered: boolean;
+  marker: string;
+  text: string;
+}
+
+export type MarkdownBlock =
+  | { type: "heading"; level: number; text: string }
+  | { type: "code"; lang: string; content: string }
+  | { type: "hr" }
+  | { type: "quote"; lines: string[] }
+  | { type: "list"; items: MarkdownListItem[] }
+  | { type: "table"; headers: string[]; rows: string[][] }
+  | { type: "paragraph"; text: string };
+
+export type MarkdownInlineNode =
+  | { type: "text"; text: string }
+  | { type: "code"; text: string }
+  | { type: "bold"; children: MarkdownInlineNode[] }
+  | { type: "italic"; children: MarkdownInlineNode[] }
+  | { type: "strike"; children: MarkdownInlineNode[] }
+  | { type: "link"; url: string; isFile: boolean; children: MarkdownInlineNode[] };
+
+function splitTableRow(line: string): string[] {
+  return line
+    .trim()
+    .replace(/^\|/, "")
+    .replace(/\|$/, "")
+    .split("|")
+    .map((c) => c.trim());
+}
+
+function isTableSeparator(line: string): boolean {
+  return /^\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?$/.test(line.trim());
+}
+
+function measureIndent(line: string): number {
+  let width = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === " ") width += 1;
+    else if (ch === "\t") width += 2;
+    else break;
+  }
+  return width;
+}
+
+const LIST_ITEM_RE = /^([ \t]*)(?:([-*+])|(\d+)\.)\s+(.*)$/;
+
+export function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
+  const lines = raw.replace(/\r\n/g, "\n").split("\n");
+  const blocks: MarkdownBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const line = lines[i] ?? "";
+    const trimmed = line.trim();
+
+    if (!trimmed) {
+      i++;
+      continue;
+    }
+
+    // Fenced code block
+    const fence = trimmed.match(/^(`{3,}|~{3,})\s*([\w.+-]*)/);
+    if (fence) {
+      const marker = fence[1]!;
+      const lang = fence[2] ?? "";
+      const buf: string[] = [];
+      i++;
+      while (i < lines.length && !(lines[i] ?? "").trim().startsWith(marker)) {
+        buf.push(lines[i] ?? "");
+        i++;
+      }
+      if (i < lines.length) i++;
+      blocks.push({ type: "code", lang, content: buf.join("\n") });
+      continue;
+    }
+
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      blocks.push({ type: "hr" });
+      i++;
+      continue;
+    }
+
+    // Heading (# through ######)
+    const heading = trimmed.match(/^(#{1,6})\s+(.+)$/);
+    if (heading) {
+      blocks.push({ type: "heading", level: heading[1]!.length, text: heading[2]! });
+      i++;
+      continue;
+    }
+
+    // Table
+    if (trimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1] ?? "")) {
+      const headers = splitTableRow(trimmed);
+      i += 2;
+      const rows: string[][] = [];
+      while (i < lines.length && (lines[i] ?? "").trim().includes("|")) {
+        rows.push(splitTableRow(lines[i]!));
+        i++;
+      }
+      blocks.push({ type: "table", headers, rows });
+      continue;
+    }
+
+    // Blockquote
+    if (trimmed.startsWith(">")) {
+      const qLines: string[] = [];
+      while (i < lines.length && (lines[i] ?? "").trim().startsWith(">")) {
+        qLines.push((lines[i] ?? "").trim().replace(/^>\s?/, ""));
+        i++;
+      }
+      blocks.push({ type: "quote", lines: qLines });
+      continue;
+    }
+
+    // Nested / mixed unordered & ordered lists
+    if (LIST_ITEM_RE.test(line)) {
+      const items: MarkdownListItem[] = [];
+      const indentStack: number[] = [];
+
+      while (i < lines.length) {
+        const curLine = lines[i] ?? "";
+        const m = curLine.match(LIST_ITEM_RE);
+        if (m) {
+          const indent = measureIndent(m[1] ?? "");
+          while (indentStack.length > 0 && indent < indentStack[indentStack.length - 1]!) {
+            indentStack.pop();
+          }
+          if (indentStack.length === 0 || indent > indentStack[indentStack.length - 1]!) {
+            indentStack.push(indent);
+          }
+          const depth = Math.min(3, Math.max(0, indentStack.length - 1));
+          const ordered = Boolean(m[3]);
+          const marker = ordered ? `${m[3]}.` : "•";
+          items.push({
+            depth,
+            ordered,
+            marker,
+            text: (m[4] ?? "").trim(),
+          });
+          i++;
+          continue;
+        }
+
+        // Handle indented continuation line belonging to previous list item
+        const curTrimmed = curLine.trim();
+        if (
+          curTrimmed &&
+          items.length > 0 &&
+          measureIndent(curLine) >= 2 &&
+          !/^(`{3,}|~{3,})/.test(curTrimmed) &&
+          !/^#{1,6}\s+/.test(curTrimmed) &&
+          !/^(-{3,}|\*{3,}|_{3,})$/.test(curTrimmed) &&
+          !curTrimmed.startsWith(">") &&
+          !(curTrimmed.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1] ?? ""))
+        ) {
+          items[items.length - 1]!.text += ` ${curTrimmed}`;
+          i++;
+          continue;
+        }
+
+        break;
+      }
+
+      blocks.push({ type: "list", items });
+      continue;
+    }
+
+    // Paragraph (coalesce contiguous plain lines)
+    const pLines: string[] = [];
+    while (i < lines.length) {
+      const curLine = lines[i] ?? "";
+      const cur = curLine.trim();
+      if (
+        !cur ||
+        /^(`{3,}|~{3,})/.test(cur) ||
+        /^#{1,6}\s+/.test(cur) ||
+        /^(-{3,}|\*{3,}|_{3,})$/.test(cur) ||
+        cur.startsWith(">") ||
+        LIST_ITEM_RE.test(curLine) ||
+        (cur.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1] ?? ""))
+      ) {
+        break;
+      }
+      pLines.push(curLine);
+      i++;
+    }
+    blocks.push({ type: "paragraph", text: pLines.join("\n") });
+  }
+
+  return blocks;
+}
+
+const INLINE_PATTERN =
+  /(`[^`\n]+`|\[[^\]\n]+\]\((?:https?:\/\/|file:\/\/|mailto:|paseo:\/\/)[^)\s]+\)|\*\*(?:[^*\n]|\*(?!\*))+\*\*|__(?:[^_\n]|_(?!_))+__|~~[^~\n]+~~|\*[^*\n]+\*)/g;
+
+const LINK_TOKEN_RE =
+  /^\[([^\]\n]+)\]\(((?:https?:\/\/|file:\/\/|mailto:|paseo:\/\/)[^)\s]+)\)$/;
+
+export function parseMarkdownInline(text: string, depth = 0): MarkdownInlineNode[] {
+  if (!text) return [];
+  if (depth >= 4) return [{ type: "text", text }];
+
+  const nodes: MarkdownInlineNode[] = [];
+  let lastIndex = 0;
+
+  for (const match of text.matchAll(INLINE_PATTERN)) {
+    const start = match.index ?? 0;
+    if (start > lastIndex) {
+      nodes.push({ type: "text", text: text.slice(lastIndex, start) });
+    }
+    const token = match[0]!;
+
+    if (token.startsWith("`") && token.endsWith("`") && token.length >= 2) {
+      nodes.push({ type: "code", text: token.slice(1, -1) });
+    } else if (token.startsWith("[")) {
+      const linkMatch = token.match(LINK_TOKEN_RE);
+      if (linkMatch) {
+        const label = linkMatch[1]!;
+        const url = linkMatch[2]!;
+        nodes.push({
+          type: "link",
+          url,
+          isFile: url.startsWith("file://"),
+          children: parseMarkdownInline(label, depth + 1),
+        });
+      } else {
+        nodes.push({ type: "text", text: token });
+      }
+    } else if (
+      ((token.startsWith("**") && token.endsWith("**")) ||
+        (token.startsWith("__") && token.endsWith("__"))) &&
+      token.length > 4
+    ) {
+      nodes.push({
+        type: "bold",
+        children: parseMarkdownInline(token.slice(2, -2), depth + 1),
+      });
+    } else if (token.startsWith("~~") && token.endsWith("~~") && token.length > 4) {
+      nodes.push({
+        type: "strike",
+        children: parseMarkdownInline(token.slice(2, -2), depth + 1),
+      });
+    } else if (token.startsWith("*") && token.endsWith("*") && token.length > 2) {
+      nodes.push({
+        type: "italic",
+        children: parseMarkdownInline(token.slice(1, -1), depth + 1),
+      });
+    } else {
+      nodes.push({ type: "text", text: token });
+    }
+
+    lastIndex = start + token.length;
+  }
+
+  if (lastIndex < text.length) {
+    nodes.push({ type: "text", text: text.slice(lastIndex) });
+  }
+
+  return nodes;
+}
+
+export function fileUrlToDisplayPath(url: string): string {
+  const withoutScheme = url.replace(/^file:\/\//, "");
+  try {
+    return decodeURIComponent(withoutScheme);
+  } catch {
+    return withoutScheme;
+  }
+}
