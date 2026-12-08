@@ -67,8 +67,10 @@ export function DispatchCard({
   return (
     <View
       style={{
+        width: "100%",
+        overflow: "hidden",
         marginVertical: 6,
-        borderRadius: 12,
+        borderRadius: 14,
         borderWidth: 1,
         borderColor: theme.colors.border,
         backgroundColor: theme.colors.surface1,
@@ -84,19 +86,27 @@ export function DispatchCard({
           gap: 8,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Icon name="Sparkles" size={13} color={theme.colors.accent} />
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+          <View style={{ flexShrink: 0 }}>
+            <Icon name="Sparkles" size={13} color={theme.colors.accent} />
+          </View>
           <Text
+            numberOfLines={1}
+            ellipsizeMode="tail"
             style={{
               color: theme.colors.foregroundMuted,
               fontSize: 12,
               fontWeight: "500",
+              flex: 1,
+              minWidth: 0,
             }}
           >
             {t("cardHeader")}
           </Text>
         </View>
-        <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />
+        <View style={{ flexShrink: 0 }}>
+          <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />
+        </View>
       </View>
 
       <Text

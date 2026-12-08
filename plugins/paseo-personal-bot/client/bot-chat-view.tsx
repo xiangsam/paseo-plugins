@@ -600,6 +600,24 @@ const PrismToolGroupBlock = memo(function PrismToolGroupBlock({
  * Live-updating inline DispatchCard: subscribes to the worker's real-time status
  * across local & remote hosts so historical cards update in-place to "已完成".
  */
+function formatCompactProviderLabel(raw?: string): string {
+  const trimmed = (raw || "").trim();
+  if (!trimmed) return "";
+  const parts = trimmed.split("/").filter(Boolean);
+  if (parts.length <= 2) return trimmed;
+  return `${parts[0]} · ${parts[parts.length - 1]}`;
+}
+
+function stripInlineMarkdownForPreview(text: string): string {
+  return text
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .trim();
+}
+
 const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
   data,
   botHostId,
@@ -616,12 +634,16 @@ const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
   const targetHostId = data.hostId || botHostId;
   const liveStatus = useLiveWorkerStatus(targetHostId, data.agentId, data.status);
   const statusColor = resolveStatusColor(liveStatus, theme.colors);
+  const providerLabel = formatCompactProviderLabel(data.provider);
+  const cleanSummary = data.summary ? stripInlineMarkdownForPreview(data.summary) : "";
 
   return (
     <Pressable
       onPress={() => onOpenWorker(targetHostId, data.agentId)}
       style={({ pressed }) => ({
-        borderRadius: 12,
+        width: "100%",
+        overflow: "hidden",
+        borderRadius: 16,
         borderWidth: 1,
         borderColor: theme.colors.border,
         backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
@@ -634,28 +656,43 @@ const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
+          gap: 8,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          {data.provider && ProviderIcon ? (
-            <ProviderIcon
-              provider={data.provider.split("/")[0] || data.provider}
-              hostId={targetHostId}
-              size={13.5}
-              color={theme.colors.accent}
-            />
-          ) : (
-            <Icon name="Sparkles" size={12} color={theme.colors.accent} />
-          )}
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
-            {data.provider ? `${t("cardHeader")} · ${data.provider}` : t("cardHeader")}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+          <View style={{ flexShrink: 0 }}>
+            {data.provider && ProviderIcon ? (
+              <ProviderIcon
+                provider={data.provider.split("/")[0] || data.provider}
+                hostId={targetHostId}
+                size={13.5}
+                color={theme.colors.accent}
+              />
+            ) : (
+              <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+            )}
+          </View>
+          <Text
+            numberOfLines={1}
+            ellipsizeMode="tail"
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: 11.5,
+              flex: 1,
+              minWidth: 0,
+            }}
+          >
+            {providerLabel ? `${t("cardHeader")} · ${providerLabel}` : t("cardHeader")}
           </Text>
         </View>
-        <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />
+        <View style={{ flexShrink: 0 }}>
+          <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />
+        </View>
       </View>
       <Text
         style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "600" }}
         numberOfLines={2}
+        ellipsizeMode="tail"
       >
         {data.taskTitle}
       </Text>
@@ -663,6 +700,7 @@ const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
         <View
           style={{
             flex: 1,
+            minWidth: 0,
             borderRadius: 8,
             backgroundColor: theme.colors.surface2,
             paddingHorizontal: 10,
@@ -675,6 +713,7 @@ const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
           <Text
             style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}
             numberOfLines={1}
+            ellipsizeMode="tail"
           >
             {data.hostLabel ? `${data.hostLabel} · ${data.workspaceName}` : data.workspaceName}
           </Text>
@@ -682,6 +721,7 @@ const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
         <View
           style={{
             flex: 1,
+            minWidth: 0,
             borderRadius: 8,
             backgroundColor: theme.colors.surface2,
             paddingHorizontal: 10,
@@ -691,25 +731,27 @@ const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 10.5 }}>
             {t("statusLabel")}
           </Text>
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6, minWidth: 0 }}>
             <View
               style={{
                 width: 7,
                 height: 7,
                 borderRadius: 999,
                 backgroundColor: statusColor,
+                flexShrink: 0,
               }}
             />
             <Text
-              style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}
+              style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500", flex: 1 }}
               numberOfLines={1}
+              ellipsizeMode="tail"
             >
               {formatStatusLabel(liveStatus, t)}
             </Text>
           </View>
         </View>
       </View>
-      {data.summary ? (
+      {cleanSummary ? (
         <Text
           style={{
             color: theme.colors.foregroundMuted,
@@ -717,8 +759,9 @@ const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
             lineHeight: 18,
           }}
           numberOfLines={3}
+          ellipsizeMode="tail"
         >
-          {data.summary}
+          {cleanSummary}
         </Text>
       ) : null}
     </Pressable>
