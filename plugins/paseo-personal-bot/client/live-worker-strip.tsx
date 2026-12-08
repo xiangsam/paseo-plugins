@@ -66,7 +66,7 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
     <View
       style={{
         marginBottom: 8,
-        borderRadius: 11,
+        borderRadius: expanded ? 16 : 18,
         borderWidth: 1,
         borderColor: waitingCount > 0 ? theme.colors.statusWarning : theme.colors.border,
         backgroundColor: theme.colors.surface1,

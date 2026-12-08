@@ -730,6 +730,7 @@ const UserMessageBlock = memo(function UserMessageBlock({
   theme,
   typography,
   t,
+  compact = false,
   pending = false,
   onReply,
 }: {
@@ -737,6 +738,7 @@ const UserMessageBlock = memo(function UserMessageBlock({
   theme: PluginTheme;
   typography: PaseoTypography;
   t: TranslateFn;
+  compact?: boolean;
   pending?: boolean;
   onReply?: (quote: ReplyQuoteTarget) => void;
 }) {
@@ -798,17 +800,17 @@ const UserMessageBlock = memo(function UserMessageBlock({
         opacity: pending ? 0.85 : 1,
       }}
     >
-      <View style={{ alignItems: "flex-end", maxWidth: "100%" }}>
+      <View style={{ alignItems: "flex-end", maxWidth: compact ? "86%" : "100%" }}>
         <View
           {...(Platform.OS === "web"
             ? ({ dataSet: { pbUserBubble: "1" } } as Record<string, unknown>)
             : {})}
           style={{
             backgroundColor: theme.colors.surface2,
-            borderRadius: 16,
+            borderRadius: compact ? 20 : 16,
             borderTopRightRadius: 6,
-            paddingHorizontal: 16,
-            paddingVertical: 12,
+            paddingHorizontal: compact ? 15 : 16,
+            paddingVertical: compact ? 10 : 12,
             minWidth: 0,
             flexShrink: 1,
           }}
@@ -862,6 +864,7 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   theme,
   typography,
   t,
+  compact = false,
   entityIndex,
   onOpenAgent,
   onOpenWorkspace,
@@ -872,6 +875,7 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   theme: PluginTheme;
   typography: PaseoTypography;
   t: TranslateFn;
+  compact?: boolean;
   entityIndex?: MarkdownEntityIndex;
   onOpenAgent?: (hostId: string, agentId: string) => void;
   onOpenWorkspace?: (hostId: string, workspaceId: string) => void;
@@ -883,20 +887,37 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
       testID="assistant-message"
       style={{
         alignSelf: "flex-start",
-        width: "100%",
+        width: compact ? undefined : "100%",
+        maxWidth: compact ? "94%" : "100%",
         paddingVertical: 2,
         gap: 4,
       }}
     >
-      <MarkdownView
-        text={text}
-        theme={theme}
-        typography={typography}
-        entityIndex={entityIndex}
-        onOpenAgent={onOpenAgent}
-        onOpenWorkspace={onOpenWorkspace}
-        onOpenFile={onOpenFile}
-      />
+      <View
+        style={
+          compact
+            ? {
+                borderRadius: 20,
+                borderTopLeftRadius: 6,
+                borderWidth: 1,
+                borderColor: theme.colors.border,
+                backgroundColor: theme.colors.surface1,
+                paddingHorizontal: 15,
+                paddingVertical: 13,
+              }
+            : undefined
+        }
+      >
+        <MarkdownView
+          text={text}
+          theme={theme}
+          typography={typography}
+          entityIndex={entityIndex}
+          onOpenAgent={onOpenAgent}
+          onOpenWorkspace={onOpenWorkspace}
+          onOpenFile={onOpenFile}
+        />
+      </View>
       {onReply && text.trim().length > 0 ? (
         <View style={{ flexDirection: "row", alignItems: "center" }}>
           <Pressable
@@ -1089,7 +1110,7 @@ const BotComposer = memo(function BotComposer({
     },
     [compact],
   );
-  const baseMinHeight = hasMessages ? 40 : 64;
+  const baseMinHeight = compact ? (hasMessages ? 26 : 44) : hasMessages ? 40 : 64;
   const [inputHeight, setInputHeight] = useState<number>(baseMinHeight);
   const isComposingRef = useRef(false);
   const lastCompositionEndRef = useRef(0);
@@ -1465,14 +1486,14 @@ const BotComposer = memo(function BotComposer({
           : {})}
         style={{
           width: "100%",
-          borderRadius: 16,
+          borderRadius: compact ? 24 : 16,
           borderWidth: 1,
           borderColor: composerFocused ? theme.colors.accent : theme.colors.border,
           backgroundColor: theme.colors.surface1,
-          paddingHorizontal: 14,
-          paddingTop: 12,
-          paddingBottom: 10,
-          gap: 10,
+          paddingHorizontal: compact ? 16 : 14,
+          paddingTop: compact ? 11 : 12,
+          paddingBottom: compact ? 9 : 10,
+          gap: compact ? 8 : 10,
         }}
       >
         <TextInput
@@ -1487,7 +1508,7 @@ const BotComposer = memo(function BotComposer({
               setInputHeight(Math.max(baseMinHeight, Math.min(180, Math.ceil(nextH))));
             }
           }}
-          placeholder={t("quickDispatchPlaceholder")}
+          placeholder={compact ? t("mobileQuickPlaceholder") : t("quickDispatchPlaceholder")}
           placeholderTextColor={theme.colors.foregroundMuted}
           multiline
           {...(Platform.OS === "web"
@@ -2337,6 +2358,7 @@ export function BotChatView({
                   theme={theme}
                   typography={typography}
                   t={t}
+                  compact={compact}
                   onReply={setReplyQuote}
                 />
               );
@@ -2349,6 +2371,7 @@ export function BotChatView({
                   theme={theme}
                   typography={typography}
                   t={t}
+                  compact={compact}
                   entityIndex={entityIndex}
                   onOpenAgent={onOpenWorker}
                   onOpenWorkspace={onOpenWorkspace}
@@ -2402,6 +2425,7 @@ export function BotChatView({
               theme={theme}
               typography={typography}
               t={t}
+              compact={compact}
               pending
             />
           ) : null}

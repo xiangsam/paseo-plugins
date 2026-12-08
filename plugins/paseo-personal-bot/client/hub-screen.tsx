@@ -612,128 +612,253 @@ export function PersonalBotHubScreen({
         </ComposerBridgeBoundary>
       ) : null}
 
-      {/* Slim, calm single-row top bar: horizontally scrollable tabs on left, pinned compact action on right */}
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          paddingHorizontal: layout.compact ? 10 : 22,
-          paddingVertical: 8,
-          borderBottomWidth: 1,
-          borderBottomColor: theme.colors.border,
-          gap: 8,
-        }}
-      >
-        {/* Left: Horizontally scrollable segmented view tabs so narrow screens never clip */}
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          style={{ flex: 1, minWidth: 0 }}
-          contentContainerStyle={{
+      {/* Top navigation: Alma-inspired floating centered pill bar on mobile; calm single-row bar on desktop */}
+      {layout.compact ? (
+        <View
+          style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: layout.compact ? 2 : 4,
-            paddingRight: 4,
+            justifyContent: "space-between",
+            paddingHorizontal: 14,
+            paddingTop: 6,
+            paddingBottom: 10,
+            gap: 8,
           }}
         >
-          {(
-            [
-              { id: "chat", label: t("tabChat") },
-              { id: "today", label: t("tabToday") },
-              { id: "routines", label: t("tabRoutines") },
-              { id: "memory", label: t("tabMemory") },
-            ] as const
-          ).map((item) => {
-            const active = tab === item.id;
-            return (
+          {/* Left spacer keeps segmented pill visually centered when not confirming reset */}
+          <View style={{ width: confirmReset ? 0 : 32, flexShrink: 0 }} />
+
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              padding: 3,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              flexShrink: 1,
+            }}
+          >
+            {(
+              [
+                { id: "chat", label: t("tabChat") },
+                { id: "today", label: t("tabToday") },
+                { id: "routines", label: t("tabRoutinesShort") },
+                { id: "memory", label: t("tabMemoryShort") },
+              ] as const
+            ).map((item) => {
+              const active = tab === item.id;
+              return (
+                <Pressable
+                  key={item.id}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => setTab(item.id)}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: 12,
+                    paddingVertical: 5.5,
+                    borderRadius: 999,
+                    backgroundColor: active
+                      ? theme.colors.surface2
+                      : pressed
+                        ? theme.colors.surface2
+                        : "transparent",
+                  })}
+                >
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      fontSize: 12.5,
+                      fontWeight: active ? "600" : "500",
+                    }}
+                  >
+                    {item.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+
+          <View style={{ flexDirection: "row", alignItems: "center", flexShrink: 0 }}>
+            {tab === "chat" ? (
               <Pressable
-                key={item.id}
-                accessibilityRole="tab"
-                accessibilityState={{ selected: active }}
-                onPress={() => setTab(item.id)}
+                disabled={busy}
+                onPress={() => void handleNewThread()}
                 style={({ pressed }) => ({
-                  paddingHorizontal: layout.compact ? 10 : 12,
-                  paddingVertical: 5,
-                  borderRadius: 8,
-                  backgroundColor: active
-                    ? theme.colors.surface2
-                    : pressed
-                      ? theme.colors.surface1
-                      : "transparent",
+                  flexDirection: "row",
+                  alignItems: "center",
+                  justifyContent: "center",
+                  gap: 4,
+                  minWidth: 32,
+                  height: 32,
+                  paddingHorizontal: confirmReset ? 10 : 0,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: confirmReset ? theme.colors.statusWarning : theme.colors.border,
+                  backgroundColor:
+                    confirmReset || pressed ? theme.colors.surface2 : theme.colors.surface1,
+                  opacity: busy ? 0.5 : 1,
                 })}
               >
-                <Text
-                  style={{
-                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                    fontSize: typography.base,
-                    fontWeight: active ? "600" : "400",
-                  }}
-                >
-                  {item.label}
-                </Text>
+                <Icon
+                  name="SquarePen"
+                  size={13.5}
+                  color={confirmReset ? theme.colors.statusWarning : theme.colors.foregroundMuted}
+                />
+                {confirmReset ? (
+                  <Text
+                    style={{
+                      color: theme.colors.statusWarning,
+                      fontSize: 11.5,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t("confirmResetChat")}
+                  </Text>
+                ) : null}
               </Pressable>
-            );
-          })}
-        </ScrollView>
-
-        {/* Right: Single-thread pinned action (reset/new context on Chat, refresh elsewhere) */}
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
-          {tab === "chat" ? (
-            <Pressable
-              disabled={busy}
-              onPress={() => void handleNewThread()}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                paddingHorizontal: confirmReset ? 9 : layout.compact ? 8 : 10,
-                paddingVertical: 5,
-                borderRadius: 8,
-                borderWidth: confirmReset ? 1 : 0,
-                borderColor: confirmReset ? theme.colors.statusWarning : "transparent",
-                backgroundColor: confirmReset
-                  ? theme.colors.surface2
-                  : pressed
-                    ? theme.colors.surface2
-                    : "transparent",
-                opacity: busy ? 0.5 : 1,
-              })}
-            >
-              <Icon
-                name="SquarePen"
-                size={14}
-                color={confirmReset ? theme.colors.statusWarning : theme.colors.foregroundMuted}
-              />
-              {confirmReset ? (
-                <Text
-                  style={{
-                    color: theme.colors.statusWarning,
-                    fontSize: 12,
-                    fontWeight: "600",
-                  }}
-                >
-                  {t("confirmResetChat")}
-                </Text>
-              ) : !layout.compact ? (
-                <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
-                  {t("newChat")}
-                </Text>
-              ) : null}
-            </Pressable>
-          ) : (
-            <Pressable
-              onPress={() => void loadHub()}
-              style={({ pressed }) => ({
-                padding: 6,
-                borderRadius: 8,
-                backgroundColor: pressed ? theme.colors.surface2 : "transparent",
-              })}
-            >
-              <Icon name="RefreshCw" size={13} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          )}
+            ) : (
+              <Pressable
+                onPress={() => void loadHub()}
+                style={({ pressed }) => ({
+                  width: 32,
+                  height: 32,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+                  alignItems: "center",
+                  justifyContent: "center",
+                })}
+              >
+                <Icon name="RefreshCw" size={13} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            )}
+          </View>
         </View>
-      </View>
+      ) : (
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            paddingHorizontal: 22,
+            paddingVertical: 8,
+            borderBottomWidth: 1,
+            borderBottomColor: theme.colors.border,
+            gap: 8,
+          }}
+        >
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            style={{ flex: 1, minWidth: 0 }}
+            contentContainerStyle={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              paddingRight: 4,
+            }}
+          >
+            {(
+              [
+                { id: "chat", label: t("tabChat") },
+                { id: "today", label: t("tabToday") },
+                { id: "routines", label: t("tabRoutines") },
+                { id: "memory", label: t("tabMemory") },
+              ] as const
+            ).map((item) => {
+              const active = tab === item.id;
+              return (
+                <Pressable
+                  key={item.id}
+                  accessibilityRole="tab"
+                  accessibilityState={{ selected: active }}
+                  onPress={() => setTab(item.id)}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: 12,
+                    paddingVertical: 5,
+                    borderRadius: 8,
+                    backgroundColor: active
+                      ? theme.colors.surface2
+                      : pressed
+                        ? theme.colors.surface1
+                        : "transparent",
+                  })}
+                >
+                  <Text
+                    style={{
+                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      fontSize: typography.base,
+                      fontWeight: active ? "600" : "400",
+                    }}
+                  >
+                    {item.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
+            {tab === "chat" ? (
+              <Pressable
+                disabled={busy}
+                onPress={() => void handleNewThread()}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 5,
+                  paddingHorizontal: confirmReset ? 9 : 10,
+                  paddingVertical: 5,
+                  borderRadius: 8,
+                  borderWidth: confirmReset ? 1 : 0,
+                  borderColor: confirmReset ? theme.colors.statusWarning : "transparent",
+                  backgroundColor: confirmReset
+                    ? theme.colors.surface2
+                    : pressed
+                      ? theme.colors.surface2
+                      : "transparent",
+                  opacity: busy ? 0.5 : 1,
+                })}
+              >
+                <Icon
+                  name="SquarePen"
+                  size={14}
+                  color={confirmReset ? theme.colors.statusWarning : theme.colors.foregroundMuted}
+                />
+                {confirmReset ? (
+                  <Text
+                    style={{
+                      color: theme.colors.statusWarning,
+                      fontSize: 12,
+                      fontWeight: "600",
+                    }}
+                  >
+                    {t("confirmResetChat")}
+                  </Text>
+                ) : (
+                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
+                    {t("newChat")}
+                  </Text>
+                )}
+              </Pressable>
+            ) : (
+              <Pressable
+                onPress={() => void loadHub()}
+                style={({ pressed }) => ({
+                  padding: 6,
+                  borderRadius: 8,
+                  backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                })}
+              >
+                <Icon name="RefreshCw" size={13} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            )}
+          </View>
+        </View>
+      )}
 
       {/* Tab 1: Full-height embedded chat */}
       {tab === "chat" ? (
