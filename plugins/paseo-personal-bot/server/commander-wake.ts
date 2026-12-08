@@ -46,10 +46,12 @@ export function buildWorkerWakePrompt(
     ? `${event.hostLabel} / ${event.workspaceName}`
     : event.workspaceName;
 
+  const workerLink = `[${event.taskTitle}](paseo://agent/${event.hostId ?? "local"}/${event.workerAgentId})`;
   const lines = [
     `[Worker Event · Auto-Report] [${statusTag}] ${event.taskTitle}`,
     `- Location: ${location} (hostId: ${event.hostId ?? "local"}, workspaceId: ${event.workspaceId})`,
     `- Worker Agent ID: ${event.workerAgentId}${event.provider ? ` · Provider: ${event.provider}` : ""}`,
+    `- Clickable Worker Link: ${workerLink}`,
   ];
 
   if (event.summary?.trim()) {
@@ -76,7 +78,7 @@ export function buildWorkerWakePrompt(
   } else if (applyRigor) {
     instructions.push(
       "1. Give a crisp, scannable report in the user's language (NEVER paste English boilerplate labels like 'Outcome & Evidence' or 'Worth a quick glance' into a Chinese reply; omit any section with nothing meaningful):",
-      "   - Start with a 1-line bottom-line conclusion naming host + workspace.",
+      `   - Start with a 1-line bottom-line conclusion naming host + workspace and linking to the worker as ${workerLink} so the user can jump straight to it with one click.`,
       "   - Use clean short `####` subheadings and flat 1-level bullets (or a compact Markdown table when comparing 2+ items/metrics) instead of deeply nested bullet walls; keep file references concise (use `[filename](file:///...)` or plain filename rather than dumping raw multi-line paths).",
       "   - Cover only what matters: verified results & key metrics (plus any unverified gap), non-obvious assumptions/tradeoffs (skip if none), and real risks/blockers worth a quick glance.",
     );
@@ -86,7 +88,7 @@ export function buildWorkerWakePrompt(
       );
     }
   } else {
-    instructions.push("1. Report the outcome concisely in 1–3 lines of clean Markdown in the user's language.");
+    instructions.push(`1. Report the outcome concisely in 1–3 lines of clean Markdown in the user's language, linking to the worker as ${workerLink} so the user can jump straight to it.`);
   }
 
   instructions.push(

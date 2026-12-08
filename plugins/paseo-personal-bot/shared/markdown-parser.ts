@@ -272,3 +272,59 @@ export function fileUrlToDisplayPath(url: string): string {
     return withoutScheme;
   }
 }
+
+export interface ParsedFileUrlTarget {
+  path: string;
+  lineStart?: number;
+  lineEnd?: number;
+}
+
+export function parseFileUrlTarget(url: string): ParsedFileUrlTarget {
+  const decoded = fileUrlToDisplayPath(url);
+  // Handle #L10 or #L10-L25
+  const hashMatch = /^(.*?)#L(\d+)(?:-L?(\d+))?$/i.exec(decoded);
+  if (hashMatch) {
+    const lineStart = Number.parseInt(hashMatch[2]!, 10);
+    const lineEnd = hashMatch[3] ? Number.parseInt(hashMatch[3], 10) : undefined;
+    return {
+      path: hashMatch[1]!,
+      ...(Number.isFinite(lineStart) ? { lineStart } : {}),
+      ...(lineEnd !== undefined && Number.isFinite(lineEnd) ? { lineEnd } : {}),
+    };
+  }
+  // Handle :10 or :10:5
+  const colonMatch = /^(.*?):(\d+)(?::\d+)?$/.exec(decoded);
+  if (colonMatch) {
+    const lineStart = Number.parseInt(colonMatch[2]!, 10);
+    return {
+      path: colonMatch[1]!,
+      ...(Number.isFinite(lineStart) ? { lineStart } : {}),
+    };
+  }
+  return { path: decoded.split("#")[0] ?? decoded };
+}
+
+export type PaseoDeepLinkTarget =
+  | { kind: "agent"; hostId?: string; agentId: string }
+  | { kind: "workspace"; hostId?: string; workspaceId: string };
+
+export function parsePaseoDeepLink(url: string): PaseoDeepLinkTarget | null {
+  if (!url.startsWith("paseo://")) return null;
+  const rest = url.slice("paseo://".length).replace(/^\/+|\/+$/g, "");
+  const parts = rest.split("/").filter(Boolean);
+  if (parts.length < 2) return null;
+  const kind = parts[0]?.toLowerCase();
+  if (kind === "agent") {
+    if (parts.length >= 3) {
+      return { kind: "agent", hostId: decodeURIComponent(parts[1]!), agentId: decodeURIComponent(parts[2]!) };
+    }
+    return { kind: "agent", agentId: decodeURIComponent(parts[1]!) };
+  }
+  if (kind === "workspace") {
+    if (parts.length >= 3) {
+      return { kind: "workspace", hostId: decodeURIComponent(parts[1]!), workspaceId: decodeURIComponent(parts[2]!) };
+    }
+    return { kind: "workspace", workspaceId: decodeURIComponent(parts[1]!) };
+  }
+  return null;
+}

@@ -236,6 +236,13 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
               }
             }}
           />
+          <SettingsInput
+            label={t("settingRemoteSshLabel")}
+            hint={t("settingRemoteSshHint")}
+            initialValue={values.remoteSshHosts}
+            disabled={state.saving}
+            onChangeText={(remoteSshHosts) => update({ remoteSshHosts })}
+          />
         </SettingsCard>
       </SettingsSection>
 

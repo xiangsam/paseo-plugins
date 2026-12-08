@@ -30,6 +30,7 @@
     "server/commander-wake.ts",
     "server/host-bridge.ts",
     "server/memory-store.ts",
+    "server/file-preview.ts",
     "server/bot-manager.ts",
     "server/bot-tools.ts",
     "server/worker-monitor.ts",

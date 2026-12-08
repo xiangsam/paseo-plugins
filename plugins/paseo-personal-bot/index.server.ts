@@ -20,6 +20,7 @@ import {
   listRoutinesRpc,
   newBotChatRpc,
   personalBotSettings,
+  readFilePreviewRpc,
   registerAppHostsRpc,
   runRoutineNowRpc,
   saveMemoryRpc,
@@ -45,6 +46,7 @@ import {
   createPersonalBotTools,
 } from "./server/bot-tools";
 import { CommanderWaker } from "./server/commander-wake";
+import { readFilePreview } from "./server/file-preview";
 import { MultiHostBridge } from "./server/host-bridge";
 import { readMemory, writeMemory } from "./server/memory-store";
 import { RoutineScheduler } from "./server/routine-scheduler";
@@ -474,6 +476,34 @@ export default function contribute(server: PluginServerContext) {
     } catch (error) {
       return {
         ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
+
+  server.handle(readFilePreviewRpc, async ({ path: filePath, hostId, hostLabel }, { paseo }) => {
+    try {
+      const [settings, hostInfo] = await Promise.all([
+        readSettings(),
+        bridge.listKnownHosts(paseo),
+      ]);
+      const remoteHosts = hostInfo.hosts
+        .filter((h) => !h.isSelf)
+        .map((h) => ({ serverId: h.serverId, label: h.label, status: h.status }));
+      return await readFilePreview({
+        filePath,
+        localHostLabel: hostInfo.selfLabel,
+        remoteHosts,
+        remoteSshHosts: settings.remoteSshHosts,
+        preferredHostId: hostId,
+        preferredHostLabel: hostLabel,
+      });
+    } catch (error) {
+      return {
+        ok: false,
+        path: filePath,
+        fileName: path.basename(filePath) || filePath,
+        source: "none" as const,
         error: error instanceof Error ? error.message : String(error),
       };
     }

@@ -7,9 +7,12 @@ import { Fragment, memo, useMemo, type ReactNode } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
   fileUrlToDisplayPath,
+  parseFileUrlTarget,
   parseMarkdownBlocks,
   parseMarkdownInline,
+  parsePaseoDeepLink,
   type MarkdownInlineNode,
+  type ParsedFileUrlTarget,
 } from "../shared/markdown-parser";
 import {
   resolvePaseoTypography,
@@ -19,12 +22,38 @@ import {
 
 type PluginTheme = PluginScreenProps["theme"];
 
+export interface MarkdownEntityIndex {
+  defaultHostId?: string;
+  agentsByKey: ReadonlyMap<string, { agentId: string; hostId: string; title?: string }>;
+  workspacesById: ReadonlyMap<string, { workspaceId: string; hostId: string; title?: string }>;
+}
+
+const ABSOLUTE_FILE_PATH_RE =
+  /^\/(?:[^\s'"`<>|*?;()[\]{}]+\/)+[^\s'"`<>|*?;()[\]{}]+\.[A-Za-z0-9]{1,10}(?:#L\d+(?:-L?\d+)?|:\d+(?::\d+)?)?$/;
+
+interface InlineHandlers {
+  entityIndex?: MarkdownEntityIndex;
+  onOpenAgent?: (hostId: string, agentId: string) => void;
+  onOpenWorkspace?: (hostId: string, workspaceId: string) => void;
+  onOpenFileLink: (target: ParsedFileUrlTarget) => void;
+}
+
+function hasNonAscii(text: string): boolean {
+  return /[^\x00-\x7F]/.test(text);
+}
+
+function extractPlainText(nodes: readonly MarkdownInlineNode[]): string {
+  return nodes
+    .map((n) => (n.type === "text" || n.type === "code" ? n.text : extractPlainText(n.children)))
+    .join("");
+}
+
 function renderInlineNodes(
   nodes: readonly MarkdownInlineNode[],
   theme: PluginTheme,
   typo: PaseoTypography,
   keyPrefix: string,
-  onPressFileLink: (fileUrl: string) => void,
+  handlers: InlineHandlers,
 ): ReactNode[] {
   return nodes.map((node, idx) => {
     const key = `${keyPrefix}-${idx}`;
@@ -32,13 +61,74 @@ function renderInlineNodes(
       return <Fragment key={key}>{node.text}</Fragment>;
     }
     if (node.type === "code") {
+      const token = node.text.trim();
+      const matchedAgent = handlers.entityIndex?.agentsByKey.get(token);
+      if (matchedAgent && handlers.onOpenAgent) {
+        return (
+          <Text
+            key={key}
+            onPress={() => handlers.onOpenAgent!(matchedAgent.hostId, matchedAgent.agentId)}
+            style={{
+              fontFamily: typo.monoFontFamily,
+              fontSize: typo.code,
+              backgroundColor: theme.colors.surface2,
+              color: theme.colors.accent,
+              paddingHorizontal: 5,
+              borderRadius: 5,
+              textDecorationLine: "underline",
+            }}
+          >
+            {`${token} ↗`}
+          </Text>
+        );
+      }
+      const matchedWs = handlers.entityIndex?.workspacesById.get(token);
+      if (matchedWs && handlers.onOpenWorkspace) {
+        return (
+          <Text
+            key={key}
+            onPress={() => handlers.onOpenWorkspace!(matchedWs.hostId, matchedWs.workspaceId)}
+            style={{
+              fontFamily: typo.monoFontFamily,
+              fontSize: typo.code,
+              backgroundColor: theme.colors.surface2,
+              color: theme.colors.accent,
+              paddingHorizontal: 5,
+              borderRadius: 5,
+              textDecorationLine: "underline",
+            }}
+          >
+            {`${token} ↗`}
+          </Text>
+        );
+      }
+      if (ABSOLUTE_FILE_PATH_RE.test(token)) {
+        return (
+          <Text
+            key={key}
+            onPress={() => handlers.onOpenFileLink(parseFileUrlTarget(token))}
+            style={{
+              fontFamily: typo.monoFontFamily,
+              fontSize: typo.code,
+              backgroundColor: theme.colors.surface1,
+              color: theme.colors.accent,
+              paddingHorizontal: 4,
+              borderRadius: 4,
+              textDecorationLine: "underline",
+            }}
+          >
+            {node.text}
+          </Text>
+        );
+      }
+
       return (
         <Text
           key={key}
           style={{
             fontFamily: typo.monoFontFamily,
             fontSize: typo.code,
-            backgroundColor: theme.colors.surface2,
+            backgroundColor: theme.colors.surface1,
             color: theme.colors.foreground,
             paddingHorizontal: 4,
             borderRadius: 4,
@@ -54,7 +144,7 @@ function renderInlineNodes(
           key={key}
           style={{ fontWeight: "700", color: theme.colors.foreground }}
         >
-          {renderInlineNodes(node.children, theme, typo, key, onPressFileLink)}
+          {renderInlineNodes(node.children, theme, typo, key, handlers)}
         </Text>
       );
     }
@@ -67,24 +157,72 @@ function renderInlineNodes(
             color: theme.colors.foregroundMuted,
           }}
         >
-          {renderInlineNodes(node.children, theme, typo, key, onPressFileLink)}
+          {renderInlineNodes(node.children, theme, typo, key, handlers)}
         </Text>
       );
     }
     if (node.type === "italic") {
       return (
         <Text key={key} style={{ fontStyle: "italic" }}>
-          {renderInlineNodes(node.children, theme, typo, key, onPressFileLink)}
+          {renderInlineNodes(node.children, theme, typo, key, handlers)}
         </Text>
       );
     }
-    // Link (http/https/mailto/paseo or file://)
+
+    // Link: paseo:// deep link, file:// preview link, or external http(s)/mailto
+    const paseoTarget = parsePaseoDeepLink(node.url);
+    if (paseoTarget) {
+      return (
+        <Text
+          key={key}
+          onPress={() => {
+            if (paseoTarget.kind === "agent" && handlers.onOpenAgent) {
+              const resolved = handlers.entityIndex?.agentsByKey.get(paseoTarget.agentId);
+              const rawHost =
+                paseoTarget.hostId && paseoTarget.hostId !== "local"
+                  ? paseoTarget.hostId
+                  : undefined;
+              const targetHostId =
+                rawHost ?? resolved?.hostId ?? handlers.entityIndex?.defaultHostId;
+              const targetAgentId = resolved?.agentId ?? paseoTarget.agentId;
+              if (targetHostId) {
+                handlers.onOpenAgent(targetHostId, targetAgentId);
+              }
+            } else if (paseoTarget.kind === "workspace" && handlers.onOpenWorkspace) {
+              const resolved = handlers.entityIndex?.workspacesById.get(paseoTarget.workspaceId);
+              const rawHost =
+                paseoTarget.hostId && paseoTarget.hostId !== "local"
+                  ? paseoTarget.hostId
+                  : undefined;
+              const targetHostId =
+                rawHost ?? resolved?.hostId ?? handlers.entityIndex?.defaultHostId;
+              const targetWsId = resolved?.workspaceId ?? paseoTarget.workspaceId;
+              if (targetHostId) {
+                handlers.onOpenWorkspace(targetHostId, targetWsId);
+              }
+            }
+          }}
+          style={{
+            color: theme.colors.accent,
+            textDecorationLine: "underline",
+            fontWeight: "600",
+          }}
+        >
+          {renderInlineNodes(node.children, theme, typo, key, handlers)}
+          {" ↗"}
+        </Text>
+      );
+    }
+
+    const labelText = extractPlainText(node.children);
+    const useMonoForFile = node.isFile && !hasNonAscii(labelText);
+
     return (
       <Text
         key={key}
         onPress={() => {
           if (node.isFile) {
-            onPressFileLink(node.url);
+            handlers.onOpenFileLink(parseFileUrlTarget(node.url));
           } else {
             void openExternalUrl(node.url);
           }
@@ -92,10 +230,10 @@ function renderInlineNodes(
         style={{
           color: theme.colors.accent,
           textDecorationLine: "underline",
-          ...(node.isFile ? { fontFamily: typo.monoFontFamily, fontSize: typo.code } : {}),
+          ...(useMonoForFile ? { fontFamily: typo.monoFontFamily, fontSize: typo.code } : {}),
         }}
       >
-        {renderInlineNodes(node.children, theme, typo, key, onPressFileLink)}
+        {renderInlineNodes(node.children, theme, typo, key, handlers)}
       </Text>
     );
   });
@@ -111,10 +249,18 @@ export const MarkdownView = memo(function MarkdownView({
   text,
   theme,
   typography: explicitTypography,
+  entityIndex,
+  onOpenAgent,
+  onOpenWorkspace,
+  onOpenFile,
 }: {
   text: string;
   theme: PluginTheme;
   typography?: PaseoTypography;
+  entityIndex?: MarkdownEntityIndex;
+  onOpenAgent?: (hostId: string, agentId: string) => void;
+  onOpenWorkspace?: (hostId: string, workspaceId: string) => void;
+  onOpenFile?: (target: ParsedFileUrlTarget) => void;
 }) {
   const toast = useToast();
   const defaultTypo = usePaseoTypography(false);
@@ -122,21 +268,24 @@ export const MarkdownView = memo(function MarkdownView({
   const blocks = useMemo(() => parseMarkdownBlocks(text), [text]);
   const uiFont = typo.uiFontFamily ? { fontFamily: typo.uiFontFamily } : undefined;
 
-  const handlePressFileLink = (fileUrl: string) => {
-    const cleanPath = fileUrlToDisplayPath(fileUrl);
-    void copyText(cleanPath);
-    const shortName = cleanPath.split("/").pop() || cleanPath;
-    toast.show(`Copied ${shortName}`, { variant: "success" });
+  const handlers: InlineHandlers = {
+    entityIndex,
+    onOpenAgent,
+    onOpenWorkspace,
+    onOpenFileLink: (target) => {
+      if (onOpenFile) {
+        onOpenFile(target);
+        return;
+      }
+      const cleanPath = fileUrlToDisplayPath(target.path);
+      void copyText(cleanPath);
+      const shortName = cleanPath.split("/").pop() || cleanPath;
+      toast.show(`Copied ${shortName}`, { variant: "success" });
+    },
   };
 
   const renderInline = (inlineText: string, keyPrefix: string) =>
-    renderInlineNodes(
-      parseMarkdownInline(inlineText),
-      theme,
-      typo,
-      keyPrefix,
-      handlePressFileLink,
-    );
+    renderInlineNodes(parseMarkdownInline(inlineText), theme, typo, keyPrefix, handlers);
 
   return (
     <View style={{ gap: 11, width: "100%" }}>
@@ -294,10 +443,7 @@ export const MarkdownView = memo(function MarkdownView({
                     <Text
                       style={[
                         {
-                          color:
-                            item.depth === 0
-                              ? theme.colors.foregroundMuted
-                              : theme.colors.foregroundMuted,
+                          color: theme.colors.foregroundMuted,
                           opacity: item.depth === 0 ? 0.9 : 0.72,
                           fontSize: typo.content,
                           lineHeight: typo.contentLineHeight,

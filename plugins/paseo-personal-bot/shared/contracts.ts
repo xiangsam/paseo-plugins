@@ -37,6 +37,7 @@ export const PersonalBotSettingsSchema = z.object({
   autoWakeCommander: z.boolean().default(true),
   notifyOnWorkerEvent: z.boolean().default(true),
   staleWorkspaceHours: z.number().int().min(1).max(720).default(24),
+  remoteSshHosts: z.string().default(""),
   customInstructions: z.string().default(""),
 });
 
@@ -267,6 +268,28 @@ export const archiveAgentRpc = defineRpc({
   }),
   output: z.object({
     ok: z.boolean(),
+    error: z.string().optional(),
+  }),
+});
+
+export const readFilePreviewRpc = defineRpc({
+  name: "personal-bot.read-file-preview",
+  input: z.object({
+    path: z.string().min(1),
+    hostId: z.string().optional(),
+    hostLabel: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    path: z.string(),
+    fileName: z.string(),
+    source: z.enum(["local", "ssh", "none"]).optional(),
+    hostLabel: z.string().optional(),
+    sshTarget: z.string().optional(),
+    content: z.string().optional(),
+    truncated: z.boolean().optional(),
+    totalBytes: z.number().int().optional(),
+    isBinary: z.boolean().optional(),
     error: z.string().optional(),
   }),
 });

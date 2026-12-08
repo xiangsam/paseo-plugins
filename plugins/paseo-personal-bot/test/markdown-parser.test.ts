@@ -2,10 +2,17 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   fileUrlToDisplayPath,
+  parseFileUrlTarget,
   parseMarkdownBlocks,
   parseMarkdownInline,
+  parsePaseoDeepLink,
 } from "../shared/markdown-parser";
 import { buildWorkerWakePrompt } from "../server/commander-wake";
+import {
+  parseSshConfigEntries,
+  resolveSshTargetsForHosts,
+  shellQuotePosix,
+} from "../server/file-preview";
 
 describe("Markdown parser & auto-report readability", () => {
   it("parses file:// links cleanly instead of dumping raw paths", () => {
@@ -86,5 +93,64 @@ describe("Markdown parser & auto-report readability", () => {
     assert.match(prompt, /in the user's language/);
     assert.match(prompt, /NEVER paste English boilerplate labels/);
     assert.match(prompt, /flat 1-level bullets/);
+    assert.match(prompt, /paseo:\/\/agent\/srv_remote\/worker-1/);
+  });
+
+  it("parses file:// line anchors, paseo:// deep links, and auto-resolves remote SSH targets from ~/.ssh/config", () => {
+    assert.deepEqual(parseFileUrlTarget("file:///cfs/ep01/episode.final.md#L12-L45"), {
+      path: "/cfs/ep01/episode.final.md",
+      lineStart: 12,
+      lineEnd: 45,
+    });
+    assert.deepEqual(parseFileUrlTarget("file:///data/app.ts:88:4"), {
+      path: "/data/app.ts",
+      lineStart: 88,
+    });
+
+    assert.deepEqual(
+      parsePaseoDeepLink("paseo://agent/srv_U6vcWvLIk8pd/c1e526d4-0000"),
+      { kind: "agent", hostId: "srv_U6vcWvLIk8pd", agentId: "c1e526d4-0000" },
+    );
+    assert.deepEqual(
+      parsePaseoDeepLink("paseo://workspace/srv_U6vcWvLIk8pd/wks_9bcd"),
+      { kind: "workspace", hostId: "srv_U6vcWvLIk8pd", workspaceId: "wks_9bcd" },
+    );
+    assert.deepEqual(parsePaseoDeepLink("paseo://agent/c1e526d4"), {
+      kind: "agent",
+      agentId: "c1e526d4",
+    });
+
+    const sshConfig = [
+      "Host *",
+      "  ServerAliveInterval 60",
+      "Host dev",
+      "  HostName 9.135.8.247",
+      "  User samrito",
+      "Host 9.135.8.247",
+      "  User samrito",
+    ].join("\n");
+    const parsedSsh = parseSshConfigEntries(sshConfig);
+    assert.equal(parsedSsh.length, 2);
+
+    // Auto-matches VM-8-247-tencentos -> "dev" before raw IP "9.135.8.247"
+    const targets = resolveSshTargetsForHosts({
+      sshConfigRaw: sshConfig,
+      remoteHosts: [{ serverId: "srv_U6vcWvLIk8pd", label: "VM-8-247-tencentos" }],
+    });
+    assert.deepEqual(
+      targets.map((t) => t.sshTarget),
+      ["dev", "9.135.8.247"],
+    );
+
+    // Explicit override wins over auto-match
+    const explicitTargets = resolveSshTargetsForHosts({
+      remoteSshHosts: "VM-8-247-tencentos=custom-dev",
+      sshConfigRaw: sshConfig,
+      remoteHosts: [{ serverId: "srv_U6vcWvLIk8pd", label: "VM-8-247-tencentos" }],
+    });
+    assert.equal(explicitTargets[0]!.sshTarget, "custom-dev");
+
+    // POSIX quoting protects filenames with spaces & single quotes
+    assert.equal(shellQuotePosix("/cfs/a b/it's.md"), "'/cfs/a b/it'\\''s.md'");
   });
 });

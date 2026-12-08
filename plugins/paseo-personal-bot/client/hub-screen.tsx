@@ -24,6 +24,8 @@ import {
   sendToBotRpc,
 } from "../shared/contracts";
 import { BotChatView } from "./bot-chat-view";
+import { FilePreviewModal, type FilePreviewRequest } from "./file-preview-modal";
+import type { MarkdownEntityIndex } from "./markdown";
 import { MemoryTab } from "./memory-tab";
 import type { ModelChoice, ThinkingChoice } from "./model-picker";
 import { RoutinesTab } from "./routines-tab";
@@ -137,6 +139,7 @@ export function PersonalBotHubScreen({
   const [confirmReset, setConfirmReset] = useState(false);
   const [selectedHostId, setSelectedHostId] = useState<string>("all");
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
+  const [filePreviewTarget, setFilePreviewTarget] = useState<FilePreviewRequest | null>(null);
   const [liveComposer, setLiveComposer] = useState<PluginComposer | null>(null);
 
   useEffect(() => {
@@ -263,6 +266,54 @@ export function PersonalBotHubScreen({
     },
     [navigation],
   );
+
+  const openWorkspacePreservingSidebar = useCallback(
+    (serverId: string, workspaceId: string) => {
+      navigation?.openWorkspace({ workspaceId, serverId });
+    },
+    [navigation],
+  );
+
+  const markdownEntityIndex = useMemo<MarkdownEntityIndex>(() => {
+    const agentsByKey = new Map<string, { agentId: string; hostId: string; title?: string }>();
+    const workspacesById = new Map<string, { workspaceId: string; hostId: string; title?: string }>();
+
+    for (const ws of data?.workspaces ?? []) {
+      workspacesById.set(ws.id, {
+        workspaceId: ws.id,
+        hostId: ws.hostId,
+        title: ws.title,
+      });
+      if (ws.primaryAgentId) {
+        const entry = { agentId: ws.primaryAgentId, hostId: ws.hostId, title: ws.title };
+        agentsByKey.set(ws.primaryAgentId, entry);
+        if (ws.primaryAgentId.length >= 8) {
+          agentsByKey.set(ws.primaryAgentId.slice(0, 8), entry);
+        }
+      }
+      for (const ag of ws.agents ?? []) {
+        const entry = { agentId: ag.agentId, hostId: ws.hostId, title: ag.title };
+        agentsByKey.set(ag.agentId, entry);
+        if (ag.agentId.length >= 8) {
+          agentsByKey.set(ag.agentId.slice(0, 8), entry);
+        }
+      }
+    }
+
+    for (const w of data?.dispatchedWorkers ?? []) {
+      const entry = { agentId: w.agentId, hostId: w.hostId, title: w.taskTitle };
+      agentsByKey.set(w.agentId, entry);
+      if (w.agentId.length >= 8) {
+        agentsByKey.set(w.agentId.slice(0, 8), entry);
+      }
+    }
+
+    return {
+      defaultHostId: host.id,
+      agentsByKey,
+      workspacesById,
+    };
+  }, [data?.dispatchedWorkers, data?.workspaces, host.id]);
 
   const handleNewThread = useCallback(async () => {
     if (chat.entries.length === 0 && !pendingUserText) {
@@ -682,9 +733,12 @@ export function PersonalBotHubScreen({
           chat={chat}
           busy={busy}
           onSend={handleSendPrompt}
+          entityIndex={markdownEntityIndex}
           onSelectModel={(choice) => void handleSelectModel(choice)}
           onSelectThinking={(choice) => void handleSelectThinking(choice)}
           onOpenWorker={openWorkerPreservingSidebar}
+          onOpenWorkspace={openWorkspacePreservingSidebar}
+          onOpenFile={(target) => setFilePreviewTarget(target)}
         />
       ) : null}
 
@@ -1131,6 +1185,14 @@ export function PersonalBotHubScreen({
           </View>
         </ScrollView>
       ) : null}
+
+      <FilePreviewModal
+        target={filePreviewTarget}
+        theme={theme}
+        typography={typography}
+        onOpenFile={(next) => setFilePreviewTarget(next)}
+        onClose={() => setFilePreviewTarget(null)}
+      />
     </View>
   );
 }

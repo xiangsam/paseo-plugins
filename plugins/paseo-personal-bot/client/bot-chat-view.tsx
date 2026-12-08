@@ -15,7 +15,8 @@ import {
   type PendingPermissionLike,
 } from "./question-permission-card";
 import { useLiveWorkerStatus } from "./live-worker-status";
-import { MarkdownView } from "./markdown";
+import type { ParsedFileUrlTarget } from "../shared/markdown-parser";
+import { type MarkdownEntityIndex, MarkdownView } from "./markdown";
 import {
   formatShortModelLabel,
   MobileAgentSettingsPanel,
@@ -48,9 +49,12 @@ interface BotChatViewProps {
   chat: BotChatState;
   busy: boolean;
   onSend: (text: string) => Promise<boolean> | boolean | void;
+  entityIndex?: MarkdownEntityIndex;
   onSelectModel: (choice: ModelChoice) => void;
   onSelectThinking: (choice: ThinkingChoice) => void;
   onOpenWorker: (hostId: string, agentId: string) => void;
+  onOpenWorkspace?: (hostId: string, workspaceId: string) => void;
+  onOpenFile?: (target: ParsedFileUrlTarget) => void;
 }
 
 function normalizeToolName(raw: string): string {
@@ -729,10 +733,18 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   text,
   theme,
   typography,
+  entityIndex,
+  onOpenAgent,
+  onOpenWorkspace,
+  onOpenFile,
 }: {
   text: string;
   theme: PluginTheme;
   typography: PaseoTypography;
+  entityIndex?: MarkdownEntityIndex;
+  onOpenAgent?: (hostId: string, agentId: string) => void;
+  onOpenWorkspace?: (hostId: string, workspaceId: string) => void;
+  onOpenFile?: (target: ParsedFileUrlTarget) => void;
 }) {
   return (
     <View
@@ -743,7 +755,15 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
         paddingVertical: 2,
       }}
     >
-      <MarkdownView text={text} theme={theme} typography={typography} />
+      <MarkdownView
+        text={text}
+        theme={theme}
+        typography={typography}
+        entityIndex={entityIndex}
+        onOpenAgent={onOpenAgent}
+        onOpenWorkspace={onOpenWorkspace}
+        onOpenFile={onOpenFile}
+      />
     </View>
   );
 });
@@ -1393,10 +1413,13 @@ export function BotChatView({
   dispatchedWorkers,
   chat,
   busy,
+  entityIndex,
   onSend,
   onSelectModel,
   onSelectThinking,
   onOpenWorker,
+  onOpenWorkspace,
+  onOpenFile,
 }: BotChatViewProps) {
   const { t } = useTranslation(messages);
   const typography = usePaseoTypography(compact);
@@ -1756,6 +1779,10 @@ export function BotChatView({
                   text={block.text}
                   theme={theme}
                   typography={typography}
+                  entityIndex={entityIndex}
+                  onOpenAgent={onOpenWorker}
+                  onOpenWorkspace={onOpenWorkspace}
+                  onOpenFile={onOpenFile}
                 />
               );
             }
