@@ -6,8 +6,15 @@ import {
 import { Icon, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useState } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
-import { getMemoryRpc, runRoutineNowRpc, saveMemoryRpc, undoMemoryRpc } from "../shared/contracts";
-import { MarkdownView } from "./markdown";
+import {
+  getMemoryRpc,
+  type MemoryDocKind,
+  runRoutineNowRpc,
+  saveMemoryRpc,
+  undoMemoryRpc,
+} from "../shared/contracts";
+import type { FilePreviewRequest } from "./file-preview-modal";
+import { type MarkdownEntityIndex, MarkdownView } from "./markdown";
 import { messages } from "./translations";
 
 type PluginTheme = PluginScreenProps["theme"];
@@ -21,57 +28,74 @@ const MONO_FONT = Platform.select({
 interface MemoryTabProps {
   theme: PluginTheme;
   activeBotAgentId?: string | null;
+  entityIndex?: MarkdownEntityIndex;
+  onOpenAgent?: (hostId: string, agentId: string) => void;
+  onOpenWorkspace?: (hostId: string, workspaceId: string) => void;
+  onOpenFile?: (request: FilePreviewRequest) => void;
   onTidyStarted?: (agentId: string) => void;
 }
 
-export function MemoryTab({ theme, activeBotAgentId, onTidyStarted }: MemoryTabProps) {
+export function MemoryTab({
+  theme,
+  activeBotAgentId,
+  entityIndex,
+  onOpenAgent,
+  onOpenWorkspace,
+  onOpenFile,
+  onTidyStarted,
+}: MemoryTabProps) {
   const { t } = useTranslation(messages);
   const toast = useToast();
   const fetchMemory = useRpc(getMemoryRpc);
   const saveMemory = useRpc(saveMemoryRpc);
   const undoMemory = useRpc(undoMemoryRpc);
   const runRoutineNow = useRpc(runRoutineNowRpc);
-  const [tidying, setTidying] = useState(false);
 
+  const [activeDoc, setActiveDoc] = useState<MemoryDocKind>("projects");
+  const [tidying, setTidying] = useState(false);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [editing, setEditing] = useState(false);
   const [content, setContent] = useState("");
   const [draft, setDraft] = useState("");
-  const [filePath, setFilePath] = useState("~/.paseo/personal-bot/MEMORY.md");
+  const [filePath, setFilePath] = useState("~/.paseo/personal-bot/PROJECTS.md");
   const [updatedAt, setUpdatedAt] = useState<string | null>(null);
   const [undoCount, setUndoCount] = useState(0);
 
-  const load = useCallback(async () => {
-    setLoading(true);
-    try {
-      const res = await fetchMemory({});
-      if (res.ok && res.content !== undefined) {
-        setContent(res.content);
-        setDraft(res.content);
-        if (res.filePath) setFilePath(res.filePath);
-        setUpdatedAt(res.updatedAt ?? null);
-        setUndoCount(res.undoCount ?? 0);
-      } else if (res.error) {
-        toast.error(res.error);
+  const load = useCallback(
+    async (docToLoad: MemoryDocKind = activeDoc) => {
+      setLoading(true);
+      try {
+        const res = await fetchMemory({ doc: docToLoad });
+        if (res.ok && res.content !== undefined) {
+          setContent(res.content);
+          setDraft(res.content);
+          if (res.filePath) setFilePath(res.filePath);
+          setUpdatedAt(res.updatedAt ?? null);
+          setUndoCount(res.undoCount ?? 0);
+        } else if (res.error) {
+          toast.error(res.error);
+        }
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setLoading(false);
       }
-    } catch (error) {
-      toast.error(error instanceof Error ? error.message : String(error));
-    } finally {
-      setLoading(false);
-    }
-  }, [fetchMemory, toast]);
+    },
+    [activeDoc, fetchMemory, toast],
+  );
 
   useEffect(() => {
-    void load();
-  }, [load]);
+    setEditing(false);
+    void load(activeDoc);
+  }, [activeDoc, load]);
 
   const handleSave = useCallback(async () => {
     setSaving(true);
     try {
-      const res = await saveMemory({ content: draft });
+      const res = await saveMemory({ doc: activeDoc, content: draft });
       if (!res.ok || res.content === undefined) {
-        toast.error(res.error ?? "Failed to save memory");
+        toast.error(res.error ?? "Failed to save");
         return;
       }
       setContent(res.content);
@@ -89,12 +113,12 @@ export function MemoryTab({ theme, activeBotAgentId, onTidyStarted }: MemoryTabP
     } finally {
       setSaving(false);
     }
-  }, [draft, saveMemory, t, toast]);
+  }, [activeDoc, draft, saveMemory, t, toast]);
 
   const handleUndo = useCallback(async () => {
     setSaving(true);
     try {
-      const res = await undoMemory({});
+      const res = await undoMemory({ doc: activeDoc });
       if (!res.ok || res.content === undefined) {
         toast.error(res.error ?? "No previous snapshot");
         return;
@@ -110,7 +134,7 @@ export function MemoryTab({ theme, activeBotAgentId, onTidyStarted }: MemoryTabP
     } finally {
       setSaving(false);
     }
-  }, [t, toast, undoMemory]);
+  }, [activeDoc, t, toast, undoMemory]);
 
   const handleTidyNow = useCallback(async () => {
     setTidying(true);
@@ -120,7 +144,7 @@ export function MemoryTab({ theme, activeBotAgentId, onTidyStarted }: MemoryTabP
         ...(activeBotAgentId ? { agentId: activeBotAgentId } : {}),
       });
       if (!res.ok) {
-        toast.error(res.error ?? "Failed to start memory tidy");
+        toast.error(res.error ?? "Failed to start tidy");
         return;
       }
       toast.show(t("memoryTidyStartedToast"), { variant: "success" });
@@ -141,6 +165,64 @@ export function MemoryTab({ theme, activeBotAgentId, onTidyStarted }: MemoryTabP
 
   return (
     <View style={{ gap: 14 }}>
+      {/* Clean 2-pill switcher: Living PROJECTS.md vs Static MEMORY.md */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 6,
+          alignSelf: "flex-start",
+          padding: 3,
+          borderRadius: 10,
+          borderWidth: 1,
+          borderColor: theme.colors.border,
+          backgroundColor: theme.colors.surface1,
+        }}
+      >
+        {(
+          [
+            { id: "projects" as const, label: t("docProjectsTab"), icon: "FolderKanban" as const },
+            { id: "memory" as const, label: t("docMemoryTab"), icon: "BookOpen" as const },
+          ] as const
+        ).map((item) => {
+          const selected = activeDoc === item.id;
+          return (
+            <Pressable
+              key={item.id}
+              onPress={() => setActiveDoc(item.id)}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                paddingHorizontal: 11,
+                paddingVertical: 5,
+                borderRadius: 7,
+                backgroundColor: selected
+                  ? theme.colors.surface2
+                  : pressed
+                    ? theme.colors.surface2
+                    : "transparent",
+              })}
+            >
+              <Icon
+                name={item.icon}
+                size={13}
+                color={selected ? theme.colors.accent : theme.colors.foregroundMuted}
+              />
+              <Text
+                style={{
+                  color: selected ? theme.colors.foreground : theme.colors.foregroundMuted,
+                  fontSize: 12.5,
+                  fontWeight: selected ? "600" : "500",
+                }}
+              >
+                {item.label}
+              </Text>
+            </Pressable>
+          );
+        })}
+      </View>
+
       <View
         style={{
           flexDirection: "row",
@@ -152,10 +234,10 @@ export function MemoryTab({ theme, activeBotAgentId, onTidyStarted }: MemoryTabP
       >
         <View style={{ flex: 1, minWidth: 180, gap: 2 }}>
           <Text style={{ color: theme.colors.foreground, fontSize: 15, fontWeight: "600" }}>
-            {t("memoryTitle")}
+            {activeDoc === "projects" ? t("projectsTitle") : t("memoryTitle")}
           </Text>
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-            {t("memorySubtitle")}
+            {activeDoc === "projects" ? t("projectsSubtitle") : t("memorySubtitle")}
           </Text>
         </View>
 
@@ -252,7 +334,7 @@ export function MemoryTab({ theme, activeBotAgentId, onTidyStarted }: MemoryTabP
               ) : null}
               <Pressable
                 disabled={loading}
-                onPress={() => void load()}
+                onPress={() => void load(activeDoc)}
                 style={({ pressed }) => ({
                   padding: 6,
                   borderRadius: 8,
@@ -342,7 +424,14 @@ export function MemoryTab({ theme, activeBotAgentId, onTidyStarted }: MemoryTabP
             ]}
           />
         ) : (
-          <MarkdownView text={content} theme={theme} />
+          <MarkdownView
+            text={content}
+            theme={theme}
+            entityIndex={entityIndex}
+            onOpenAgent={onOpenAgent}
+            onOpenWorkspace={onOpenWorkspace}
+            onOpenFile={onOpenFile}
+          />
         )}
       </View>
     </View>

@@ -439,9 +439,14 @@ export const runRoutineNowRpc = defineRpc({
   }),
 });
 
+export const MemoryDocKindSchema = z.enum(["memory", "projects"]);
+export type MemoryDocKind = z.infer<typeof MemoryDocKindSchema>;
+
 export const getMemoryRpc = defineRpc({
   name: "personal-bot.get-memory",
-  input: z.object({}),
+  input: z.object({
+    doc: MemoryDocKindSchema.optional(),
+  }),
   output: z.object({
     ok: z.boolean(),
     content: z.string().optional(),
@@ -456,6 +461,7 @@ export const getMemoryRpc = defineRpc({
 export const saveMemoryRpc = defineRpc({
   name: "personal-bot.save-memory",
   input: z.object({
+    doc: MemoryDocKindSchema.optional(),
     content: z.string(),
   }),
   output: z.object({
@@ -472,7 +478,9 @@ export const saveMemoryRpc = defineRpc({
 
 export const undoMemoryRpc = defineRpc({
   name: "personal-bot.undo-memory",
-  input: z.object({}),
+  input: z.object({
+    doc: MemoryDocKindSchema.optional(),
+  }),
   output: z.object({
     ok: z.boolean(),
     content: z.string().optional(),

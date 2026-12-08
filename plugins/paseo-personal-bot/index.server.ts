@@ -40,6 +40,7 @@ import {
   createCommanderChat,
   discoverRunningRemoteWorkers,
   ensureCommanderBot,
+  listCommanderAgents,
   mergeTrackedWorkersIntoHub,
   getPendingHandoff,
 } from "./server/bot-manager";
@@ -47,10 +48,10 @@ import {
   buildPersonalBotSystemPrompt,
   createPersonalBotTools,
 } from "./server/bot-tools";
-import { CommanderWaker } from "./server/commander-wake";
+import { CommanderWaker, shouldSendWorkerNotification } from "./server/commander-wake";
 import { readFilePreview } from "./server/file-preview";
 import { MultiHostBridge } from "./server/host-bridge";
-import { readMemory, undoMemory, writeMemory } from "./server/memory-store";
+import { readDoc, readMemory, readProjects, undoDoc, writeDoc } from "./server/memory-store";
 import { RoutineScheduler } from "./server/routine-scheduler";
 import { RemoteWorkerMonitor } from "./server/worker-monitor";
 
@@ -64,9 +65,10 @@ export default function contribute(server: PluginServerContext) {
     return state.status === "ready" ? state.values : DEFAULT_PERSONAL_BOT_SETTINGS;
   }
 
-  const waker = new CommanderWaker();
+  const waker = new CommanderWaker({ coalesceMs: 5_000 });
   const scheduler = new RoutineScheduler(readSettings, server.notifications);
   const workerMonitor = new RemoteWorkerMonitor(readSettings, bridge, server.notifications, waker, {
+    ambientReconcileIntervalMs: 20_000,
     reconcileRunning: async (paseo) => {
       const settings = await readSettings();
       return discoverRunningRemoteWorkers(paseo, bridge, settings);
@@ -79,13 +81,19 @@ export default function contribute(server: PluginServerContext) {
       if (request.labels?.[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER) {
         return;
       }
-      const [settings, memory] = await Promise.all([
+      const [settings, memory, projects] = await Promise.all([
         readSettings(),
         readMemory().catch(() => null),
+        readProjects().catch(() => null),
       ]);
       const handoffId = request.labels?.[BOT_HANDOFF_ID_LABEL];
       const handoffContext = handoffId ? getPendingHandoff(handoffId) : undefined;
-      const prompt = buildPersonalBotSystemPrompt(settings, memory?.content, handoffContext);
+      const prompt = buildPersonalBotSystemPrompt(
+        settings,
+        memory?.content,
+        handoffContext,
+        projects?.content,
+      );
       return {
         ...request,
         appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt],
@@ -108,8 +116,19 @@ export default function contribute(server: PluginServerContext) {
 
       const refreshed = await paseo.agents.ref(agent.id).refresh().catch(() => null);
       const snapshot = refreshed?.agent;
-      const botAgentId = snapshot?.labels?.[BOT_DISPATCHED_BY_LABEL];
-      if (!botAgentId) return;
+      if (snapshot?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER || snapshot?.archivedAt) {
+        return;
+      }
+      const dispatchedBy = snapshot?.labels?.[BOT_DISPATCHED_BY_LABEL];
+      const isExternalSession = !dispatchedBy;
+      // For local sessions the user is actively chatting in directly, only interrupt Personal Bot
+      // on failures (to avoid spamming on live back-and-forth chats); Bot-dispatched workers always report.
+      if (isExternalSession && outcome.kind !== "failed") {
+        return;
+      }
+      const botAgentId =
+        dispatchedBy || (await listCommanderAgents(paseo).catch(() => []))[0]?.id;
+      if (!botAgentId || botAgentId === agent.id) return;
 
       const dir = await paseo.hosts.list().catch(() => null);
       const hostId = dir?.self.serverId;
@@ -179,7 +198,16 @@ export default function contribute(server: PluginServerContext) {
         });
       }
 
-      if (settings.notifyOnWorkerEvent) {
+      const resolvedRiskLevel =
+        snapshot?.labels?.[BOT_RISK_LEVEL_LABEL] === "low" ||
+        snapshot?.labels?.[BOT_RISK_LEVEL_LABEL] === "high"
+          ? snapshot.labels[BOT_RISK_LEVEL_LABEL]
+          : "medium";
+
+      if (
+        settings.notifyOnWorkerEvent &&
+        shouldSendWorkerNotification(status, resolvedRiskLevel)
+      ) {
         await server.notifications
           .send({
             title: `${settings.botName || "Personal Bot"} · ${taskTitle}`,
@@ -207,11 +235,8 @@ export default function contribute(server: PluginServerContext) {
           workspaceName,
           taskTitle,
           status,
-          riskLevel:
-            snapshot?.labels?.[BOT_RISK_LEVEL_LABEL] === "low" ||
-            snapshot?.labels?.[BOT_RISK_LEVEL_LABEL] === "high"
-              ? snapshot.labels[BOT_RISK_LEVEL_LABEL]
-              : "medium",
+          riskLevel: resolvedRiskLevel,
+          source: isExternalSession ? "external" : "dispatched",
           summary: wakeDetail,
           provider: snapshot?.model
             ? `${snapshot.provider}/${snapshot.model}`
@@ -235,8 +260,14 @@ export default function contribute(server: PluginServerContext) {
 
       const refreshed = await paseo.agents.ref(agent.id).refresh().catch(() => null);
       const snapshot = refreshed?.agent;
-      const botAgentId = snapshot?.labels?.[BOT_DISPATCHED_BY_LABEL];
-      if (!botAgentId) return;
+      if (snapshot?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER || snapshot?.archivedAt) {
+        return;
+      }
+      const dispatchedBy = snapshot?.labels?.[BOT_DISPATCHED_BY_LABEL];
+      const isExternalSession = !dispatchedBy;
+      const botAgentId =
+        dispatchedBy || (await listCommanderAgents(paseo).catch(() => []))[0]?.id;
+      if (!botAgentId || botAgentId === agent.id) return;
 
       const dir = await paseo.hosts.list().catch(() => null);
       const taskTitle =
@@ -283,6 +314,7 @@ export default function contribute(server: PluginServerContext) {
           workspaceName,
           taskTitle,
           status: "needs_input",
+          source: isExternalSession ? "external" : "dispatched",
           summary: request.title || request.name,
           provider: snapshot?.model
             ? `${snapshot.provider}/${snapshot.model}`
@@ -358,27 +390,27 @@ export default function contribute(server: PluginServerContext) {
     return scheduler.runNow(id, paseo, agentId);
   });
 
-  server.handle(getMemoryRpc, async () => {
+  server.handle(getMemoryRpc, async ({ doc }) => {
     try {
-      const snap = await readMemory();
+      const snap = await readDoc(doc ?? "memory");
       return { ok: true, ...snap };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   });
 
-  server.handle(saveMemoryRpc, async ({ content }) => {
+  server.handle(saveMemoryRpc, async ({ doc, content }) => {
     try {
-      const snap = await writeMemory(content);
+      const snap = await writeDoc(doc ?? "memory", content);
       return { ok: true, ...snap };
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }
   });
 
-  server.handle(undoMemoryRpc, async () => {
+  server.handle(undoMemoryRpc, async ({ doc }) => {
     try {
-      const res = await undoMemory();
+      const res = await undoDoc(doc ?? "memory");
       if (!res.ok || !res.snapshot) {
         return { ok: false, error: res.error ?? "No previous snapshot" };
       }

@@ -1275,6 +1275,10 @@ export function PersonalBotHubScreen({
             <MemoryTab
               theme={theme}
               activeBotAgentId={activeBotAgentId}
+              entityIndex={markdownEntityIndex}
+              onOpenAgent={openWorkerPreservingSidebar}
+              onOpenWorkspace={openWorkspacePreservingSidebar}
+              onOpenFile={(target) => setFilePreviewTarget(target)}
               onTidyStarted={(agentId) => {
                 selectedBotCache.set(host.id, agentId);
                 setSelectedBotAgentId(agentId);

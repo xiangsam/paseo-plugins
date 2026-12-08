@@ -21,6 +21,8 @@ export interface WorkerWakeEvent {
   riskLevel?: TaskRiskLevel;
   summary?: string;
   provider?: string;
+  /** Whether this worker was dispatched by Personal Bot or started directly / imported from CLI. */
+  source?: "dispatched" | "external";
   /** Per-round/turn discriminator (e.g. roundId + remote updatedAt) to prevent cross-round dedupe collisions. */
   eventKey?: string;
 }
@@ -28,6 +30,44 @@ export interface WorkerWakeEvent {
 export type WakeResult = "sent" | "deduped" | "skipped" | "failed";
 
 const DEFAULT_DEDUPE_COOLDOWN_MS = 45_000;
+
+/**
+ * Built-in interruption judgment (no manual Focus Mode toggle required):
+ * Only pop an OS desktop/mobile notification when human attention is genuinely needed
+ * (failure, permission approval, or a high-risk deliverable). Routine low/medium completions
+ * silently update PROJECTS.md + dispatch cards without hijacking user focus.
+ */
+export function shouldSendWorkerNotification(
+  status: DispatchCardStatus,
+  riskLevel?: TaskRiskLevel,
+): boolean {
+  if (status === "failed" || status === "needs_input") return true;
+  if (status === "completed" && riskLevel === "high") return true;
+  return false;
+}
+
+function formatEventBullet(event: WorkerWakeEvent): string {
+  const statusTag =
+    event.status === "completed"
+      ? "COMPLETED"
+      : event.status === "failed"
+        ? "FAILED"
+        : event.status === "needs_input"
+          ? "NEEDS APPROVAL"
+          : event.status.toUpperCase();
+
+  const location = event.hostLabel
+    ? `${event.hostLabel} / ${event.workspaceName}`
+    : event.workspaceName;
+  const workerLink = `[${event.taskTitle}](paseo://agent/${event.hostId ?? "local"}/${event.workerAgentId})`;
+  const lines = [
+    `- [${statusTag}] ${workerLink} · ${location} (hostId: ${event.hostId ?? "local"}, workspaceId: ${event.workspaceId}, workerId: ${event.workerAgentId}${event.provider ? `, provider: ${event.provider}` : ""})`,
+  ];
+  if (event.summary?.trim()) {
+    lines.push(`  Output:\n  ${event.summary.trim().slice(0, 700).replace(/\n/g, "\n  ")}`);
+  }
+  return lines.join("\n");
+}
 
 export function buildWorkerWakePrompt(
   event: WorkerWakeEvent,
@@ -47,8 +87,12 @@ export function buildWorkerWakePrompt(
     : event.workspaceName;
 
   const workerLink = `[${event.taskTitle}](paseo://agent/${event.hostId ?? "local"}/${event.workerAgentId})`;
+  const headerPrefix =
+    event.source === "external"
+      ? "[Session Activity · Auto-Sync]"
+      : "[Worker Event · Auto-Report]";
   const lines = [
-    `[Worker Event · Auto-Report] [${statusTag}] ${event.taskTitle}`,
+    `${headerPrefix} [${statusTag}] ${event.taskTitle}`,
     `- Location: ${location} (hostId: ${event.hostId ?? "local"}, workspaceId: ${event.workspaceId})`,
     `- Worker Agent ID: ${event.workerAgentId}${event.provider ? ` · Provider: ${event.provider}` : ""}`,
     `- Clickable Worker Link: ${workerLink}`,
@@ -64,38 +108,45 @@ export function buildWorkerWakePrompt(
 
   const instructions: string[] = [
     "",
-    "Instructions for Commander (keep it crisp and zero-fluff so you never add cognitive bloat):",
+    "Chief-of-Staff Reporting Protocol (anti-overload — ZERO sprawling essays):",
   ];
 
   if (event.status === "needs_input") {
     instructions.push(
-      "1. State clearly in 2–3 lines what permission/input the worker is waiting for and what approving it will do.",
+      `1. Reply in 2–4 crisp lines in the user's language linking ${workerLink}: what approval/input is needed, what approving does, and your recommended choice.`,
     );
   } else if (event.status === "failed") {
     instructions.push(
-      "1. Summarize the root cause concisely and propose a concrete fix. Do NOT blindly re-dispatch the exact same failing task without fixing the cause or asking the user.",
+      `1. Single-Turn Autonomous Closure: if the root cause is not yet clear from the snippet, call personal_bot_inspect_worker FIRST before replying so you never dump raw symptoms on the user.`,
+      `2. Reply in <= 5 lines in the user's language linking ${workerLink}: 1-line root cause + concrete Option A (Recommended) / Option B to fix. Never blindly re-dispatch the exact same failing task.`,
+    );
+  } else if (event.source === "external") {
+    instructions.push(
+      `1. This session was started directly by the user or imported from CLI. Keep it ultra-light: silently update PROJECTS.md via personal_bot_projects_update if it changed a track's progress/baseline/decision, and reply in <= 2–3 crisp lines in the user's language linking ${workerLink} (stating outcome + whether any decision is needed; skip boilerplate).`,
     );
   } else if (applyRigor) {
     instructions.push(
-      "1. Give a crisp, scannable report in the user's language (NEVER paste English boilerplate labels like 'Outcome & Evidence' or 'Worth a quick glance' into a Chinese reply; omit any section with nothing meaningful):",
-      `   - Start with a 1-line bottom-line conclusion naming host + workspace and linking to the worker as ${workerLink} so the user can jump straight to it with one click.`,
-      "   - Use clean short `####` subheadings and flat 1-level bullets (or a compact Markdown table when comparing 2+ items/metrics) instead of deeply nested bullet walls; keep file references concise (use `[filename](file:///...)` or plain filename rather than dumping raw multi-line paths).",
-      "   - Cover only what matters: verified results & key metrics (plus any unverified gap), non-obvious assumptions/tradeoffs (skip if none), and real risks/blockers worth a quick glance.",
+      "1. Default to an Elevator Brief (<= 5–8 lines total in the user's language; NEVER paste English boilerplate labels or headings or 1,000-char walls of text; details stay in file links or expand only if asked):",
+      `   - Line 1: Bottom-line conclusion + key verified metric/artifact + clickable ${workerLink} (naming host & workspace).`,
+      "   - Middle (1–3 tight flat 1-level bullets max, omit if empty): only non-obvious gap, tradeoff, or anomaly worth a glance. If you spot an unexpected anomaly/cost spike/failure, inspect 1 step deeper FIRST so you bring root cause + options instead of forcing follow-up questions.",
+      "   - Last line: **Needs your call?** — either state clearly that no action is needed right now, OR give 2 crisp choices Option A (Recommended) / Option B.",
     );
     if (senseGuard === "strict" && risk === "high") {
       instructions.push(
-        "   - End with 1–2 short confirmation questions so the user can sign off on the key decision before shipping.",
+        "   - Strict mode: include 1–2 short sign-off questions before shipping.",
       );
     }
   } else {
-    instructions.push(`1. Report the outcome concisely in 1–3 lines of clean Markdown in the user's language, linking to the worker as ${workerLink} so the user can jump straight to it.`);
+    instructions.push(
+      `1. Reply in 2–3 ultra-crisp lines in the user's language linking ${workerLink}: bottom-line outcome + whether any user action is needed (usually none).`,
+    );
   }
 
   instructions.push(
-    "2. If this finishes or shifts a durable project milestone, update MEMORY.md via personal_bot_memory_update.",
+    "2. Keep PROJECTS.md alive silently: if this changes a project track's progress, baseline, active worker, or open decision, update ~/.paseo/personal-bot/PROJECTS.md via personal_bot_projects_update (only touch MEMORY.md for stable infra/preference facts).",
     event.status === "completed"
-      ? "3. If the user's earlier plan explicitly included a next step after this, execute or propose it concisely."
-      : "3. Help the user unblock or decide the next step cleanly.",
+      ? "3. If the user's earlier plan explicitly authorized an automatic next step, execute it now and mention it in 1 line; otherwise wait cleanly."
+      : "3. Help the user unblock or pick A/B in one reply.",
   );
 
   lines.push(...instructions);
@@ -103,23 +154,67 @@ export function buildWorkerWakePrompt(
   return lines.join("\n");
 }
 
+export function buildBatchedWorkerWakePrompt(
+  events: readonly WorkerWakeEvent[],
+  senseGuard: SenseGuardMode = "balanced",
+): string {
+  if (events.length === 1) {
+    return buildWorkerWakePrompt(events[0]!, senseGuard);
+  }
+  const hasUrgent = events.some(
+    (e) => e.status === "failed" || e.status === "needs_input",
+  );
+  const lines = [
+    `[Worker Events · Batched Auto-Report (${events.length})]`,
+    ...events.map(formatEventBullet),
+    "",
+    "Chief-of-Staff Reporting Protocol (anti-overload — combine all updates into ONE compact brief):",
+    `1. Summarize all ${events.length} updates together in <= 8 lines total in the user's language (1 tight bullet per worker with its clickable paseo:// link + bottom-line outcome; put any failed/needs-approval items FIRST).`,
+    hasUrgent
+      ? "2. For any failed/blocked worker, inspect 1 step deeper if root cause is unclear and end with concrete Option A (Recommended) / Option B for what needs the user's call."
+      : "2. End with a single line stating whether anything needs the user's call (or no action needed, PROJECTS.md updated).",
+    "3. Silently update PROJECTS.md via personal_bot_projects_update with any meaningful track progress or open decisions.",
+  ];
+  return lines.join("\n");
+}
+
+interface PendingBatchEntry {
+  event: WorkerWakeEvent;
+  dedupeKey: string;
+  recordedAt: number;
+  resolve: (result: WakeResult) => void;
+}
+
+interface PendingBatch {
+  paseo: PaseoApi;
+  settings: PersonalBotSettings;
+  entries: PendingBatchEntry[];
+  timer: ReturnType<typeof setTimeout> | null;
+}
+
 /**
- * Safely wakes the commander Personal Bot session when a dispatched worker finishes,
- * fails, or needs permission — with deduplication, loop prevention, and per-bot queueing.
+ * Safely wakes the commander Personal Bot session when dispatched workers finish,
+ * fail, or need permission — with deduplication, loop prevention, per-bot queueing,
+ * and automatic short-window burst coalescing for non-urgent completions.
  */
 export class CommanderWaker {
   private recentKeys = new Map<string, number>();
   private queues = new Map<string, Promise<unknown>>();
+  private pendingBatches = new Map<string, PendingBatch>();
   private readonly cooldownMs: number;
+  private readonly coalesceMs: number;
   private readonly nowFn: () => number;
   private readonly ensureCommanderFn: typeof ensureCommanderBot;
 
   constructor(options?: {
     cooldownMs?: number;
+    /** Short window (ms) to batch concurrent non-urgent completions into 1 wake. 0 disables batching. */
+    coalesceMs?: number;
     now?: () => number;
     ensureCommander?: typeof ensureCommanderBot;
   }) {
     this.cooldownMs = options?.cooldownMs ?? DEFAULT_DEDUPE_COOLDOWN_MS;
+    this.coalesceMs = options?.coalesceMs ?? 0;
     this.nowFn = options?.now ?? (() => Date.now());
     this.ensureCommanderFn = options?.ensureCommander ?? ensureCommanderBot;
   }
@@ -130,6 +225,63 @@ export class CommanderWaker {
         this.recentKeys.delete(k);
       }
     }
+  }
+
+  private enqueueBatchDelivery(
+    botAgentId: string,
+    paseo: PaseoApi,
+    settings: PersonalBotSettings,
+    entries: PendingBatchEntry[],
+  ): void {
+    const prevQueue = this.queues.get(botAgentId) ?? Promise.resolve();
+    const nextQueue = prevQueue
+      .catch(() => undefined)
+      .then(async (): Promise<WakeResult> => {
+        const events = entries.map((e) => e.event);
+        const prompt = buildBatchedWorkerWakePrompt(
+          events,
+          settings.senseGuard ?? "balanced",
+        );
+        let targetBotId = botAgentId;
+        try {
+          const snap = await paseo.agents.ref(targetBotId).refresh().catch(() => null);
+          if (!snap?.agent || snap.agent.archivedAt) {
+            const fallback = await this.ensureCommanderFn(paseo, settings);
+            targetBotId = fallback.agentId;
+          }
+          await paseo.agents.ref(targetBotId).send(prompt);
+          for (const item of entries) item.resolve("sent");
+          return "sent";
+        } catch {
+          // Release dedupe locks on failed delivery so retries are never blocked.
+          for (const item of entries) {
+            if (this.recentKeys.get(item.dedupeKey) === item.recordedAt) {
+              this.recentKeys.delete(item.dedupeKey);
+            }
+            item.resolve("failed");
+          }
+          return "failed";
+        }
+      });
+
+    this.queues.set(botAgentId, nextQueue);
+    void nextQueue.finally(() => {
+      if (this.queues.get(botAgentId) === nextQueue) {
+        this.queues.delete(botAgentId);
+      }
+    });
+  }
+
+  private flushPendingBatch(botAgentId: string): void {
+    const batch = this.pendingBatches.get(botAgentId);
+    if (!batch) return;
+    if (batch.timer) {
+      clearTimeout(batch.timer);
+      batch.timer = null;
+    }
+    this.pendingBatches.delete(botAgentId);
+    if (batch.entries.length === 0) return;
+    this.enqueueBatchDelivery(botAgentId, batch.paseo, batch.settings, batch.entries);
   }
 
   wake(
@@ -158,39 +310,52 @@ export class CommanderWaker {
     }
     this.recentKeys.set(dedupeKey, now);
 
-    const prevQueue = this.queues.get(event.botAgentId) ?? Promise.resolve();
-    const nextQueue = prevQueue
-      .catch(() => undefined)
-      .then(async (): Promise<WakeResult> => {
-        const prompt = buildWorkerWakePrompt(event, settings.senseGuard ?? "balanced");
-        let targetBotId = event.botAgentId;
-        try {
-          const snap = await paseo.agents.ref(targetBotId).refresh().catch(() => null);
-          if (!snap?.agent || snap.agent.archivedAt) {
-            const fallback = await this.ensureCommanderFn(paseo, settings);
-            targetBotId = fallback.agentId;
-          }
-          await paseo.agents.ref(targetBotId).send(prompt);
-          return "sent";
-        } catch {
-          // Release dedupe lock on failed delivery so retries are never blocked.
-          if (this.recentKeys.get(dedupeKey) === now) {
-            this.recentKeys.delete(dedupeKey);
-          }
-          return "failed";
-        }
-      });
+    const isUrgent = event.status === "failed" || event.status === "needs_input";
 
-    this.queues.set(event.botAgentId, nextQueue);
-    void nextQueue.finally(() => {
-      if (this.queues.get(event.botAgentId) === nextQueue) {
-        this.queues.delete(event.botAgentId);
+    return new Promise<WakeResult>((resolve) => {
+      const entry: PendingBatchEntry = {
+        event,
+        dedupeKey,
+        recordedAt: now,
+        resolve,
+      };
+
+      const existing = this.pendingBatches.get(event.botAgentId);
+      if (existing) {
+        existing.paseo = paseo;
+        existing.settings = settings;
+        existing.entries.push(entry);
+        if (isUrgent || this.coalesceMs <= 0) {
+          this.flushPendingBatch(event.botAgentId);
+        }
+        return;
       }
+
+      if (isUrgent || this.coalesceMs <= 0) {
+        this.enqueueBatchDelivery(event.botAgentId, paseo, settings, [entry]);
+        return;
+      }
+
+      const batch: PendingBatch = {
+        paseo,
+        settings,
+        entries: [entry],
+        timer: setTimeout(() => {
+          this.flushPendingBatch(event.botAgentId);
+        }, this.coalesceMs),
+      };
+      this.pendingBatches.set(event.botAgentId, batch);
     });
-    return nextQueue;
   }
 
   dispose(): void {
+    for (const batch of this.pendingBatches.values()) {
+      if (batch.timer) clearTimeout(batch.timer);
+      for (const item of batch.entries) {
+        item.resolve("skipped");
+      }
+    }
+    this.pendingBatches.clear();
     this.recentKeys.clear();
     this.queues.clear();
   }

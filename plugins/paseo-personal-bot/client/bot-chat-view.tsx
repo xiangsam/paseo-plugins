@@ -158,6 +158,10 @@ function formatToolDisplay(
       return { label: t("toolArchiveAgent"), shortKey: "archive", icon: "Archive" };
     case "personal_bot_archive_workspace":
       return { label: t("toolArchiveWorkspace"), shortKey: "archive", icon: "Trash2" };
+    case "personal_bot_projects_read":
+      return { label: t("toolProjectsRead"), shortKey: "projects", icon: "FolderKanban" };
+    case "personal_bot_projects_update":
+      return { label: t("toolProjectsUpdate"), shortKey: "projects", icon: "FolderKanban" };
     case "personal_bot_memory_read":
       return { label: t("toolMemoryRead"), shortKey: "memory", icon: "BookOpen" };
     case "personal_bot_memory_update":

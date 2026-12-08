@@ -12,7 +12,7 @@ import {
   type PersonalBotSettings,
 } from "../shared/contracts";
 import { inspectWorkerAcrossHosts, mergeTrackedWorkersIntoHub, messageWorkerAcrossHosts } from "../server/bot-manager";
-import { CommanderWaker } from "../server/commander-wake";
+import { CommanderWaker, shouldSendWorkerNotification } from "../server/commander-wake";
 import { MultiHostBridge } from "../server/host-bridge";
 import { RemoteWorkerMonitor } from "../server/worker-monitor";
 
@@ -298,7 +298,11 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
         "Fast Round 3 completion within 45s cooldown must NOT be falsely deduped or missed",
       );
       assert.equal(cards.length, 3);
-      assert.equal(notices.length, 3);
+      assert.equal(
+        notices.length,
+        0,
+        "Routine medium-risk completions should not pop OS notifications",
+      );
     } finally {
       bridgeAc.abort();
       monitor.dispose();
@@ -534,6 +538,7 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
         agentId: "retry-worker-1",
         botAgentId: "bot-main",
         taskTitle: "Retry Test Task",
+        riskLevel: "high",
         provider: "claude/sonnet-4",
         observedRunning: true,
       });
@@ -961,5 +966,79 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
     assert.equal(sft.status, "running");
     assert.equal(sft.taskTitle, "sft · c1e526d");
     assert.equal(sft.workspaceName, "sft");
+  });
+
+  it("applies built-in interruption judgment for OS notifications without requiring a manual focus toggle", () => {
+    assert.equal(shouldSendWorkerNotification("completed", "low"), false);
+    assert.equal(shouldSendWorkerNotification("completed", "medium"), false);
+    assert.equal(shouldSendWorkerNotification("completed", "high"), true);
+    assert.equal(shouldSendWorkerNotification("failed", "low"), true);
+    assert.equal(shouldSendWorkerNotification("needs_input", "low"), true);
+  });
+
+  it("coalesces concurrent non-urgent completions into one batched wake while flushing failures immediately", async () => {
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const paseo = makeMockPaseo({ sentPrompts });
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const waker = new CommanderWaker({ coalesceMs: 60 });
+
+    try {
+      const p1 = waker.wake(paseo, settings, {
+        botAgentId: "bot-main",
+        workerAgentId: "w-1",
+        hostId: "srv_dev",
+        hostLabel: "dev",
+        workspaceId: "wks_1",
+        workspaceName: "track-1",
+        taskTitle: "Track 1",
+        status: "completed",
+        riskLevel: "medium",
+        summary: "Track 1 done",
+      });
+      const p2 = waker.wake(paseo, settings, {
+        botAgentId: "bot-main",
+        workerAgentId: "w-2",
+        hostId: "srv_dev",
+        hostLabel: "dev",
+        workspaceId: "wks_2",
+        workspaceName: "track-2",
+        taskTitle: "Track 2",
+        status: "completed",
+        riskLevel: "low",
+        summary: "Track 2 done",
+      });
+
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.equal(r1, "sent");
+      assert.equal(r2, "sent");
+      assert.equal(sentPrompts.length, 1, "two concurrent completions must coalesce into 1 wake");
+      assert.match(sentPrompts[0]!.prompt, /Batched Auto-Report \(2\)/);
+      assert.match(sentPrompts[0]!.prompt, /Track 1/);
+      assert.match(sentPrompts[0]!.prompt, /Track 2/);
+
+      // Urgent failure flushes immediately even with a long coalesce window
+      const slowWaker = new CommanderWaker({ coalesceMs: 30_000 });
+      try {
+        const urgentRes = await slowWaker.wake(paseo, settings, {
+          botAgentId: "bot-main",
+          workerAgentId: "w-3",
+          hostId: "srv_dev",
+          hostLabel: "dev",
+          workspaceId: "wks_3",
+          workspaceName: "sft",
+          taskTitle: "SFT Job",
+          status: "failed",
+          riskLevel: "low",
+          summary: "CUDA OOM",
+        });
+        assert.equal(urgentRes, "sent");
+        assert.equal(sentPrompts.length, 2);
+        assert.match(sentPrompts[1]!.prompt, /Single-Turn Autonomous Closure/);
+      } finally {
+        slowWaker.dispose();
+      }
+    } finally {
+      waker.dispose();
+    }
   });
 });

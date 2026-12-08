@@ -11,7 +11,7 @@ import {
   type TaskRiskLevel,
 } from "../shared/contracts";
 import { appendDispatchCard, inspectWorkerAcrossHosts } from "./bot-manager";
-import type { CommanderWaker } from "./commander-wake";
+import { shouldSendWorkerNotification, type CommanderWaker } from "./commander-wake";
 import type { MultiHostBridge } from "./host-bridge";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -37,6 +37,7 @@ export interface TrackedRemoteWorker {
   taskTitle: string;
   riskLevel?: TaskRiskLevel;
   provider: string;
+  source?: "dispatched" | "external";
   lastStatus: DispatchCardStatus;
   lastPermissionCount: number;
   startedAt: number;
@@ -80,11 +81,13 @@ export interface ObservedRemoteWorker {
   riskLevel?: TaskRiskLevel;
   provider: string;
   status: DispatchCardStatus;
+  source?: "dispatched" | "external";
 }
 
 export interface RemoteWorkerMonitorOptions {
   storagePath?: string;
   pollIntervalMs?: number;
+  ambientReconcileIntervalMs?: number;
   startupGraceMs?: number;
   reconnectDelayMs?: number;
   now?: () => number;
@@ -111,6 +114,7 @@ export class RemoteWorkerMonitor {
   private tracked = new Map<string, TrackedRemoteWorker>();
   private livePaseo: PaseoApi | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
+  private ambientTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private polling = false;
   private repollRequested = false;
@@ -121,6 +125,7 @@ export class RemoteWorkerMonitor {
 
   private readonly storagePath: string;
   private readonly pollIntervalMs: number;
+  private readonly ambientReconcileIntervalMs: number;
   private readonly startupGraceMs: number;
   private readonly reconnectDelayMs: number;
   private readonly nowFn: () => number;
@@ -136,6 +141,7 @@ export class RemoteWorkerMonitor {
   ) {
     this.storagePath = options?.storagePath ?? DEFAULT_TRACKED_WORKERS_PATH;
     this.pollIntervalMs = options?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.ambientReconcileIntervalMs = options?.ambientReconcileIntervalMs ?? 0;
     this.startupGraceMs = options?.startupGraceMs ?? DEFAULT_STARTUP_GRACE_MS;
     this.reconnectDelayMs = options?.reconnectDelayMs ?? DEFAULT_RECONNECT_DELAY_MS;
     this.nowFn = options?.now ?? (() => Date.now());
@@ -229,11 +235,28 @@ export class RemoteWorkerMonitor {
   attachPaseo(paseo: PaseoApi): void {
     if (this.disposed) return;
     this.livePaseo = paseo;
+    this.ensureAmbientTimer();
     void this.ensureLoaded().then(() => {
       if (!this.disposed && this.tracked.size > 0) {
         this.ensureTimer();
       }
     });
+  }
+
+  private ensureAmbientTimer(): void {
+    if (
+      this.disposed ||
+      this.ambientTimer ||
+      this.ambientReconcileIntervalMs <= 0 ||
+      !this.reconcileRunningFn
+    ) {
+      return;
+    }
+    this.ambientTimer = setInterval(() => {
+      if (this.disposed || this.polling || !this.livePaseo) return;
+      if (!this.bridge.hasClientBridge()) return;
+      void this.reconcileAndPoll();
+    }, this.ambientReconcileIntervalMs);
   }
 
   private scheduleReconnectReconcile(paseo: PaseoApi): void {
@@ -342,6 +365,7 @@ export class RemoteWorkerMonitor {
         taskTitle: w.taskTitle || `Task ${w.agentId.slice(0, 7)}`,
         riskLevel: w.riskLevel ?? "medium",
         provider: w.provider || "",
+        source: w.source ?? "dispatched",
         lastStatus: w.status,
         lastPermissionCount: 0,
         startedAt: now,
@@ -609,6 +633,7 @@ export class RemoteWorkerMonitor {
               taskTitle: entry.taskTitle,
               status: nextStatus,
               riskLevel: entry.riskLevel ?? "medium",
+              source: entry.source ?? "dispatched",
               summary:
                 wakeSummary ?? `Waiting for permission (${pendingPermissions} pending)`,
               provider: entry.provider,
@@ -649,7 +674,10 @@ export class RemoteWorkerMonitor {
             });
           }
 
-          if (settings.notifyOnWorkerEvent) {
+          if (
+            settings.notifyOnWorkerEvent &&
+            shouldSendWorkerNotification(nextStatus, entry.riskLevel)
+          ) {
             const title =
               nextStatus === "failed"
                 ? `Worker failed · ${entry.taskTitle}`
@@ -679,6 +707,7 @@ export class RemoteWorkerMonitor {
             taskTitle: entry.taskTitle,
             status: nextStatus,
             riskLevel: entry.riskLevel ?? "medium",
+            source: entry.source ?? "dispatched",
             summary: wakeSummary,
             provider: entry.provider,
             eventKey,
@@ -719,6 +748,10 @@ export class RemoteWorkerMonitor {
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;
+    }
+    if (this.ambientTimer) {
+      clearInterval(this.ambientTimer);
+      this.ambientTimer = null;
     }
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);

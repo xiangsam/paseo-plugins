@@ -1402,8 +1402,6 @@ export function mergeTrackedWorkersIntoHub<
     workspaces: HubWorkspaceItem[];
   },
 >(hub: THub, trackedWorkers: readonly TrackedWorkerSummary[], nowMs = Date.now()): THub {
-  if (trackedWorkers.length === 0) return hub;
-
   const liveAgentByKey = new Map<
     string,
     {
@@ -1433,6 +1431,29 @@ export function mergeTrackedWorkersIntoHub<
     merged.set(key, {
       ...w,
       taskTitle: sanitizeWorkerDisplayTitle(w.taskTitle, w.workspaceName, w.agentId),
+    });
+  }
+
+  // Unified ownership: surface ALL currently active (running / needs_input) sessions across
+  // every host — including user-created and CLI-imported sessions — so the user never has to
+  // mentally track "Bot-dispatched vs. my own sessions".
+  for (const [key, live] of liveAgentByKey.entries()) {
+    if (merged.has(key)) continue;
+    if (live.agent.status !== "running" && live.agent.status !== "needs_input") continue;
+    merged.set(key, {
+      hostId: live.hostId,
+      hostLabel: live.hostLabel,
+      agentId: live.agent.agentId,
+      workspaceId: live.workspaceId,
+      workspaceName: live.workspaceName,
+      taskTitle: sanitizeWorkerDisplayTitle(
+        live.agent.title,
+        live.workspaceName,
+        live.agent.agentId,
+      ),
+      provider: live.agent.provider,
+      status: live.agent.status,
+      updatedAt: live.agent.updatedAt,
     });
   }
 
@@ -1512,6 +1533,7 @@ export async function discoverRunningRemoteWorkers(
     taskTitle: string;
     provider: string;
     status: DispatchCardStatus;
+    source?: "dispatched" | "external";
   }>
 > {
   const [{ hosts }, commanderAgents] = await Promise.all([
@@ -1540,12 +1562,17 @@ export async function discoverRunningRemoteWorkers(
     taskTitle: string;
     provider: string;
     status: DispatchCardStatus;
+    source?: "dispatched" | "external";
   }> = [];
 
+  const seen = new Set<string>();
   for (const item of collected) {
     if (!item) continue;
     for (const w of item.dispatchedWorkers) {
       if (w.status !== "running" && w.status !== "needs_input") continue;
+      const key = `${w.hostId}:${w.agentId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
       results.push({
         hostId: w.hostId,
         hostLabel: w.hostLabel,
@@ -1553,10 +1580,34 @@ export async function discoverRunningRemoteWorkers(
         workspaceName: w.workspaceName,
         agentId: w.agentId,
         botAgentId: activeBotId,
-        taskTitle: w.taskTitle,
+        taskTitle: sanitizeWorkerDisplayTitle(w.taskTitle, w.workspaceName, w.agentId),
         provider: w.provider,
         status: w.status,
+        source: "dispatched",
       });
+    }
+    // Unified ownership: also adopt ANY running or needs_input user-created / CLI-imported
+    // session on remote hosts so Personal Bot tracks it to completion, catches errors/approvals,
+    // and keeps PROJECTS.md up to date automatically.
+    for (const ws of item.workspaces) {
+      for (const ag of ws.agents ?? []) {
+        if (ag.status !== "running" && ag.status !== "needs_input") continue;
+        const key = `${ws.hostId}:${ag.agentId}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        results.push({
+          hostId: ws.hostId,
+          hostLabel: ws.hostLabel,
+          workspaceId: ws.id,
+          workspaceName: ws.title,
+          agentId: ag.agentId,
+          botAgentId: activeBotId,
+          taskTitle: sanitizeWorkerDisplayTitle(ag.title, ws.title, ag.agentId),
+          provider: ag.provider,
+          status: ag.status,
+          source: "external",
+        });
+      }
     }
   }
   return results;

@@ -8,10 +8,14 @@ import { buildPersonalBotSystemPrompt } from "../server/bot-tools";
 import { reconcileLoadedRoutines } from "../server/routine-scheduler";
 import {
   appendMemory,
+  appendProjects,
   readMemory,
+  readProjects,
   redactMemorySecrets,
   undoMemory,
+  undoProjects,
   writeMemory,
+  writeProjects,
 } from "../server/memory-store";
 
 describe("Memory snapshots, Undo rollback, and Security guardrails", () => {
@@ -137,5 +141,54 @@ describe("Memory snapshots, Undo rollback, and Security guardrails", () => {
     assert.equal(changed, true);
     const ids = routines.map((r) => r.id);
     assert.deepEqual(ids, ["custom-1", "builtin-daily-review", "builtin-memory-upkeep"]);
+  });
+
+  it("manages PROJECTS.md independently from MEMORY.md with snapshots, Undo, and prompt injection", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pb-proj-test-"));
+    try {
+      const memBefore = await readMemory(tmpDir);
+      const projInitial = await readProjects(tmpDir);
+      assert.match(projInitial.filePath, /PROJECTS.md$/);
+      assert.equal(projInitial.undoCount, 0);
+
+      const updated = await writeProjects(
+        "# Active Projects\n\n## hot_graphv3\n- master 提速: replay-full2 running\n",
+        { baseDir: tmpDir },
+      );
+      assert.equal(updated.undoCount, 1);
+      assert.match(updated.content, /hot_graphv3/);
+
+      const appended = await appendProjects(
+        "easygraph waiting on service team",
+        "hot_graphv3",
+        tmpDir,
+      );
+      assert.equal(appended.undoCount, 2);
+      assert.match(appended.content, /easygraph waiting on service team/);
+
+      // MEMORY.md history remains untouched
+      const memAfter = await readMemory(tmpDir);
+      assert.equal(memAfter.undoCount, memBefore.undoCount);
+
+      const undone = await undoProjects(tmpDir);
+      assert.equal(undone.ok, true);
+      assert.doesNotMatch(undone.snapshot!.content, /easygraph waiting on service team/);
+      assert.match(undone.snapshot!.content, /replay-full2/);
+
+      const settings = PersonalBotSettingsSchema.parse({});
+      const prompt = buildPersonalBotSystemPrompt(
+        settings,
+        memAfter.content,
+        undefined,
+        updated.content,
+      );
+      assert.match(prompt, /Living Project & Track Map \(PROJECTS\.md\)/);
+      assert.match(prompt, /Session Decoupling/);
+      assert.match(prompt, /Elevator Briefs/);
+      assert.match(prompt, /Single-Turn Autonomous Closure/);
+      assert.match(prompt, /hot_graphv3/);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });

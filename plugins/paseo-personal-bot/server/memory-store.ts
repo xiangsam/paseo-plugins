@@ -3,25 +3,33 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
+import type { MemoryDocKind } from "../shared/contracts";
+
 const DEFAULT_BOT_HOME_DIR = path.join(os.homedir(), ".paseo", "personal-bot");
 export const MEMORY_FILE_PATH = path.join(DEFAULT_BOT_HOME_DIR, "MEMORY.md");
+export const PROJECTS_FILE_PATH = path.join(DEFAULT_BOT_HOME_DIR, "PROJECTS.md");
 export const MAX_MEMORY_CHARS = 24_000;
 const MAX_HISTORY_SNAPSHOTS = 20;
 
 export const DEFAULT_MEMORY_TEMPLATE = [
   "# Personal Bot Memory",
   "",
-  "## Projects & Hosts",
-  "- (Project aliases, repo paths, and preferred hosts will be recorded here.)",
+  "## Hosts & Environment",
+  "- (Static host aliases, repo paths, GPU pools, and stable infra facts.)",
   "",
-  "## Preferences",
-  "- (Working style, preferred models, review & reporting rules.)",
+  "## Preferences & Guardrails",
+  "- (Working style, model preferences, reporting & review rules.)",
   "",
-  "## Active Goals & Milestones",
-  "- (Ongoing cross-project tasks and follow-ups.)",
+].join("\n");
+
+export const DEFAULT_PROJECTS_TEMPLATE = [
+  "# Active Projects & Tracks (Auto-maintained by Personal Bot)",
   "",
-  "## Ownership & Offloads",
-  "- (Deliberately delegated routine tasks vs. high-stakes decisions you keep hands-on.)",
+  "## Needs Your Call",
+  "- (None right now — open decisions with recommended options appear here.)",
+  "",
+  "## Active Projects",
+  "- (Personal Bot keeps living project tracks, ongoing streams, external waits, and active worker links up to date here so progress never stays trapped inside a single long session.)",
   "",
 ].join("\n");
 
@@ -91,12 +99,21 @@ export function redactMemorySecrets(raw: string): {
   return { content, redactedCount };
 }
 
-function resolvePaths(baseDir?: string) {
+function resolvePaths(doc: MemoryDocKind = "memory", baseDir?: string) {
   const root = baseDir ?? DEFAULT_BOT_HOME_DIR;
+  if (doc === "projects") {
+    return {
+      root,
+      filePath: path.join(root, "PROJECTS.md"),
+      historyDir: path.join(root, "projects-history"),
+      defaultTemplate: DEFAULT_PROJECTS_TEMPLATE,
+    };
+  }
   return {
     root,
-    memoryPath: path.join(root, "MEMORY.md"),
+    filePath: path.join(root, "MEMORY.md"),
     historyDir: path.join(root, "memory-history"),
+    defaultTemplate: DEFAULT_MEMORY_TEMPLATE,
   };
 }
 
@@ -141,45 +158,49 @@ async function saveHistorySnapshot(historyDir: string, previousContent: string):
   }
 }
 
-export async function readMemory(baseDir?: string): Promise<MemorySnapshot> {
-  const { root, memoryPath, historyDir } = resolvePaths(baseDir);
+export async function readDoc(
+  doc: MemoryDocKind = "memory",
+  baseDir?: string,
+): Promise<MemorySnapshot> {
+  const { root, filePath, historyDir, defaultTemplate } = resolvePaths(doc, baseDir);
   await fs.mkdir(root, { recursive: true, mode: 0o700 });
   const historyFiles = await listHistoryFiles(historyDir);
   try {
     const [content, stat] = await Promise.all([
-      fs.readFile(memoryPath, "utf8"),
-      fs.stat(memoryPath),
+      fs.readFile(filePath, "utf8"),
+      fs.stat(filePath),
     ]);
     return {
       content,
       updatedAt: stat.mtime.toISOString(),
-      filePath: memoryPath,
+      filePath,
       charCount: content.length,
       undoCount: historyFiles.length,
     };
   } catch {
-    await atomicWrite(memoryPath, DEFAULT_MEMORY_TEMPLATE);
+    await atomicWrite(filePath, defaultTemplate);
     return {
-      content: DEFAULT_MEMORY_TEMPLATE,
+      content: defaultTemplate,
       updatedAt: new Date().toISOString(),
-      filePath: memoryPath,
-      charCount: DEFAULT_MEMORY_TEMPLATE.length,
+      filePath,
+      charCount: defaultTemplate.length,
       undoCount: historyFiles.length,
     };
   }
 }
 
-export async function writeMemory(
+export async function writeDoc(
+  doc: MemoryDocKind,
   rawContent: string,
   options?: { baseDir?: string; skipSnapshot?: boolean },
 ): Promise<MemorySnapshot> {
-  const { memoryPath, historyDir } = resolvePaths(options?.baseDir);
+  const { filePath, historyDir } = resolvePaths(doc, options?.baseDir);
   const { content: sanitized, redactedCount } = redactMemorySecrets(rawContent);
   const content = normalizeMemoryContent(sanitized);
 
   if (!options?.skipSnapshot) {
     try {
-      const prev = await fs.readFile(memoryPath, "utf8");
+      const prev = await fs.readFile(filePath, "utf8");
       if (prev !== content) {
         await saveHistorySnapshot(historyDir, prev);
       }
@@ -188,54 +209,60 @@ export async function writeMemory(
     }
   }
 
-  await atomicWrite(memoryPath, content);
+  await atomicWrite(filePath, content);
   const historyFiles = await listHistoryFiles(historyDir);
   return {
     content,
     updatedAt: new Date().toISOString(),
-    filePath: memoryPath,
+    filePath,
     charCount: content.length,
     undoCount: historyFiles.length,
     ...(redactedCount > 0 ? { redactedSecrets: redactedCount } : {}),
   };
 }
 
-export async function undoMemory(baseDir?: string): Promise<{
+export async function undoDoc(
+  doc: MemoryDocKind = "memory",
+  baseDir?: string,
+): Promise<{
   ok: boolean;
   snapshot?: MemorySnapshot;
   error?: string;
 }> {
-  const { memoryPath, historyDir } = resolvePaths(baseDir);
+  const { filePath, historyDir } = resolvePaths(doc, baseDir);
   const files = await listHistoryFiles(historyDir);
   if (files.length === 0) {
-    return { ok: false, error: "No previous memory snapshot available to undo." };
+    const label = doc === "projects" ? "PROJECTS.md" : "MEMORY.md";
+    return { ok: false, error: `No previous ${label} snapshot available to undo.` };
   }
 
   const latest = files[files.length - 1]!;
   const latestPath = path.join(historyDir, latest);
   const previousContent = await fs.readFile(latestPath, "utf8");
-  await atomicWrite(memoryPath, normalizeMemoryContent(previousContent));
+  const normalized = normalizeMemoryContent(previousContent);
+  await atomicWrite(filePath, normalized);
   await fs.unlink(latestPath).catch(() => undefined);
 
   const remaining = await listHistoryFiles(historyDir);
   return {
     ok: true,
     snapshot: {
-      content: normalizeMemoryContent(previousContent),
+      content: normalized,
       updatedAt: new Date().toISOString(),
-      filePath: memoryPath,
-      charCount: normalizeMemoryContent(previousContent).length,
+      filePath,
+      charCount: normalized.length,
       undoCount: remaining.length,
     },
   };
 }
 
-export async function appendMemory(
+export async function appendDoc(
+  doc: MemoryDocKind,
   entry: string,
   section?: string,
   baseDir?: string,
 ): Promise<MemorySnapshot> {
-  const current = await readMemory(baseDir);
+  const current = await readDoc(doc, baseDir);
   const trimmedEntry = entry.trim();
   if (!trimmedEntry) return current;
 
@@ -244,7 +271,8 @@ export async function appendMemory(
     ? trimmedEntry
     : `- [${dateTag}] ${trimmedEntry}`;
 
-  const heading = section?.trim() ? `## ${section.trim().replace(/^#+\s*/, "")}` : "## Notes";
+  const fallbackHeading = doc === "projects" ? "## Active Projects" : "## Notes";
+  const heading = section?.trim() ? `## ${section.trim().replace(/^#+\s*/, "")}` : fallbackHeading;
   const lines = current.content.replace(/\r\n/g, "\n").split("\n");
   const headingIdx = lines.findIndex(
     (l) => l.trim().toLowerCase() === heading.toLowerCase(),
@@ -259,9 +287,55 @@ export async function appendMemory(
       insertAt--;
     }
     lines.splice(insertAt, 0, bullet);
-    return writeMemory(lines.join("\n"), { baseDir });
+    return writeDoc(doc, lines.join("\n"), { baseDir });
   }
 
   const base = current.content.trimEnd();
-  return writeMemory(`${base}\n\n${heading}\n${bullet}\n`, { baseDir });
+  return writeDoc(doc, `${base}\n\n${heading}\n${bullet}\n`, { baseDir });
+}
+
+export function readMemory(baseDir?: string): Promise<MemorySnapshot> {
+  return readDoc("memory", baseDir);
+}
+
+export function writeMemory(
+  rawContent: string,
+  options?: { baseDir?: string; skipSnapshot?: boolean },
+): Promise<MemorySnapshot> {
+  return writeDoc("memory", rawContent, options);
+}
+
+export function undoMemory(baseDir?: string) {
+  return undoDoc("memory", baseDir);
+}
+
+export function appendMemory(
+  entry: string,
+  section?: string,
+  baseDir?: string,
+): Promise<MemorySnapshot> {
+  return appendDoc("memory", entry, section, baseDir);
+}
+
+export function readProjects(baseDir?: string): Promise<MemorySnapshot> {
+  return readDoc("projects", baseDir);
+}
+
+export function writeProjects(
+  rawContent: string,
+  options?: { baseDir?: string; skipSnapshot?: boolean },
+): Promise<MemorySnapshot> {
+  return writeDoc("projects", rawContent, options);
+}
+
+export function undoProjects(baseDir?: string) {
+  return undoDoc("projects", baseDir);
+}
+
+export function appendProjects(
+  entry: string,
+  section?: string,
+  baseDir?: string,
+): Promise<MemorySnapshot> {
+  return appendDoc("projects", entry, section, baseDir);
 }

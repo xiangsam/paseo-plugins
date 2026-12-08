@@ -58,9 +58,9 @@ function classifyAgentSnapshot(
 
   const labels = a.labels ?? {};
   const isCommander = labels[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER;
-  const isDispatchedWorker =
-    Boolean(labels[BOT_DISPATCHED_BY_LABEL]) || trackedWorkerKeys.has(`${serverId}:${a.id}`);
-  if (!isCommander && !isDispatchedWorker) return null;
+  // Unified ownership: count ALL active non-commander sessions (Bot-dispatched, user-created,
+  // or CLI-imported) when running or waiting for approval so the sidebar reflects full reality.
+  const isDispatchedWorker = !isCommander;
 
   const archived = Boolean(a.archivedAt);
   const pendingCount = Array.isArray(a.pendingPermissions) ? a.pendingPermissions.length : 0;
