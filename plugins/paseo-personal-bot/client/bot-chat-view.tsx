@@ -633,9 +633,18 @@ const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
         }}
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-          <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+          {data.provider && ProviderIcon ? (
+            <ProviderIcon
+              provider={data.provider.split("/")[0] || data.provider}
+              hostId={targetHostId}
+              size={13.5}
+              color={theme.colors.accent}
+            />
+          ) : (
+            <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+          )}
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
-            {t("cardHeader")}
+            {data.provider ? `${t("cardHeader")} · ${data.provider}` : t("cardHeader")}
           </Text>
         </View>
         <Icon name="ChevronRight" size={14} color={theme.colors.foregroundMuted} />

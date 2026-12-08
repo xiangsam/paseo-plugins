@@ -7,7 +7,7 @@ import {
   useSettings,
   useTranslation,
 } from "@getpaseo/plugin/client";
-import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
+import { Icon, ProviderIcon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { Component, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
@@ -974,19 +974,48 @@ export function PersonalBotHubScreen({
                             ) : (
                               <View style={{ width: 12 }} />
                             )}
-                            <View
-                              style={{
-                                width: 6,
-                                height: 6,
-                                borderRadius: 999,
-                                backgroundColor:
-                                  ws.attentionCount > 0
-                                    ? theme.colors.statusWarning
-                                    : ws.runningCount > 0
-                                      ? theme.colors.accent
-                                      : theme.colors.foregroundMuted,
-                              }}
-                            />
+                            {wsAgents[0]?.provider && ProviderIcon ? (
+                              <View style={{ position: "relative", width: 17, height: 17, alignItems: "center", justifyContent: "center" }}>
+                                <ProviderIcon
+                                  provider={wsAgents[0].provider.split("/")[0] || wsAgents[0].provider}
+                                  hostId={ws.hostId}
+                                  size={14}
+                                  color={theme.colors.foreground}
+                                />
+                                {ws.attentionCount > 0 || ws.runningCount > 0 ? (
+                                  <View
+                                    style={{
+                                      position: "absolute",
+                                      right: -1,
+                                      bottom: -1,
+                                      width: 6,
+                                      height: 6,
+                                      borderRadius: 999,
+                                      backgroundColor:
+                                        ws.attentionCount > 0
+                                          ? theme.colors.statusWarning
+                                          : theme.colors.accent,
+                                      borderWidth: 1,
+                                      borderColor: theme.colors.surface1,
+                                    }}
+                                  />
+                                ) : null}
+                              </View>
+                            ) : (
+                              <View
+                                style={{
+                                  width: 6,
+                                  height: 6,
+                                  borderRadius: 999,
+                                  backgroundColor:
+                                    ws.attentionCount > 0
+                                      ? theme.colors.statusWarning
+                                      : ws.runningCount > 0
+                                        ? theme.colors.accent
+                                        : theme.colors.foregroundMuted,
+                                }}
+                              />
+                            )}
                             <Text
                               style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "500" }}
                               numberOfLines={1}
@@ -1081,21 +1110,52 @@ export function PersonalBotHubScreen({
                             >
                               <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
                                 <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-                                  <View
-                                    style={{
-                                      width: 5.5,
-                                      height: 5.5,
-                                      borderRadius: 999,
-                                      backgroundColor:
-                                        ag.status === "needs_input"
-                                          ? theme.colors.statusWarning
-                                          : ag.status === "running"
-                                            ? theme.colors.accent
-                                            : ag.status === "failed"
-                                              ? theme.colors.statusDanger
-                                              : theme.colors.foregroundMuted,
-                                    }}
-                                  />
+                                  {ag.provider && ProviderIcon ? (
+                                    <View style={{ position: "relative", width: 16, height: 16, alignItems: "center", justifyContent: "center" }}>
+                                      <ProviderIcon
+                                        provider={ag.provider.split("/")[0] || ag.provider}
+                                        hostId={ws.hostId}
+                                        size={13}
+                                        color={theme.colors.foreground}
+                                      />
+                                      <View
+                                        style={{
+                                          position: "absolute",
+                                          right: -1,
+                                          bottom: -1,
+                                          width: 5.5,
+                                          height: 5.5,
+                                          borderRadius: 999,
+                                          backgroundColor:
+                                            ag.status === "needs_input"
+                                              ? theme.colors.statusWarning
+                                              : ag.status === "running"
+                                                ? theme.colors.accent
+                                                : ag.status === "failed"
+                                                  ? theme.colors.statusDanger
+                                                  : theme.colors.foregroundMuted,
+                                          borderWidth: 1,
+                                          borderColor: theme.colors.surface0,
+                                        }}
+                                      />
+                                    </View>
+                                  ) : (
+                                    <View
+                                      style={{
+                                        width: 5.5,
+                                        height: 5.5,
+                                        borderRadius: 999,
+                                        backgroundColor:
+                                          ag.status === "needs_input"
+                                            ? theme.colors.statusWarning
+                                            : ag.status === "running"
+                                              ? theme.colors.accent
+                                              : ag.status === "failed"
+                                                ? theme.colors.statusDanger
+                                                : theme.colors.foregroundMuted,
+                                      }}
+                                    />
+                                  )}
                                   <Text
                                     style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}
                                     numberOfLines={1}

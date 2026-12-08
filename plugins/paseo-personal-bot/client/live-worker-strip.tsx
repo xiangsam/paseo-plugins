@@ -1,5 +1,5 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
-import { Icon } from "@getpaseo/plugin/client/ui";
+import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
 import { memo, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import type { HubWorkerItem } from "../shared/contracts";
@@ -152,15 +152,31 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
                 })}
               >
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
-                  <View
-                    style={{
-                      width: 6.5,
-                      height: 6.5,
-                      borderRadius: 999,
-                      backgroundColor: dotColor,
-                      flexShrink: 0,
-                    }}
-                  />
+                  <View style={{ position: "relative", width: 18, height: 18, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                    {w.provider && ProviderIcon ? (
+                      <ProviderIcon
+                        provider={w.provider.split("/")[0] || w.provider}
+                        hostId={w.hostId}
+                        size={14}
+                        color={theme.colors.foreground}
+                      />
+                    ) : (
+                      <Icon name="Bot" size={14} color={theme.colors.foregroundMuted} />
+                    )}
+                    <View
+                      style={{
+                        position: "absolute",
+                        right: -1,
+                        bottom: -1,
+                        width: 6.5,
+                        height: 6.5,
+                        borderRadius: 999,
+                        backgroundColor: dotColor,
+                        borderWidth: 1,
+                        borderColor: theme.colors.surface1,
+                      }}
+                    />
+                  </View>
                   <View style={{ flex: 1, minWidth: 0 }}>
                     <Text
                       numberOfLines={1}
