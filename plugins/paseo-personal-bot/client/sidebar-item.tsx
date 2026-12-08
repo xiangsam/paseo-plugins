@@ -18,6 +18,7 @@ import {
   personalBotSettings,
   registerAppHostsRpc,
 } from "../shared/contracts";
+import { PASEO_BUTTERFLY_ICON } from "./butterfly-icon";
 import { messages } from "./translations";
 
 type BotLiveStatus = "idle" | "running" | "needs_input" | "failed";
@@ -547,7 +548,7 @@ export function PersonalBotSidebarItem({
 
   return (
     <SidebarRow
-      icon="Sparkles"
+      icon={PASEO_BUTTERFLY_ICON}
       label={label}
       active={isActive}
       trailing={trailing}

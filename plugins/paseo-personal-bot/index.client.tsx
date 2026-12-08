@@ -6,6 +6,7 @@ import {
   PERSONAL_BOT_CARD_KIND,
   PERSONAL_BOT_HUB_SCREEN_ID,
 } from "./shared/contracts";
+import { PASEO_BUTTERFLY_ICON } from "./client/butterfly-icon";
 import { DispatchCard } from "./client/dispatch-card";
 import { handleHostBridgeCommand } from "./client/host-bridge-runner";
 import { PersonalBotHubScreen } from "./client/hub-screen";
@@ -58,7 +59,7 @@ export default function contribute(client: PluginClientContext) {
     client.addCommandCenterItem({
       id: "personal-bot-open-hub",
       title: msg("cmdOpenHub"),
-      icon: "Sparkles",
+      icon: PASEO_BUTTERFLY_ICON,
       keywords: ["bot", "personal", "alma", "workspace", "lifecycle", "commander"],
       context: "global",
       onSelect(ctx) {
@@ -87,7 +88,7 @@ export default function contribute(client: PluginClientContext) {
     client.addSettingsScreen({
       id: "personal-bot-settings",
       title: msg("settingsTitle"),
-      icon: "Sparkles",
+      icon: PASEO_BUTTERFLY_ICON,
       Component: PersonalBotSettingsScreen,
     }),
   );
