@@ -1,0 +1,36 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "baseUrl": ".",
+    "paths": {
+      "@getpaseo/plugin": ["./node_modules/@getpaseo/plugin/dist/index.d.ts"],
+      "@getpaseo/plugin/server": ["./node_modules/@getpaseo/plugin/dist/server/index.d.ts"]
+    },
+    "lib": [
+      "ES2023"
+    ],
+    "types": [
+      "node"
+    ],
+    "strict": true,
+    "noImplicitAny": false,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "outDir": ".test-dist",
+    "rootDir": "."
+  },
+  "include": [
+    "shared/contracts.ts",
+    "shared/worker-mode.ts",
+    "server/commander-wake.ts",
+    "server/host-bridge.ts",
+    "server/memory-store.ts",
+    "server/bot-manager.ts",
+    "server/bot-tools.ts",
+    "server/worker-monitor.ts",
+    "test/**/*.test.ts"
+  ]
+}

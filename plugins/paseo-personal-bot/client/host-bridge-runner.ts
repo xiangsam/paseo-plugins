@@ -17,16 +17,16 @@ import {
   type WorkspaceIsolationMode,
   type WorktreeAction,
 } from "../shared/contracts";
-import { extractProviderId, pickWorkerModeId } from "../shared/worker-mode";
+import {
+  extractProviderId,
+  pickWorkerModeId,
+  shouldCreateWorktreeForDispatch,
+} from "../shared/worker-mode";
 
 function basenameLike(p: string): string {
   const cleaned = p.replace(/[\\/]+$/, "");
   const idx = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
   return idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
-}
-
-function normalizeDirLike(p: string): string {
-  return p.replace(/[\\/]+$/, "");
 }
 
 function toWorktreeSlugLike(input: string): string {
@@ -212,6 +212,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
     let workspaceName: string;
     let workspaceDirectory: string | undefined;
     let worktreeCreated = false;
+    let resolvedBranchName: string | undefined = branchName || undefined;
 
     if (workspaceId) {
       const ref = api.workspaces.ref(workspaceId);
@@ -245,40 +246,12 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
         // Proceed with path
       }
 
-      let busyMainCheckout = false;
-      if (isolation === "auto" && riskLevelEarly !== "low" && !branchName && !baseBranch) {
-        try {
-          const normTarget = normalizeDirLike(targetDir);
-          const [wsRes, agRes] = await Promise.all([
-            api.workspaces.list(),
-            api.agents.list({ scope: "active" }),
-          ]);
-          const mainIds = new Set(
-            wsRes.entries
-              .filter(
-                (ws) =>
-                  normalizeDirLike(ws.workspaceDirectory ?? ws.projectRootPath) === normTarget,
-              )
-              .map((ws) => ws.id),
-          );
-          busyMainCheckout = agRes.entries.some(
-            (e) =>
-              !e.agent.archivedAt &&
-              !e.agent.background &&
-              e.agent.workspaceId != null &&
-              mainIds.has(e.agent.workspaceId) &&
-              (e.agent.status === "running" ||
-                e.agent.status === "initializing" ||
-                Boolean(e.agent.requiresAttention)),
-          );
-        } catch {
-          busyMainCheckout = false;
-        }
-      }
-
-      const shouldCreateWorktree =
-        isolation === "worktree" ||
-        (isolation === "auto" && (Boolean(branchName || baseBranch) || busyMainCheckout));
+      const shouldCreateWorktree = shouldCreateWorktreeForDispatch({
+        isolation,
+        riskLevel: riskLevelEarly,
+        branchName,
+        baseBranch,
+      });
 
       if (shouldCreateWorktree) {
         const slug = toWorktreeSlugLike(branchName || taskTitle);
@@ -302,6 +275,11 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
           const snap = await workspace.refresh().catch(() => null);
           workspaceDirectory = snap?.workspaceDirectory ?? undefined;
           workspaceName = snap?.title || workspace.name || `${projectName} · ${slug}`;
+          const snapBranch =
+            snap && "branch" in snap && typeof snap.branch === "string" && snap.branch.trim()
+              ? snap.branch.trim()
+              : undefined;
+          if (snapBranch) resolvedBranchName = snapBranch;
           worktreeCreated = true;
         } catch (err) {
           if (isolation === "worktree") throw err;
@@ -359,7 +337,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       workspaceName,
       workspaceDirectory,
       worktreeCreated,
-      ...(branchName ? { branchName } : {}),
+      ...(resolvedBranchName ? { branchName: resolvedBranchName } : {}),
       agentId: worker.id,
       provider,
       modeId,
@@ -413,6 +391,12 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
 
     return {
       agentId: refreshed.agent.id,
+      workspaceId: refreshed.agent.workspaceId ?? null,
+      cwd: refreshed.agent.cwd ?? null,
+      provider: refreshed.agent.provider ?? null,
+      model: refreshed.agent.model ?? null,
+      labels: refreshed.agent.labels ?? {},
+      archivedAt: refreshed.agent.archivedAt ?? null,
       title: refreshed.agent.title,
       status: refreshed.agent.status,
       requiresAttention: refreshed.agent.requiresAttention,

@@ -1,4 +1,8 @@
-import type { WorkerPermissionPolicy } from "./contracts";
+import type {
+  TaskRiskLevel,
+  WorkerPermissionPolicy,
+  WorkspaceIsolationMode,
+} from "./contracts";
 
 export interface ProviderModeLike {
   id: string;
@@ -63,4 +67,28 @@ export function pickWorkerModeId(
         !/plan|ask|default/i.test(m.id),
     )?.id
   );
+}
+
+/**
+ * Decides whether a project-targeted dispatch (no explicit workspaceId) should
+ * open a fresh Paseo git worktree workspace vs. reuse the main directory workspace.
+ *
+ * Aligns with Paseo's task-per-workspace philosophy:
+ * - "worktree": always create an isolated worktree workspace.
+ * - "directory": always open/reuse the main checkout workspace (read-only / ops / explicit main edits).
+ * - "auto": automatically create a task-named worktree workspace for any branch-targeted
+ *   or medium/high-risk project dispatch (falling back to main directory for non-git dirs),
+ *   while keeping low-risk routine checks on the main directory workspace.
+ */
+export function shouldCreateWorktreeForDispatch(input: {
+  isolation?: WorkspaceIsolationMode;
+  riskLevel: TaskRiskLevel;
+  branchName?: string | null;
+  baseBranch?: string | null;
+}): boolean {
+  const isolation = input.isolation ?? "auto";
+  if (isolation === "worktree") return true;
+  if (isolation === "directory") return false;
+  const explicitBranch = Boolean(input.branchName?.trim() || input.baseBranch?.trim());
+  return explicitBranch || input.riskLevel !== "low";
 }

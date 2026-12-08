@@ -1,0 +1,876 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
+import {
+  BOT_RISK_LEVEL_LABEL,
+  BOT_TASK_TITLE_LABEL,
+  DEFAULT_PERSONAL_BOT_SETTINGS,
+  type DispatchCardData,
+  type PersonalBotSettings,
+} from "../shared/contracts";
+import { inspectWorkerAcrossHosts, messageWorkerAcrossHosts } from "../server/bot-manager";
+import { CommanderWaker } from "../server/commander-wake";
+import { MultiHostBridge } from "../server/host-bridge";
+import { RemoteWorkerMonitor } from "../server/worker-monitor";
+
+type PaseoApi = PluginHandlerContext["paseo"];
+type NotificationsApi = PluginServerContext["notifications"];
+
+interface MockRemoteWorkerState {
+  agentId: string;
+  workspaceId: string;
+  cwd: string;
+  provider: string;
+  model?: string | null;
+  title: string;
+  labels: Record<string, string>;
+  archivedAt?: string | null;
+  status: string;
+  requiresAttention: boolean;
+  attentionReason: string | null;
+  pendingPermissions: number;
+  updatedAt: string;
+  recentMessages: Array<{ type: string; text: string }>;
+}
+
+async function makeTempStoragePath(prefix: string): Promise<{ dir: string; file: string }> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), `pb-monitor-${prefix}-`));
+  return { dir, file: path.join(dir, "tracked-workers.json") };
+}
+
+function makeMockPaseo(options?: {
+  selfId?: string;
+  selfLabel?: string;
+  archivedBotIds?: Set<string>;
+  failSendRemaining?: { count: number };
+  sentPrompts?: Array<{ agentId: string; prompt: string }>;
+}): PaseoApi {
+  const selfId = options?.selfId ?? "srv_local";
+  const selfLabel = options?.selfLabel ?? "SAMTIHUANG-MC1";
+  const archivedBotIds = options?.archivedBotIds ?? new Set<string>();
+  const sentPrompts = options?.sentPrompts ?? [];
+  const failSendRemaining = options?.failSendRemaining ?? { count: 0 };
+
+  return {
+    hosts: {
+      list: async () => ({
+        self: { serverId: selfId, label: selfLabel },
+        hosts: [],
+      }),
+      client: async () => {
+        throw new Error("daemon peer not mocked");
+      },
+    },
+    agents: {
+      ref: (agentId: string) => ({
+        refresh: async () => ({
+          agent: {
+            id: agentId,
+            archivedAt: archivedBotIds.has(agentId) ? "2026-12-07T12:00:00Z" : null,
+          },
+        }),
+        send: async (prompt: string) => {
+          if (failSendRemaining.count > 0) {
+            failSendRemaining.count--;
+            throw new Error("daemon restarting");
+          }
+          sentPrompts.push({ agentId, prompt });
+        },
+        timeline: {
+          append: async () => undefined,
+        },
+      }),
+    },
+  } as unknown as PaseoApi;
+}
+
+function makeMockNotifications(recorded: Array<{ title: string; body: string }>): NotificationsApi {
+  return {
+    send: async (payload: { title: string; body: string }) => {
+      recorded.push({ title: payload.title, body: payload.body });
+    },
+  } as unknown as NotificationsApi;
+}
+
+function attachBridgeHandler(
+  bridge: MultiHostBridge,
+  handler: (cmd: { serverId: string; action: string; payload: Record<string, unknown> }) => unknown,
+): AbortController {
+  const ac = new AbortController();
+  void bridge.addSubscriber(async (cmd) => {
+    try {
+      const data = handler(cmd);
+      bridge.resolveReply({ requestId: cmd.requestId, ok: true, data });
+    } catch (err) {
+      bridge.resolveReply({
+        requestId: cmd.requestId,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }, ac.signal);
+  return ac;
+}
+
+describe("RemoteWorkerMonitor & CommanderWaker", () => {
+  it("reports multi-round personal_bot_message_worker continuations and guards stale pre-prompt idle snapshots", async () => {
+    const { dir, file } = await makeTempStoragePath("multi-round");
+    let nowMs = Date.parse("2026-12-07T12:15:00Z");
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const cards: DispatchCardData[] = [];
+    const notices: Array<{ title: string; body: string }> = [];
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const paseo = makeMockPaseo({ sentPrompts });
+    const bridge = new MultiHostBridge();
+    const remoteHostId = "srv_U6vcWvLIk8pd";
+
+    bridge.updateAppHosts([
+      { serverId: remoteHostId, label: "VM-8-247-tencentos", status: "online" },
+    ]);
+
+    const remoteState: MockRemoteWorkerState = {
+      agentId: "925e0de3-059d-4f38-9d40-86854ac79130",
+      workspaceId: "wks_5568d949cd",
+      cwd: "/data/trpc_rapid_ocr",
+      provider: "claude",
+      model: "sonnet-4",
+      title: "trpc_rapid_ocr 接入 validation 插件",
+      labels: {
+        [BOT_TASK_TITLE_LABEL]: "trpc_rapid_ocr 接入 validation 插件",
+        [BOT_RISK_LEVEL_LABEL]: "medium",
+      },
+      archivedAt: null,
+      status: "running",
+      requiresAttention: false,
+      attentionReason: null,
+      pendingPermissions: 0,
+      updatedAt: "2026-12-07T12:15:30Z",
+      recentMessages: [{ type: "user_message", text: "Round 1 prompt" }],
+    };
+
+    const sentToRemote: string[] = [];
+    const bridgeAc = attachBridgeHandler(bridge, (cmd) => {
+      if (cmd.action === "inspect-worker") {
+        return { ...remoteState, recentMessages: [...remoteState.recentMessages] };
+      }
+      if (cmd.action === "message-worker") {
+        sentToRemote.push(String(cmd.payload.prompt ?? ""));
+        return { sent: true };
+      }
+      throw new Error(`Unexpected action ${cmd.action}`);
+    });
+
+    const waker = new CommanderWaker({ now: () => nowMs });
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications(notices),
+      waker,
+      {
+        storagePath: file,
+        pollIntervalMs: 60_000,
+        startupGraceMs: 45_000,
+        now: () => nowMs,
+        appendCard: async (_p, _b, card) => {
+          cards.push(card);
+        },
+      },
+    );
+
+    try {
+      monitor.attachPaseo(paseo);
+
+      // Round 1: initial dispatch
+      monitor.track({
+        hostId: remoteHostId,
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: remoteState.workspaceId,
+        workspaceName: "trpc_rapid_ocr",
+        agentId: remoteState.agentId,
+        botAgentId: "bot-main",
+        taskTitle: remoteState.title,
+        riskLevel: "medium",
+        provider: "claude/sonnet-4",
+      });
+
+      await monitor.pollNow();
+      assert.equal(sentPrompts.length, 0);
+
+      // Round 1 finishes
+      nowMs = Date.parse("2026-12-07T12:16:18Z");
+      remoteState.status = "idle";
+      remoteState.requiresAttention = true;
+      remoteState.attentionReason = "finished";
+      remoteState.updatedAt = "2026-12-07T12:16:18Z";
+      remoteState.recentMessages.push({
+        type: "assistant_message",
+        text: "Done.",
+      });
+
+      await monitor.pollNow();
+      assert.equal(sentPrompts.length, 1);
+      assert.match(sentPrompts[0]!.prompt, /\[Worker Event · Auto-Report\] \[COMPLETED\]/);
+      assert.equal(monitor.listTracked().length, 0);
+
+      // Round 2: continue via messageWorkerAcrossHosts (re-activates tracking with pre-send baseline)
+      nowMs = Date.parse("2026-12-07T12:23:02Z");
+      const msgRes = await messageWorkerAcrossHosts(paseo, bridge, {
+        hostQuery: remoteHostId,
+        agentId: remoteState.agentId,
+        prompt: "Round 2 follow-up: run test deploy",
+        botAgentId: "bot-main",
+        onRemoteMessaged: (w) => monitor.track(w),
+      });
+      assert.equal(msgRes.ok, true);
+      assert.equal(sentToRemote.length, 1);
+      assert.equal(monitor.listTracked().length, 1);
+      assert.equal(monitor.listTracked()[0]!.baselineUpdatedAt, "2026-12-07T12:16:18Z");
+
+      // Poll immediately BEFORE remote host flips from idle -> running (stale snapshot)
+      nowMs += 1_000;
+      await monitor.pollNow();
+      assert.equal(sentPrompts.length, 1, "must NOT prematurely report stale pre-prompt idle state");
+      assert.equal(monitor.listTracked().length, 1, "must stay tracked while stale idle");
+
+      // Poll right after remote host writes user_message but before provider switches to running
+      nowMs += 2_000;
+      remoteState.updatedAt = "2026-12-07T12:23:05Z";
+      remoteState.recentMessages.push({
+        type: "user_message",
+        text: "Round 2 follow-up: run test deploy",
+      });
+      await monitor.pollNow();
+      assert.equal(sentPrompts.length, 1, "must NOT prematurely report while tail is user_message");
+      assert.equal(monitor.listTracked().length, 1);
+
+      // Remote host enters running
+      nowMs += 3_000;
+      remoteState.status = "running";
+      remoteState.requiresAttention = false;
+      remoteState.attentionReason = null;
+      await monitor.pollNow();
+      assert.equal(monitor.listTracked()[0]!.observedRunning, true);
+
+      // Round 2 finishes
+      nowMs = Date.parse("2026-12-07T12:41:04Z");
+      remoteState.status = "idle";
+      remoteState.requiresAttention = true;
+      remoteState.attentionReason = "finished";
+      remoteState.updatedAt = "2026-12-07T12:41:04Z";
+      remoteState.recentMessages.push({
+        type: "assistant_message",
+        text: "Round 2 deployed to test env successfully.",
+      });
+      await monitor.pollNow();
+      assert.equal(sentPrompts.length, 2, "Round 2 completion must trigger auto-report");
+      assert.match(sentPrompts[1]!.prompt, /Round 2 deployed to test env successfully/);
+      assert.equal(monitor.listTracked().length, 0);
+
+      // Round 3: fast follow-up within 45s cooldown returning IDENTICAL short text ("Done.")
+      nowMs += 5_000;
+      const msgRes3 = await messageWorkerAcrossHosts(paseo, bridge, {
+        hostQuery: remoteHostId,
+        agentId: remoteState.agentId,
+        prompt: "Round 3 quick check",
+        botAgentId: "bot-main",
+        onRemoteMessaged: (w) => monitor.track(w),
+      });
+      assert.equal(msgRes3.ok, true);
+
+      // Suppose Round 3 completes in 2 seconds BEFORE any poll sees status="running"
+      nowMs += 2_000;
+      remoteState.status = "idle";
+      remoteState.requiresAttention = true;
+      remoteState.attentionReason = "finished";
+      remoteState.updatedAt = "2026-12-07T12:41:11Z";
+      remoteState.recentMessages.push(
+        { type: "user_message", text: "Round 3 quick check" },
+        { type: "assistant_message", text: "Done." },
+      );
+
+      await monitor.pollNow();
+      assert.equal(
+        sentPrompts.length,
+        3,
+        "Fast Round 3 completion within 45s cooldown must NOT be falsely deduped or missed",
+      );
+      assert.equal(cards.length, 3);
+      assert.equal(notices.length, 3);
+    } finally {
+      bridgeAc.abort();
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists tracked workers across restart, backfills completed workers, and does not clobber disk on early track()", async () => {
+    const { dir, file } = await makeTempStoragePath("restart");
+    let nowMs = Date.parse("2026-12-07T13:10:00Z");
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const cards: DispatchCardData[] = [];
+    const notices: Array<{ title: string; body: string }> = [];
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const paseo = makeMockPaseo({ sentPrompts });
+    const remoteHostId = "srv_U6vcWvLIk8pd";
+
+    const workers = new Map<string, MockRemoteWorkerState>([
+      [
+        "2808aba2-3388-469d-9849-cd97b9d1bf5a",
+        {
+          agentId: "2808aba2-3388-469d-9849-cd97b9d1bf5a",
+          workspaceId: "wks_48eb1a0c3b517eb4",
+          cwd: "/data/anime_director",
+          provider: "claude",
+          model: "sonnet-4",
+          title: "运行维护上线实测",
+          labels: { [BOT_TASK_TITLE_LABEL]: "运行维护上线实测" },
+          archivedAt: null,
+          status: "running",
+          requiresAttention: false,
+          attentionReason: null,
+          pendingPermissions: 0,
+          updatedAt: "2026-12-07T13:10:00Z",
+          recentMessages: [{ type: "user_message", text: "Deploy check" }],
+        },
+      ],
+      [
+        "new-worker-after-restart",
+        {
+          agentId: "new-worker-after-restart",
+          workspaceId: "wks_new",
+          cwd: "/data/new",
+          provider: "claude",
+          model: "sonnet-4",
+          title: "New Task",
+          labels: {},
+          archivedAt: null,
+          status: "running",
+          requiresAttention: false,
+          attentionReason: null,
+          pendingPermissions: 0,
+          updatedAt: "2026-12-07T13:20:00Z",
+          recentMessages: [{ type: "user_message", text: "Start new task" }],
+        },
+      ],
+    ]);
+
+    // Instance 1 tracks worker before restart
+    const bridge1 = new MultiHostBridge();
+    const waker1 = new CommanderWaker({ now: () => nowMs });
+    const monitor1 = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge1,
+      makeMockNotifications(notices),
+      waker1,
+      {
+        storagePath: file,
+        pollIntervalMs: 60_000,
+        now: () => nowMs,
+        appendCard: async (_p, _b, c) => {
+          cards.push(c);
+        },
+      },
+    );
+
+    monitor1.track({
+      hostId: remoteHostId,
+      hostLabel: "VM-8-247-tencentos",
+      workspaceId: "wks_48eb1a0c3b517eb4",
+      workspaceName: "运行维护",
+      agentId: "2808aba2-3388-469d-9849-cd97b9d1bf5a",
+      botAgentId: "bot-main",
+      taskTitle: "运行维护上线实测",
+      provider: "claude/sonnet-4",
+      observedRunning: true,
+    });
+    await monitor1.flush();
+    monitor1.dispose();
+    waker1.dispose();
+    bridge1.dispose();
+
+    // While plugin/daemon is restarting, worker 2808aba2 finishes on remote host
+    nowMs = Date.parse("2026-12-07T13:19:53Z");
+    const finishedWorker = workers.get("2808aba2-3388-469d-9849-cd97b9d1bf5a")!;
+    finishedWorker.status = "idle";
+    finishedWorker.requiresAttention = true;
+    finishedWorker.attentionReason = "finished";
+    finishedWorker.updatedAt = "2026-12-07T13:19:53Z";
+    finishedWorker.recentMessages.push({
+      type: "assistant_message",
+      text: "运行维护上线实测已完成并验证通过。",
+    });
+
+    // Instance 2 starts fresh: note appHosts is EMPTY (simulating reload before registerAppHostsRpc!),
+    // only hostBridgeSub is connected!
+    const bridge2 = new MultiHostBridge();
+    const bridgeAc2 = attachBridgeHandler(bridge2, (cmd) => {
+      if (cmd.action === "inspect-worker") {
+        const w = workers.get(String(cmd.payload.agentId));
+        return w ? { ...w, recentMessages: [...w.recentMessages] } : null;
+      }
+      throw new Error(`Unexpected action ${cmd.action}`);
+    });
+    const waker2 = new CommanderWaker({ now: () => nowMs });
+    const monitor2 = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge2,
+      makeMockNotifications(notices),
+      waker2,
+      {
+        storagePath: file,
+        pollIntervalMs: 60_000,
+        reconnectDelayMs: 10,
+        now: () => nowMs,
+        appendCard: async (_p, _b, c) => {
+          cards.push(c);
+        },
+      },
+    );
+
+    try {
+      // Simulate calling track(newWorker) BEFORE ensureLoaded() finishes -> must NOT clobber 2808aba2 on disk!
+      monitor2.attachPaseo(paseo);
+      monitor2.track({
+        hostId: remoteHostId,
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: "wks_new",
+        workspaceName: "new",
+        agentId: "new-worker-after-restart",
+        botAgentId: "bot-main",
+        taskTitle: "New Task",
+        provider: "claude/sonnet-4",
+      });
+      await monitor2.flush();
+
+      assert.equal(
+        monitor2.listTracked().length,
+        2,
+        "early track() after restart must merge with persisted workers instead of clobbering disk",
+      );
+
+      // Poll directly even though bridge2.appHosts is still empty (direct app-bridge fallback)
+      await monitor2.pollNow();
+      assert.equal(sentPrompts.length, 1, "completed worker from before restart must be backfilled");
+      assert.match(sentPrompts[0]!.prompt, /运行维护上线实测已完成并验证通过/);
+      assert.equal(monitor2.listTracked().length, 1);
+      assert.equal(monitor2.listTracked()[0]!.agentId, "new-worker-after-restart");
+    } finally {
+      bridgeAc2.abort();
+      monitor2.dispose();
+      waker2.dispose();
+      bridge2.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("retries auto-report if commander wake fails during restart without duplicating cards or notifications", async () => {
+    const { dir, file } = await makeTempStoragePath("wake-retry");
+    let nowMs = Date.parse("2026-12-07T13:19:50Z");
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const cards: DispatchCardData[] = [];
+    const notices: Array<{ title: string; body: string }> = [];
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const failSendRemaining = { count: 1 };
+    const paseo = makeMockPaseo({ sentPrompts, failSendRemaining });
+    const bridge = new MultiHostBridge();
+    const remoteHostId = "srv_U6vcWvLIk8pd";
+
+    bridge.updateAppHosts([
+      { serverId: remoteHostId, label: "VM-8-247-tencentos", status: "online" },
+    ]);
+
+    const remoteState: MockRemoteWorkerState = {
+      agentId: "retry-worker-1",
+      workspaceId: "wks_retry",
+      cwd: "/data/retry",
+      provider: "claude",
+      model: "sonnet-4",
+      title: "Retry Test Task",
+      labels: {},
+      archivedAt: null,
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+      pendingPermissions: 0,
+      updatedAt: "2026-12-07T13:19:53Z",
+      recentMessages: [
+        { type: "user_message", text: "Run task" },
+        { type: "assistant_message", text: "Finished during restart window." },
+      ],
+    };
+
+    const bridgeAc = attachBridgeHandler(bridge, () => ({
+      ...remoteState,
+      recentMessages: [...remoteState.recentMessages],
+    }));
+    const waker = new CommanderWaker({ now: () => nowMs });
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications(notices),
+      waker,
+      {
+        storagePath: file,
+        pollIntervalMs: 60_000,
+        now: () => nowMs,
+        appendCard: async (_p, _b, c) => {
+          cards.push(c);
+        },
+      },
+    );
+
+    try {
+      monitor.attachPaseo(paseo);
+      monitor.track({
+        hostId: remoteHostId,
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: "wks_retry",
+        workspaceName: "retry",
+        agentId: "retry-worker-1",
+        botAgentId: "bot-main",
+        taskTitle: "Retry Test Task",
+        provider: "claude/sonnet-4",
+        observedRunning: true,
+      });
+
+      // Poll 1: commander send throws (mid-restart) -> must NOT drop tracked entry!
+      await monitor.pollNow();
+      assert.equal(sentPrompts.length, 0);
+      assert.equal(cards.length, 1);
+      assert.equal(notices.length, 1);
+      assert.equal(
+        monitor.listTracked().length,
+        1,
+        "failed wake must retain tracked entry for retry",
+      );
+
+      // Poll 2 (5s later): commander is back -> retry succeeds without duplicate card/notification
+      nowMs += 5_000;
+      await monitor.pollNow();
+      assert.equal(sentPrompts.length, 1, "retry must succeed after dedupe lock released on failure");
+      assert.match(sentPrompts[0]!.prompt, /Finished during restart window/);
+      assert.equal(cards.length, 1, "must NOT append duplicate dispatch card on wake retry");
+      assert.equal(notices.length, 1, "must NOT send duplicate notification on wake retry");
+      assert.equal(monitor.listTracked().length, 0, "must clean up after wake succeeds");
+    } finally {
+      bridgeAc.abort();
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("adopts running remote workers during reconciliation, ignores historical idle ones, and cleans up archived workers", async () => {
+    const { dir, file } = await makeTempStoragePath("adopt");
+    let nowMs = Date.parse("2026-12-07T13:00:00Z");
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const notices: Array<{ title: string; body: string }> = [];
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const paseo = makeMockPaseo({ sentPrompts });
+    const bridge = new MultiHostBridge();
+    const remoteHostId = "srv_U6vcWvLIk8pd";
+
+    bridge.updateAppHosts([
+      { serverId: remoteHostId, label: "VM-8-247-tencentos", status: "online" },
+    ]);
+
+    const states = new Map<string, MockRemoteWorkerState>([
+      [
+        "adopted-running",
+        {
+          agentId: "adopted-running",
+          workspaceId: "wks_1",
+          cwd: "/data/proj",
+          provider: "claude",
+          model: "sonnet-4",
+          title: "Adopted Running Task",
+          labels: {},
+          archivedAt: null,
+          status: "running",
+          requiresAttention: false,
+          attentionReason: null,
+          pendingPermissions: 0,
+          updatedAt: "2026-12-07T13:00:00Z",
+          recentMessages: [],
+        },
+      ],
+      [
+        "archived-worker",
+        {
+          agentId: "archived-worker",
+          workspaceId: "wks_2",
+          cwd: "/data/old",
+          provider: "claude",
+          model: "sonnet-4",
+          title: "Archived Task",
+          labels: {},
+          archivedAt: "2026-12-07T13:01:00Z",
+          status: "idle",
+          requiresAttention: false,
+          attentionReason: null,
+          pendingPermissions: 0,
+          updatedAt: "2026-12-07T13:01:00Z",
+          recentMessages: [],
+        },
+      ],
+    ]);
+
+    const bridgeAc = attachBridgeHandler(bridge, (cmd) => {
+      const s = states.get(String(cmd.payload.agentId));
+      return s ? { ...s, recentMessages: [...s.recentMessages] } : null;
+    });
+    const waker = new CommanderWaker({ now: () => nowMs });
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications(notices),
+      waker,
+      {
+        storagePath: file,
+        pollIntervalMs: 60_000,
+        now: () => nowMs,
+        appendCard: async () => undefined,
+        reconcileRunning: async () => [
+          {
+            hostId: remoteHostId,
+            hostLabel: "VM-8-247-tencentos",
+            workspaceId: "wks_1",
+            workspaceName: "proj",
+            agentId: "adopted-running",
+            botAgentId: "bot-main",
+            taskTitle: "Adopted Running Task",
+            provider: "claude/sonnet-4",
+            status: "running",
+          },
+          {
+            hostId: remoteHostId,
+            hostLabel: "VM-8-247-tencentos",
+            workspaceId: "wks_old",
+            workspaceName: "old",
+            agentId: "already-idle-old",
+            botAgentId: "bot-main",
+            taskTitle: "Old Completed Task",
+            provider: "claude/sonnet-4",
+            status: "idle",
+          },
+        ],
+      },
+    );
+
+    try {
+      monitor.attachPaseo(paseo);
+      monitor.track({
+        hostId: remoteHostId,
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: "wks_2",
+        workspaceName: "old",
+        agentId: "archived-worker",
+        botAgentId: "bot-main",
+        taskTitle: "Archived Task",
+        provider: "claude/sonnet-4",
+        observedRunning: true,
+      });
+
+      await monitor.reconcileAndPoll();
+
+      // archived-worker silently dropped without report; already-idle-old ignored; adopted-running tracked
+      assert.equal(sentPrompts.length, 0);
+      assert.deepEqual(
+        monitor.listTracked().map((w) => w.agentId),
+        ["adopted-running"],
+      );
+
+      // Now adopted-running finishes -> must report!
+      nowMs += 30_000;
+      const adopted = states.get("adopted-running")!;
+      adopted.status = "idle";
+      adopted.requiresAttention = true;
+      adopted.attentionReason = "finished";
+      adopted.updatedAt = "2026-12-07T13:00:30Z";
+      adopted.recentMessages.push({
+        type: "assistant_message",
+        text: "Adopted worker finished cleanly.",
+      });
+
+      await monitor.pollNow();
+      assert.equal(sentPrompts.length, 1);
+      assert.match(sentPrompts[0]!.prompt, /Adopted worker finished cleanly/);
+      assert.equal(monitor.listTracked().length, 0);
+    } finally {
+      bridgeAc.abort();
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("handles needs_input -> running -> completed lifecycle and CommanderWaker dedupe + archived bot fallback", async () => {
+    const { dir, file } = await makeTempStoragePath("perm-dedupe");
+    let nowMs = Date.parse("2026-12-07T13:00:00Z");
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const notices: Array<{ title: string; body: string }> = [];
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const archivedBotIds = new Set<string>(["bot-archived"]);
+    const paseo = makeMockPaseo({ sentPrompts, archivedBotIds });
+    const bridge = new MultiHostBridge();
+    const remoteHostId = "srv_U6vcWvLIk8pd";
+
+    bridge.updateAppHosts([
+      { serverId: remoteHostId, label: "VM-8-247-tencentos", status: "online" },
+    ]);
+
+    const remoteState: MockRemoteWorkerState = {
+      agentId: "perm-worker",
+      workspaceId: "wks_perm",
+      cwd: "/data/perm",
+      provider: "claude",
+      model: "sonnet-4",
+      title: "Perm Task",
+      labels: {},
+      archivedAt: null,
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "permission",
+      pendingPermissions: 1,
+      updatedAt: "2026-12-07T13:00:10Z",
+      recentMessages: [],
+    };
+
+    const bridgeAc = attachBridgeHandler(bridge, () => ({
+      ...remoteState,
+      recentMessages: [...remoteState.recentMessages],
+    }));
+
+    const waker = new CommanderWaker({
+      now: () => nowMs,
+      ensureCommander: async () => ({
+        workspaceId: "wks_bot",
+        agentId: "bot-active-fallback",
+        created: false,
+      }),
+    });
+
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications(notices),
+      waker,
+      {
+        storagePath: file,
+        pollIntervalMs: 60_000,
+        now: () => nowMs,
+        appendCard: async () => undefined,
+      },
+    );
+
+    try {
+      monitor.attachPaseo(paseo);
+      monitor.track({
+        hostId: remoteHostId,
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: "wks_perm",
+        workspaceName: "perm",
+        agentId: "perm-worker",
+        botAgentId: "bot-archived",
+        taskTitle: "Perm Task",
+        provider: "claude/sonnet-4",
+      });
+
+      // Transition to needs_input -> wakes active fallback bot, stays tracked
+      await monitor.pollNow();
+      assert.equal(sentPrompts.length, 1);
+      assert.equal(sentPrompts[0]!.agentId, "bot-active-fallback");
+      assert.match(sentPrompts[0]!.prompt, /\[NEEDS APPROVAL\]/);
+      assert.equal(monitor.listTracked().length, 1);
+
+      // Duplicate poll in same needs_input state -> no duplicate wake
+      await monitor.pollNow();
+      assert.equal(sentPrompts.length, 1);
+
+      // Approved -> running -> completed
+      remoteState.status = "running";
+      remoteState.requiresAttention = false;
+      remoteState.attentionReason = null;
+      remoteState.pendingPermissions = 0;
+      await monitor.pollNow();
+      assert.equal(sentPrompts.length, 1);
+
+      nowMs += 10_000;
+      remoteState.status = "idle";
+      remoteState.requiresAttention = true;
+      remoteState.attentionReason = "finished";
+      remoteState.updatedAt = "2026-12-07T13:00:20Z";
+      remoteState.recentMessages.push({ type: "assistant_message", text: "Approved and done." });
+      await monitor.pollNow();
+      assert.equal(sentPrompts.length, 2);
+      assert.match(sentPrompts[1]!.prompt, /\[COMPLETED\]/);
+      assert.equal(monitor.listTracked().length, 0);
+
+      // Direct CommanderWaker dedupe boundary check
+      const r1 = await waker.wake(paseo, settings, {
+        botAgentId: "bot-active-fallback",
+        workerAgentId: "w-x",
+        hostId: remoteHostId,
+        workspaceId: "wks_x",
+        workspaceName: "x",
+        taskTitle: "Task X",
+        status: "completed",
+        summary: "OK",
+        eventKey: "round-1",
+      });
+      const r2 = await waker.wake(paseo, settings, {
+        botAgentId: "bot-active-fallback",
+        workerAgentId: "w-x",
+        hostId: remoteHostId,
+        workspaceId: "wks_x",
+        workspaceName: "x",
+        taskTitle: "Task X",
+        status: "completed",
+        summary: "OK",
+        eventKey: "round-1",
+      });
+      const r3 = await waker.wake(paseo, settings, {
+        botAgentId: "bot-active-fallback",
+        workerAgentId: "w-x",
+        hostId: remoteHostId,
+        workspaceId: "wks_x",
+        workspaceName: "x",
+        taskTitle: "Task X",
+        status: "completed",
+        summary: "OK",
+        eventKey: "round-2",
+      });
+      assert.equal(r1, "sent");
+      assert.equal(r2, "deduped");
+      assert.equal(r3, "sent");
+
+      // Also confirm inspectWorkerAcrossHosts direct app-bridge fallback works when appHosts is empty
+      const emptyBridge = new MultiHostBridge();
+      const emptyAc = attachBridgeHandler(emptyBridge, () => ({ ...remoteState }));
+      try {
+        const direct = await inspectWorkerAcrossHosts(paseo, emptyBridge, {
+          hostQuery: remoteHostId,
+          agentId: "perm-worker",
+        });
+        assert.ok(direct);
+        assert.equal(direct.hostId, remoteHostId);
+      } finally {
+        emptyAc.abort();
+        emptyBridge.dispose();
+      }
+    } finally {
+      bridgeAc.abort();
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});

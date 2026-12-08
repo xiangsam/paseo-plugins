@@ -3,10 +3,12 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
-import type {
-  DispatchCardStatus,
-  PersonalBotSettings,
-  TaskRiskLevel,
+import {
+  BOT_RISK_LEVEL_LABEL,
+  BOT_TASK_TITLE_LABEL,
+  type DispatchCardStatus,
+  type PersonalBotSettings,
+  type TaskRiskLevel,
 } from "../shared/contracts";
 import { appendDispatchCard, inspectWorkerAcrossHosts } from "./bot-manager";
 import type { CommanderWaker } from "./commander-wake";
@@ -14,13 +16,16 @@ import type { MultiHostBridge } from "./host-bridge";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
-const TRACKED_WORKERS_PATH = path.join(
+const DEFAULT_TRACKED_WORKERS_PATH = path.join(
   os.homedir(),
   ".paseo",
   "personal-bot",
   "tracked-workers.json",
 );
 const TRACK_EXPIRE_MS = 12 * 3_600_000;
+const DEFAULT_POLL_INTERVAL_MS = 5_000;
+const DEFAULT_STARTUP_GRACE_MS = 45_000;
+const DEFAULT_RECONNECT_DELAY_MS = 650;
 
 export interface TrackedRemoteWorker {
   hostId: string;
@@ -35,15 +40,72 @@ export interface TrackedRemoteWorker {
   lastStatus: DispatchCardStatus;
   lastPermissionCount: number;
   startedAt: number;
+  /** Unique identifier for the current tracked round (regenerated on dispatch or message_worker). */
+  roundId: string;
+  /** Whether this round has been observed in running/initializing/needs_input state. */
+  observedRunning: boolean;
+  /** Pre-prompt updatedAt captured before sending a follow-up prompt. */
+  baselineUpdatedAt?: string | null;
+  /** Pre-prompt latest assistant message prefix captured before sending a follow-up prompt. */
+  baselineAssistantText?: string | null;
+  /** Round ID for which terminal card & notification were already emitted (allows safe wake retries). */
+  terminalCardSentForRound?: string | null;
+  /** Pending needs_input eventKey awaiting wake retry after transient send failure. */
+  pendingNeedsInputWakeKey?: string | null;
+}
+
+export interface TrackRemoteWorkerInput {
+  hostId: string;
+  hostLabel?: string;
+  workspaceId?: string;
+  workspaceName?: string;
+  agentId: string;
+  botAgentId: string;
+  taskTitle?: string;
+  riskLevel?: TaskRiskLevel;
+  provider?: string;
+  observedRunning?: boolean;
+  baselineUpdatedAt?: string | null;
+  baselineAssistantText?: string | null;
+}
+
+export interface ObservedRemoteWorker {
+  hostId: string;
+  hostLabel: string;
+  workspaceId: string;
+  workspaceName: string;
+  agentId: string;
+  botAgentId: string;
+  taskTitle: string;
+  riskLevel?: TaskRiskLevel;
+  provider: string;
+  status: DispatchCardStatus;
+}
+
+export interface RemoteWorkerMonitorOptions {
+  storagePath?: string;
+  pollIntervalMs?: number;
+  startupGraceMs?: number;
+  reconnectDelayMs?: number;
+  now?: () => number;
+  inspectWorker?: typeof inspectWorkerAcrossHosts;
+  appendCard?: typeof appendDispatchCard;
+  reconcileRunning?: (paseo: PaseoApi) => Promise<ObservedRemoteWorker[]>;
+}
+
+function basenameLike(p: string): string {
+  const cleaned = p.replace(/[\\/]+$/, "");
+  const idx = Math.max(cleaned.lastIndexOf("/"), cleaned.lastIndexOf("\\"));
+  return idx >= 0 ? cleaned.slice(idx + 1) : cleaned;
 }
 
 /**
- * Watches workers dispatched to remote hosts (where this plugin is NOT installed)
+ * Watches workers dispatched or continued on remote hosts (where this plugin is NOT installed)
  * and proactively reports completions, failures, and permission waits back into
  * Personal Bot's timeline + Paseo notifications + CommanderWaker.
  *
  * Persists tracked workers to ~/.paseo/personal-bot/tracked-workers.json so
- * plugin reloads or daemon restarts never drop active remote workers.
+ * plugin reloads, bridge reconnects, or daemon restarts never drop active remote workers.
  */
 export class RemoteWorkerMonitor {
   private tracked = new Map<string, TrackedRemoteWorker>();
@@ -51,71 +113,137 @@ export class RemoteWorkerMonitor {
   private timer: ReturnType<typeof setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private polling = false;
-  private loadedFromDisk = false;
+  private repollRequested = false;
+  private disposed = false;
+  private loadPromise: Promise<void> | null = null;
+  private persistChain: Promise<void> = Promise.resolve();
+  private reconcileRunningFn: ((paseo: PaseoApi) => Promise<ObservedRemoteWorker[]>) | null;
+
+  private readonly storagePath: string;
+  private readonly pollIntervalMs: number;
+  private readonly startupGraceMs: number;
+  private readonly reconnectDelayMs: number;
+  private readonly nowFn: () => number;
+  private readonly inspectWorkerFn: typeof inspectWorkerAcrossHosts;
+  private readonly appendCardFn: typeof appendDispatchCard;
 
   constructor(
     private readonly readSettings: () => Promise<PersonalBotSettings>,
     private readonly bridge: MultiHostBridge,
     private readonly notifications: PluginServerContext["notifications"],
     private readonly waker: CommanderWaker,
-  ) {}
-
-  private async ensureLoaded(): Promise<void> {
-    if (this.loadedFromDisk) return;
-    this.loadedFromDisk = true;
-    try {
-      const raw = await fs.readFile(TRACKED_WORKERS_PATH, "utf8");
-      const parsed = JSON.parse(raw) as unknown;
-      if (!Array.isArray(parsed)) return;
-      const now = Date.now();
-      for (const item of parsed) {
-        if (!item || typeof item !== "object") continue;
-        const entry = item as Partial<TrackedRemoteWorker>;
-        if (!entry.hostId || !entry.agentId || !entry.botAgentId) continue;
-        if (entry.startedAt && now - entry.startedAt > TRACK_EXPIRE_MS) continue;
-        const key = `${entry.hostId}:${entry.agentId}`;
-        if (!this.tracked.has(key)) {
-          this.tracked.set(key, {
-            hostId: entry.hostId,
-            hostLabel: entry.hostLabel || entry.hostId,
-            workspaceId: entry.workspaceId || "",
-            workspaceName: entry.workspaceName || entry.workspaceId || "workspace",
-            agentId: entry.agentId,
-            botAgentId: entry.botAgentId,
-            taskTitle: entry.taskTitle || `Task ${entry.agentId.slice(0, 7)}`,
-            riskLevel: entry.riskLevel ?? "medium",
-            provider: entry.provider || "",
-            lastStatus: entry.lastStatus || "running",
-            lastPermissionCount: entry.lastPermissionCount ?? 0,
-            startedAt: entry.startedAt || now,
-          });
-        }
-      }
-      this.ensureTimer();
-    } catch {
-      // No persisted tracked workers yet
-    }
+    options?: RemoteWorkerMonitorOptions,
+  ) {
+    this.storagePath = options?.storagePath ?? DEFAULT_TRACKED_WORKERS_PATH;
+    this.pollIntervalMs = options?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+    this.startupGraceMs = options?.startupGraceMs ?? DEFAULT_STARTUP_GRACE_MS;
+    this.reconnectDelayMs = options?.reconnectDelayMs ?? DEFAULT_RECONNECT_DELAY_MS;
+    this.nowFn = options?.now ?? (() => Date.now());
+    this.inspectWorkerFn = options?.inspectWorker ?? inspectWorkerAcrossHosts;
+    this.appendCardFn = options?.appendCard ?? appendDispatchCard;
+    this.reconcileRunningFn = options?.reconcileRunning ?? null;
   }
 
-  private async persist(): Promise<void> {
-    try {
-      await fs.mkdir(path.dirname(TRACKED_WORKERS_PATH), { recursive: true });
-      const data = JSON.stringify([...this.tracked.values()], null, 2);
-      const tmp = `${TRACKED_WORKERS_PATH}.${crypto.randomUUID()}.tmp`;
-      await fs.writeFile(tmp, data, "utf8");
-      await fs.rename(tmp, TRACKED_WORKERS_PATH);
-    } catch {
-      // Best-effort persistence
-    }
+  setReconcileRunning(fn: ((paseo: PaseoApi) => Promise<ObservedRemoteWorker[]>) | null): void {
+    this.reconcileRunningFn = fn;
+  }
+
+  listTracked(): TrackedRemoteWorker[] {
+    return [...this.tracked.values()];
+  }
+
+  private ensureLoaded(): Promise<void> {
+    if (this.loadPromise) return this.loadPromise;
+    this.loadPromise = (async () => {
+      try {
+        const raw = await fs.readFile(this.storagePath, "utf8");
+        const parsed = JSON.parse(raw) as unknown;
+        if (!Array.isArray(parsed)) return;
+        const now = this.nowFn();
+        for (const item of parsed) {
+          if (!item || typeof item !== "object") continue;
+          const entry = item as Partial<TrackedRemoteWorker>;
+          if (!entry.hostId || !entry.agentId || !entry.botAgentId) continue;
+          if (entry.startedAt && now - entry.startedAt > TRACK_EXPIRE_MS) continue;
+          const key = `${entry.hostId}:${entry.agentId}`;
+          // Preserve fresher in-memory entries (e.g. track() called right after boot).
+          if (!this.tracked.has(key)) {
+            this.tracked.set(key, {
+              hostId: entry.hostId,
+              hostLabel: entry.hostLabel || entry.hostId,
+              workspaceId: entry.workspaceId || "",
+              workspaceName: entry.workspaceName || entry.workspaceId || "workspace",
+              agentId: entry.agentId,
+              botAgentId: entry.botAgentId,
+              taskTitle: entry.taskTitle || `Task ${entry.agentId.slice(0, 7)}`,
+              riskLevel: entry.riskLevel ?? "medium",
+              provider: entry.provider || "",
+              lastStatus: entry.lastStatus || "running",
+              lastPermissionCount: entry.lastPermissionCount ?? 0,
+              startedAt: entry.startedAt || now,
+              roundId: entry.roundId || `restored-${entry.agentId.slice(0, 8)}`,
+              // Legacy entries without observedRunning were already running before restart.
+              observedRunning:
+                typeof entry.observedRunning === "boolean" ? entry.observedRunning : true,
+              baselineUpdatedAt: entry.baselineUpdatedAt ?? null,
+              baselineAssistantText: entry.baselineAssistantText ?? null,
+              terminalCardSentForRound: entry.terminalCardSentForRound ?? null,
+              pendingNeedsInputWakeKey: entry.pendingNeedsInputWakeKey ?? null,
+            });
+          }
+        }
+        if (!this.disposed && this.tracked.size > 0) {
+          this.ensureTimer();
+        }
+      } catch {
+        // No persisted tracked workers yet
+      }
+    })();
+    return this.loadPromise;
+  }
+
+  private persist(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    const run = async () => {
+      await this.ensureLoaded();
+      if (this.disposed) return;
+      try {
+        await fs.mkdir(path.dirname(this.storagePath), { recursive: true });
+        const data = JSON.stringify([...this.tracked.values()], null, 2);
+        const tmp = `${this.storagePath}.${crypto.randomUUID()}.tmp`;
+        await fs.writeFile(tmp, data, "utf8");
+        await fs.rename(tmp, this.storagePath);
+      } catch {
+        // Best-effort persistence
+      }
+    };
+    this.persistChain = this.persistChain.catch(() => undefined).then(run);
+    return this.persistChain;
+  }
+
+  async flush(): Promise<void> {
+    await this.ensureLoaded();
+    await this.persistChain;
   }
 
   attachPaseo(paseo: PaseoApi): void {
+    if (this.disposed) return;
     this.livePaseo = paseo;
     void this.ensureLoaded().then(() => {
-      if (this.tracked.size > 0) {
+      if (!this.disposed && this.tracked.size > 0) {
         this.ensureTimer();
       }
     });
+  }
+
+  private scheduleReconnectReconcile(paseo: PaseoApi): void {
+    this.attachPaseo(paseo);
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.disposed) return;
+      void this.reconcileAndPoll();
+    }, this.reconnectDelayMs);
   }
 
   /**
@@ -123,38 +251,120 @@ export class RemoteWorkerMonitor {
    * that completed while the bridge or plugin was restarting gets reconciled right away.
    */
   onBridgeConnected(paseo: PaseoApi): void {
-    this.attachPaseo(paseo);
-    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      void this.ensureLoaded().then(() => {
-        if (this.tracked.size > 0) {
-          this.ensureTimer();
-          void this.poll();
-        }
-      });
-    }, 650);
+    this.scheduleReconnectReconcile(paseo);
   }
 
-  track(
-    worker: Omit<TrackedRemoteWorker, "lastStatus" | "lastPermissionCount" | "startedAt">,
-  ): void {
+  /**
+   * Called whenever app-bridge host registrations update (e.g. a remote host comes back
+   * online after a transient disconnect or plugin reload).
+   */
+  onHostsUpdated(paseo: PaseoApi): void {
+    this.scheduleReconnectReconcile(paseo);
+  }
+
+  async reconcileAndPoll(): Promise<void> {
+    if (this.disposed || !this.livePaseo) return;
+    await this.ensureLoaded();
+    if (this.reconcileRunningFn) {
+      try {
+        const observed = await this.reconcileRunningFn(this.livePaseo);
+        if (observed.length > 0) {
+          this.adoptRunningWorkers(observed);
+        }
+      } catch {
+        // Best-effort discovery
+      }
+    }
+    if (this.tracked.size > 0) {
+      this.ensureTimer();
+      await this.pollNow();
+    }
+  }
+
+  /**
+   * Registers or re-activates completion tracking for a remote worker (both initial
+   * personal_bot_dispatch and subsequent personal_bot_message_worker rounds).
+   */
+  track(worker: TrackRemoteWorkerInput): void {
+    if (this.disposed) return;
     const key = `${worker.hostId}:${worker.agentId}`;
+    const prev = this.tracked.get(key);
+    const now = this.nowFn();
     this.tracked.set(key, {
-      ...worker,
+      hostId: worker.hostId,
+      hostLabel: worker.hostLabel || prev?.hostLabel || worker.hostId,
+      workspaceId: worker.workspaceId || prev?.workspaceId || "",
+      workspaceName:
+        worker.workspaceName || prev?.workspaceName || worker.workspaceId || "workspace",
+      agentId: worker.agentId,
+      botAgentId: worker.botAgentId || prev?.botAgentId || "",
+      taskTitle: worker.taskTitle || prev?.taskTitle || `Task ${worker.agentId.slice(0, 7)}`,
+      riskLevel: worker.riskLevel ?? prev?.riskLevel ?? "medium",
+      provider: worker.provider || prev?.provider || "",
       lastStatus: "running",
       lastPermissionCount: 0,
-      startedAt: Date.now(),
+      startedAt: now,
+      roundId: crypto.randomUUID(),
+      observedRunning: worker.observedRunning ?? false,
+      baselineUpdatedAt: worker.baselineUpdatedAt ?? null,
+      baselineAssistantText: worker.baselineAssistantText
+        ? worker.baselineAssistantText.slice(0, 400)
+        : null,
+      terminalCardSentForRound: null,
+      pendingNeedsInputWakeKey: null,
     });
     this.ensureTimer();
     void this.persist();
   }
 
+  /**
+   * Self-healing adoption: if an overview/reconcile discovers an active running or
+   * needs_input remote worker labeled as dispatched by Personal Bot that is missing
+   * from tracked state (e.g. continued prior to upgrade or missing from disk), adopt it
+   * without touching already-idle historical workers.
+   */
+  adoptRunningWorkers(workers: readonly ObservedRemoteWorker[]): void {
+    if (this.disposed) return;
+    let added = false;
+    const now = this.nowFn();
+    for (const w of workers) {
+      if (w.status !== "running" && w.status !== "needs_input") continue;
+      if (!w.hostId || !w.agentId || !w.botAgentId) continue;
+      const key = `${w.hostId}:${w.agentId}`;
+      if (this.tracked.has(key)) continue;
+      this.tracked.set(key, {
+        hostId: w.hostId,
+        hostLabel: w.hostLabel || w.hostId,
+        workspaceId: w.workspaceId || "",
+        workspaceName: w.workspaceName || w.workspaceId || "workspace",
+        agentId: w.agentId,
+        botAgentId: w.botAgentId,
+        taskTitle: w.taskTitle || `Task ${w.agentId.slice(0, 7)}`,
+        riskLevel: w.riskLevel ?? "medium",
+        provider: w.provider || "",
+        lastStatus: w.status,
+        lastPermissionCount: 0,
+        startedAt: now,
+        roundId: crypto.randomUUID(),
+        observedRunning: true,
+        baselineUpdatedAt: null,
+        baselineAssistantText: null,
+        terminalCardSentForRound: null,
+        pendingNeedsInputWakeKey: null,
+      });
+      added = true;
+    }
+    if (added) {
+      this.ensureTimer();
+      void this.persist();
+    }
+  }
+
   private ensureTimer(): void {
-    if (this.timer || this.tracked.size === 0) return;
+    if (this.disposed || this.timer || this.tracked.size === 0) return;
     this.timer = setInterval(() => {
-      void this.poll();
-    }, 5_000);
+      void this.pollNow();
+    }, this.pollIntervalMs);
   }
 
   private stopTimerIfEmpty(): void {
@@ -164,40 +374,111 @@ export class RemoteWorkerMonitor {
     }
   }
 
-  private async poll(): Promise<void> {
+  async pollNow(): Promise<void> {
+    if (this.disposed) return;
     await this.ensureLoaded();
-    if (this.polling || !this.livePaseo || this.tracked.size === 0) return;
+    if (this.disposed || !this.livePaseo || this.tracked.size === 0) return;
+    if (this.polling) {
+      this.repollRequested = true;
+      return;
+    }
+
     this.polling = true;
     let mutated = false;
     try {
       const settings = await this.readSettings();
-      const now = Date.now();
+      const now = this.nowFn();
 
       for (const [key, entry] of [...this.tracked.entries()]) {
+        if (this.disposed) break;
         if (now - entry.startedAt > TRACK_EXPIRE_MS) {
           this.tracked.delete(key);
           mutated = true;
           continue;
         }
 
-        const detail = await inspectWorkerAcrossHosts(this.livePaseo, this.bridge, {
+        const detail = await this.inspectWorkerFn(this.livePaseo, this.bridge, {
           hostQuery: entry.hostId,
           agentId: entry.agentId,
           maxChars: 1_200,
-          messageLimit: 4,
+          messageLimit: 6,
         }).catch(() => null);
 
         if (!detail) continue;
 
+        // Re-check that entry wasn't replaced mid-poll by a newer track() call.
+        const current = this.tracked.get(key);
+        if (!current || current.roundId !== entry.roundId) continue;
+
         const record = detail as Record<string, unknown>;
+        if (record.archivedAt) {
+          this.tracked.delete(key);
+          mutated = true;
+          continue;
+        }
+
+        // Backfill missing metadata when follow-up pre-inspect had partial info.
+        const labels =
+          record.labels && typeof record.labels === "object"
+            ? (record.labels as Record<string, unknown>)
+            : {};
+        if (!entry.workspaceId && typeof record.workspaceId === "string" && record.workspaceId) {
+          entry.workspaceId = record.workspaceId;
+          mutated = true;
+        }
+        if (
+          (!entry.workspaceName || entry.workspaceName === "workspace") &&
+          typeof record.cwd === "string" &&
+          record.cwd
+        ) {
+          entry.workspaceName = basenameLike(record.cwd) || entry.workspaceName;
+          mutated = true;
+        }
+        if (
+          entry.taskTitle.startsWith("Task ") &&
+          (typeof labels[BOT_TASK_TITLE_LABEL] === "string" || typeof record.title === "string")
+        ) {
+          const resolvedTitle =
+            (typeof labels[BOT_TASK_TITLE_LABEL] === "string"
+              ? labels[BOT_TASK_TITLE_LABEL]
+              : typeof record.title === "string"
+                ? record.title
+                : "") || "";
+          if (resolvedTitle.trim()) {
+            entry.taskTitle = resolvedTitle.trim();
+            mutated = true;
+          }
+        }
+        if (
+          !entry.provider &&
+          typeof record.provider === "string" &&
+          record.provider.trim()
+        ) {
+          entry.provider =
+            typeof record.model === "string" && record.model.trim()
+              ? `${record.provider}/${record.model}`
+              : record.provider;
+          mutated = true;
+        }
+        const labelRisk = labels[BOT_RISK_LEVEL_LABEL];
+        if (labelRisk === "low" || labelRisk === "medium" || labelRisk === "high") {
+          entry.riskLevel = labelRisk;
+        }
+
         const rawStatus = String(record.status ?? "idle");
         const requiresAttention = Boolean(record.requiresAttention);
         const attentionReason = String(record.attentionReason ?? "");
         const pendingPermissions = Number(record.pendingPermissions ?? 0);
+        const remoteUpdatedAt =
+          typeof record.updatedAt === "string" && record.updatedAt.trim()
+            ? record.updatedAt.trim()
+            : null;
         const recentMessages = Array.isArray(record.recentMessages)
           ? (record.recentMessages as Array<{ type?: string; text?: string }>)
           : [];
 
+        const lastMessageType =
+          recentMessages.length > 0 ? recentMessages[recentMessages.length - 1]?.type : undefined;
         const latestAssistant = [...recentMessages]
           .reverse()
           .find(
@@ -208,34 +489,154 @@ export class RemoteWorkerMonitor {
         const summary = latestAssistant ? latestAssistant.slice(0, 260) : undefined;
         const wakeSummary = latestAssistant ? latestAssistant.slice(0, 700) : undefined;
 
-        const nextStatus: DispatchCardStatus =
+        let nextStatus: DispatchCardStatus;
+        if (
           pendingPermissions > 0 ||
           (requiresAttention && attentionReason === "permission")
-            ? "needs_input"
-            : rawStatus === "running" || rawStatus === "initializing"
-              ? "running"
-              : rawStatus === "error"
-                ? "failed"
-                : "completed";
-
-        const statusChanged = nextStatus !== entry.lastStatus;
-        const permChanged =
-          nextStatus === "needs_input" &&
-          pendingPermissions !== entry.lastPermissionCount;
-
-        if (!statusChanged && !permChanged) continue;
-
-        entry.lastStatus = nextStatus;
-        entry.lastPermissionCount = pendingPermissions;
-        mutated = true;
-
-        if (
-          nextStatus === "completed" ||
-          nextStatus === "failed" ||
-          nextStatus === "needs_input"
         ) {
+          nextStatus = "needs_input";
+          if (!entry.observedRunning) {
+            entry.observedRunning = true;
+            mutated = true;
+          }
+        } else if (rawStatus === "running" || rawStatus === "initializing") {
+          nextStatus = "running";
+          if (!entry.observedRunning) {
+            entry.observedRunning = true;
+            mutated = true;
+          }
+        } else if (rawStatus === "error") {
+          nextStatus = "failed";
+        } else {
+          // Guard against stale pre-prompt idle snapshots right after message_worker or dispatch.
+          let isStaleIdle = false;
+          if (!entry.observedRunning) {
+            if (entry.baselineUpdatedAt) {
+              if (remoteUpdatedAt && remoteUpdatedAt === entry.baselineUpdatedAt) {
+                isStaleIdle = true;
+              } else if (
+                lastMessageType === "user_message" &&
+                now - entry.startedAt < this.startupGraceMs
+              ) {
+                isStaleIdle = true;
+              } else if (!remoteUpdatedAt && now - entry.startedAt < this.startupGraceMs) {
+                isStaleIdle = true;
+              } else {
+                const assistantChanged =
+                  Boolean(latestAssistant) &&
+                  latestAssistant!.slice(0, 400) !== (entry.baselineAssistantText ?? "");
+                const finishedSignaled =
+                  (requiresAttention && attentionReason === "finished") ||
+                  lastMessageType === "assistant_message";
+                if (
+                  !assistantChanged &&
+                  !finishedSignaled &&
+                  now - entry.startedAt < this.startupGraceMs
+                ) {
+                  isStaleIdle = true;
+                }
+              }
+            } else if (
+              (lastMessageType === "user_message" || (!latestAssistant && !requiresAttention)) &&
+              now - entry.startedAt < this.startupGraceMs
+            ) {
+              isStaleIdle = true;
+            }
+          }
+          nextStatus = isStaleIdle ? "running" : "completed";
+        }
+
+        if (nextStatus === "running") {
+          if (entry.lastStatus !== "running" || entry.lastPermissionCount !== 0 || entry.pendingNeedsInputWakeKey) {
+            entry.lastStatus = "running";
+            entry.lastPermissionCount = 0;
+            entry.pendingNeedsInputWakeKey = null;
+            mutated = true;
+          }
+          continue;
+        }
+
+        const eventKey = `${entry.roundId}:${remoteUpdatedAt ?? nextStatus}:${pendingPermissions}`;
+
+        if (nextStatus === "needs_input") {
+          const statusChanged = nextStatus !== entry.lastStatus;
+          const permChanged = pendingPermissions !== entry.lastPermissionCount;
+          const retryingWake = Boolean(entry.pendingNeedsInputWakeKey);
+
+          if (!statusChanged && !permChanged && !retryingWake) continue;
+
+          if (statusChanged || permChanged) {
+            entry.lastStatus = nextStatus;
+            entry.lastPermissionCount = pendingPermissions;
+            mutated = true;
+
+            if (settings.autoReportWorkers) {
+              await this.appendCardFn(this.livePaseo, entry.botAgentId, {
+                taskTitle: entry.taskTitle,
+                hostId: entry.hostId,
+                hostLabel: entry.hostLabel,
+                workspaceId: entry.workspaceId,
+                workspaceName: entry.workspaceName,
+                agentId: entry.agentId,
+                status: nextStatus,
+                summary,
+                provider: entry.provider,
+              });
+            }
+
+            if (settings.notifyOnWorkerEvent) {
+              await this.notifications
+                .send({
+                  title: `Needs approval · ${entry.taskTitle}`,
+                  body:
+                    summary ??
+                    `${entry.hostLabel} · ${entry.workspaceName} is waiting for permission`,
+                  key: `pb-remote-${entry.agentId}-${nextStatus}-${now}`,
+                  open: { type: "agent", agentId: entry.agentId },
+                })
+                .catch(() => undefined);
+            }
+          }
+
+          if (settings.autoWakeCommander) {
+            const wakeResult = await this.waker.wake(this.livePaseo, settings, {
+              botAgentId: entry.botAgentId,
+              workerAgentId: entry.agentId,
+              hostId: entry.hostId,
+              hostLabel: entry.hostLabel,
+              workspaceId: entry.workspaceId,
+              workspaceName: entry.workspaceName,
+              taskTitle: entry.taskTitle,
+              status: nextStatus,
+              riskLevel: entry.riskLevel ?? "medium",
+              summary:
+                wakeSummary ?? `Waiting for permission (${pendingPermissions} pending)`,
+              provider: entry.provider,
+              eventKey,
+            });
+            const nextPendingKey = wakeResult === "failed" ? eventKey : null;
+            if (entry.pendingNeedsInputWakeKey !== nextPendingKey) {
+              entry.pendingNeedsInputWakeKey = nextPendingKey;
+              mutated = true;
+            }
+          }
+          continue;
+        }
+
+        // Terminal status: "completed" | "failed"
+        const alreadyEmittedCard = entry.terminalCardSentForRound === entry.roundId;
+        const statusChanged = nextStatus !== entry.lastStatus;
+        if (!statusChanged && !alreadyEmittedCard) continue;
+
+        if (!alreadyEmittedCard) {
+          entry.lastStatus = nextStatus;
+          entry.lastPermissionCount = pendingPermissions;
+          entry.terminalCardSentForRound = entry.roundId;
+          entry.pendingNeedsInputWakeKey = null;
+          mutated = true;
+
           if (settings.autoReportWorkers) {
-            await appendDispatchCard(this.livePaseo, entry.botAgentId, {
+            await this.appendCardFn(this.livePaseo, entry.botAgentId, {
               taskTitle: entry.taskTitle,
               hostId: entry.hostId,
               hostLabel: entry.hostLabel,
@@ -250,51 +651,50 @@ export class RemoteWorkerMonitor {
 
           if (settings.notifyOnWorkerEvent) {
             const title =
-              nextStatus === "needs_input"
-                ? `Needs approval · ${entry.taskTitle}`
-                : nextStatus === "failed"
-                  ? `Worker failed · ${entry.taskTitle}`
-                  : `${settings.botName || "Personal Bot"} · ${entry.taskTitle}`;
+              nextStatus === "failed"
+                ? `Worker failed · ${entry.taskTitle}`
+                : `${settings.botName || "Personal Bot"} · ${entry.taskTitle}`;
             const body =
-              summary ??
-              (nextStatus === "needs_input"
-                ? `${entry.hostLabel} · ${entry.workspaceName} is waiting for permission`
-                : `Finished on ${entry.hostLabel} · ${entry.workspaceName}`);
+              summary ?? `Finished on ${entry.hostLabel} · ${entry.workspaceName}`;
 
             await this.notifications
               .send({
                 title,
                 body,
-                key: `pb-remote-${entry.agentId}-${nextStatus}-${Date.now()}`,
+                key: `pb-remote-${entry.agentId}-${nextStatus}-${now}`,
                 open: { type: "agent", agentId: entry.agentId },
               })
               .catch(() => undefined);
           }
+        }
 
-          if (settings.autoWakeCommander) {
-            void this.waker.wake(this.livePaseo, settings, {
-              botAgentId: entry.botAgentId,
-              workerAgentId: entry.agentId,
-              hostId: entry.hostId,
-              hostLabel: entry.hostLabel,
-              workspaceId: entry.workspaceId,
-              workspaceName: entry.workspaceName,
-              taskTitle: entry.taskTitle,
-              status: nextStatus,
-              riskLevel: entry.riskLevel ?? "medium",
-              summary:
-                wakeSummary ??
-                (nextStatus === "needs_input"
-                  ? `Waiting for permission (${pendingPermissions} pending)`
-                  : undefined),
-              provider: entry.provider,
-            });
+        if (settings.autoWakeCommander) {
+          const wakeResult = await this.waker.wake(this.livePaseo, settings, {
+            botAgentId: entry.botAgentId,
+            workerAgentId: entry.agentId,
+            hostId: entry.hostId,
+            hostLabel: entry.hostLabel,
+            workspaceId: entry.workspaceId,
+            workspaceName: entry.workspaceName,
+            taskTitle: entry.taskTitle,
+            status: nextStatus,
+            riskLevel: entry.riskLevel ?? "medium",
+            summary: wakeSummary,
+            provider: entry.provider,
+            eventKey,
+          });
+          if (wakeResult === "failed") {
+            // Keep persisted entry so the next poll or post-restart reconnect retries auto-report.
+            continue;
           }
+        }
 
-          if (nextStatus === "completed" || nextStatus === "failed") {
-            this.tracked.delete(key);
-            mutated = true;
-          }
+        // Only remove after auto-report has been delivered (or disabled/deduped),
+        // and only if a newer track() call did not supersede this round while awaiting wake.
+        const latestEntry = this.tracked.get(key);
+        if (latestEntry && latestEntry.roundId === entry.roundId) {
+          this.tracked.delete(key);
+          mutated = true;
         }
       }
     } catch {
@@ -302,13 +702,20 @@ export class RemoteWorkerMonitor {
     } finally {
       this.polling = false;
       if (mutated) {
-        void this.persist();
+        await this.persist();
       }
       this.stopTimerIfEmpty();
+      if (this.repollRequested && !this.disposed && this.tracked.size > 0) {
+        this.repollRequested = false;
+        void this.pollNow();
+      } else {
+        this.repollRequested = false;
+      }
     }
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;

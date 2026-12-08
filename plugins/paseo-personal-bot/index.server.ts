@@ -34,6 +34,7 @@ import {
   archiveWorkspaceAcrossHosts,
   buildMultiHostHubState,
   createCommanderChat,
+  discoverRunningRemoteWorkers,
   ensureCommanderBot,
   getPendingHandoff,
 } from "./server/bot-manager";
@@ -59,7 +60,12 @@ export default function contribute(server: PluginServerContext) {
 
   const waker = new CommanderWaker();
   const scheduler = new RoutineScheduler(readSettings, server.notifications);
-  const workerMonitor = new RemoteWorkerMonitor(readSettings, bridge, server.notifications, waker);
+  const workerMonitor = new RemoteWorkerMonitor(readSettings, bridge, server.notifications, waker, {
+    reconcileRunning: async (paseo) => {
+      const settings = await readSettings();
+      return discoverRunningRemoteWorkers(paseo, bridge, settings);
+    },
+  });
   const commanderTools = createPersonalBotTools(readSettings, bridge, workerMonitor);
 
   cleanups.push(
@@ -84,6 +90,7 @@ export default function contribute(server: PluginServerContext) {
 
   cleanups.push(
     server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
+      workerMonitor.attachPaseo(paseo);
       const settings = await readSettings();
       if (
         !settings.autoReportWorkers &&
@@ -203,6 +210,7 @@ export default function contribute(server: PluginServerContext) {
           provider: snapshot?.model
             ? `${snapshot.provider}/${snapshot.model}`
             : agent.provider,
+          eventKey: `${snapshot?.updatedAt ?? ""}:${outcome.kind}`,
         });
       }
     }),
@@ -278,8 +286,9 @@ export default function contribute(server: PluginServerContext) {
     }),
   );
 
-  server.handle(registerAppHostsRpc, async ({ hosts }) => {
+  server.handle(registerAppHostsRpc, async ({ hosts }, { paseo }) => {
     bridge.updateAppHosts(hosts);
+    workerMonitor.onHostsUpdated(paseo);
     return { ok: true };
   });
 
@@ -298,7 +307,16 @@ export default function contribute(server: PluginServerContext) {
     scheduler.attachPaseo(paseo);
     workerMonitor.attachPaseo(paseo);
     const settings = await readSettings();
-    return buildMultiHostHubState(paseo, bridge, settings);
+    const hub = await buildMultiHostHubState(paseo, bridge, settings);
+    if (hub.bot?.agentId) {
+      const selfHostIds = new Set(hub.hosts.filter((h) => h.isSelf).map((h) => h.serverId));
+      workerMonitor.adoptRunningWorkers(
+        hub.dispatchedWorkers
+          .filter((w) => !selfHostIds.has(w.hostId))
+          .map((w) => ({ ...w, botAgentId: hub.bot!.agentId })),
+      );
+    }
+    return hub;
   });
 
   server.handle(listRoutinesRpc, async (_input, { paseo }) => {
@@ -352,6 +370,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(ensureBotRpc, async (_input, { paseo }) => {
+    workerMonitor.attachPaseo(paseo);
     try {
       const settings = await readSettings();
       const result = await ensureCommanderBot(paseo, settings);
@@ -397,6 +416,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   server.handle(sendToBotRpc, async ({ prompt, agentId }, { paseo }) => {
+    workerMonitor.attachPaseo(paseo);
     try {
       const settings = await readSettings();
       if (agentId) {

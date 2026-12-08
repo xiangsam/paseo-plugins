@@ -21,9 +21,13 @@ export interface WorkerWakeEvent {
   riskLevel?: TaskRiskLevel;
   summary?: string;
   provider?: string;
+  /** Per-round/turn discriminator (e.g. roundId + remote updatedAt) to prevent cross-round dedupe collisions. */
+  eventKey?: string;
 }
 
-const DEDUPE_COOLDOWN_MS = 45_000;
+export type WakeResult = "sent" | "deduped" | "skipped" | "failed";
+
+const DEFAULT_DEDUPE_COOLDOWN_MS = 45_000;
 
 export function buildWorkerWakePrompt(
   event: WorkerWakeEvent,
@@ -103,11 +107,24 @@ export function buildWorkerWakePrompt(
  */
 export class CommanderWaker {
   private recentKeys = new Map<string, number>();
-  private queues = new Map<string, Promise<void>>();
+  private queues = new Map<string, Promise<unknown>>();
+  private readonly cooldownMs: number;
+  private readonly nowFn: () => number;
+  private readonly ensureCommanderFn: typeof ensureCommanderBot;
+
+  constructor(options?: {
+    cooldownMs?: number;
+    now?: () => number;
+    ensureCommander?: typeof ensureCommanderBot;
+  }) {
+    this.cooldownMs = options?.cooldownMs ?? DEFAULT_DEDUPE_COOLDOWN_MS;
+    this.nowFn = options?.now ?? (() => Date.now());
+    this.ensureCommanderFn = options?.ensureCommander ?? ensureCommanderBot;
+  }
 
   private pruneOldKeys(now: number): void {
     for (const [k, ts] of this.recentKeys.entries()) {
-      if (now - ts > DEDUPE_COOLDOWN_MS) {
+      if (now - ts > this.cooldownMs) {
         this.recentKeys.delete(k);
       }
     }
@@ -117,42 +134,48 @@ export class CommanderWaker {
     paseo: PaseoApi,
     settings: PersonalBotSettings,
     event: WorkerWakeEvent,
-  ): Promise<void> {
-    if (!settings.autoWakeCommander) return Promise.resolve();
+  ): Promise<WakeResult> {
+    if (!settings.autoWakeCommander) return Promise.resolve("skipped");
     if (!event.botAgentId || event.botAgentId === event.workerAgentId) {
-      return Promise.resolve();
+      return Promise.resolve("skipped");
     }
 
-    const now = Date.now();
+    const now = this.nowFn();
     this.pruneOldKeys(now);
     const dedupeKey = [
       event.hostId ?? "local",
       event.workerAgentId,
       event.status,
+      event.eventKey ?? "",
       (event.summary ?? "").trim().slice(0, 80),
     ].join("|");
 
     const prevTs = this.recentKeys.get(dedupeKey);
-    if (prevTs && now - prevTs < DEDUPE_COOLDOWN_MS) {
-      return Promise.resolve();
+    if (prevTs !== undefined && now - prevTs < this.cooldownMs) {
+      return Promise.resolve("deduped");
     }
     this.recentKeys.set(dedupeKey, now);
 
     const prevQueue = this.queues.get(event.botAgentId) ?? Promise.resolve();
     const nextQueue = prevQueue
       .catch(() => undefined)
-      .then(async () => {
+      .then(async (): Promise<WakeResult> => {
         const prompt = buildWorkerWakePrompt(event, settings.senseGuard ?? "balanced");
         let targetBotId = event.botAgentId;
         try {
           const snap = await paseo.agents.ref(targetBotId).refresh().catch(() => null);
           if (!snap?.agent || snap.agent.archivedAt) {
-            const fallback = await ensureCommanderBot(paseo, settings);
+            const fallback = await this.ensureCommanderFn(paseo, settings);
             targetBotId = fallback.agentId;
           }
           await paseo.agents.ref(targetBotId).send(prompt);
+          return "sent";
         } catch {
-          // Best-effort auto-wake; never crash daemon hook
+          // Release dedupe lock on failed delivery so retries are never blocked.
+          if (this.recentKeys.get(dedupeKey) === now) {
+            this.recentKeys.delete(dedupeKey);
+          }
+          return "failed";
         }
       });
 

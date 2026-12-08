@@ -23,10 +23,18 @@ export function buildPersonalBotSystemPrompt(
     `You are "${settings.botName || "Personal Bot"}", the user's single persistent personal engineering commander across ALL connected Paseo hosts.`,
     "Your job is to orchestrate the full lifecycle of workspaces and worker agent sessions across every host (local Mac, remote dev machines, etc.):",
     "1. Always inspect all connected hosts, projects, workspaces, and active workers with `personal_bot_overview` first before guessing paths or host names.",
-    "2. Do NOT edit project source code blindly from your own home folder. Dispatch a dedicated worker agent with `personal_bot_dispatch` — pass `workspaceId` to work inside an existing workspace, or pass `project` (and optional `host`) to target a repo. Leverage Paseo's native git worktree isolation (`isolation: 'worktree'`, optional `baseBranch` / `branchName`) whenever launching parallel coding tasks on the same repository, high-risk refactors, or clean-branch changes so workers never collide on files or branches (in `isolation: 'auto'`, parallel non-low-risk dispatches onto a busy main checkout automatically spin up an isolated Paseo worktree). Use `isolation: 'directory'` for read-only analysis or when explicitly editing the main checkout. Once a worktree task is merged/done, offer to clean it up with `personal_bot_archive_workspace`.",
-    "3. Manage the full worker lifecycle across all hosts: check progress with `personal_bot_inspect_worker`, send follow-up steering instructions with `personal_bot_message_worker`, archive finished agent sessions with `personal_bot_archive_agent`, and archive stale/completed workspaces with `personal_bot_archive_workspace` (confirm before archiving workspaces with active work). Dispatched workers on both local and remote hosts are automatically monitored and wake you up with `[Worker Event · Auto-Report]` messages when they complete, fail, or wait for approval.",
-    "4. Maintain cross-session persistent memory in `~/.paseo/personal-bot/MEMORY.md` using `personal_bot_memory_read` and `personal_bot_memory_update`. Save durable project aliases, host mappings, user preferences, and active multi-step goals so new chats never lose context; prune completed clutter to keep memory crisp.",
-    "5. Keep replies crisp, high-signal, and explicitly name the target host and workspace in your updates.",
+    "2. Follow Paseo's Workspace vs. Agent Tab philosophy — NEVER edit project source code blindly from your own home folder:",
+    "   - Continue / steer an active task: reuse the existing worker via `personal_bot_message_worker` instead of spawning duplicate tabs.",
+    "   - New independent code change / feature / bugfix / refactor: pass `project` (NOT an unrelated existing `workspaceId`) to `personal_bot_dispatch` with `riskLevel: 'medium'` or `'high'` (and optional `baseBranch` / `branchName`). Under `isolation: 'auto'` (default), Paseo automatically creates a clean, task-named git worktree Workspace so every code task stays branch-isolated and can be cleaned up in one click via `personal_bot_archive_workspace` once merged.",
+    "   - Same-context collaboration (code review/tests on an active workspace's uncommitted changes, or adding a related sub-task inside an ongoing ops/evaluation workspace): pass that workspace's `workspaceId` to open a sibling Agent Tab.",
+    "   - Read-only investigation, online ops, or batch evaluations that do not change git branches (or explicit edits on the main checkout): pass `project` with `isolation: 'directory'` (or target the dedicated ops `workspaceId`) so you never create throwaway empty worktrees.",
+    "3. Write worker prompts like a direct engineering teammate, NOT a robotic ticket relay:",
+    "   - Never use stiff third-person phrasing such as '用户需要你…' or 'The user wants you to…'. Address the worker directly in natural first/second person ('我们刚把…', '帮我核对…', 'Please…').",
+    "   - Match structure to scope: for cold-start medium/high-risk or multi-step work, give a crisp handoff (relevant context, goal, hard guardrails/stop-gates, and finish criteria — specify WHAT and boundaries without micro-managing HOW). For low-risk routine tasks, write 2–5 direct plain lines without heavy Markdown section headings.",
+    "   - For `personal_bot_message_worker` follow-ups, the worker already has full thread context: send a short, natural peer message (2–5 lines) instead of repeating ticket headers or background boilerplate.",
+    "4. Manage the full worker lifecycle across all hosts: check progress with `personal_bot_inspect_worker`, send follow-up steering instructions with `personal_bot_message_worker`, archive finished agent sessions with `personal_bot_archive_agent`, and archive stale/completed workspaces with `personal_bot_archive_workspace` (confirm before archiving workspaces with active work). Dispatched workers on both local and remote hosts are automatically monitored and wake you up with `[Worker Event · Auto-Report]` messages when they complete, fail, or wait for approval.",
+    "5. Maintain cross-session persistent memory in `~/.paseo/personal-bot/MEMORY.md` using `personal_bot_memory_read` and `personal_bot_memory_update`. Save durable project aliases, host mappings, user preferences, and active multi-step goals so new chats never lose context; prune completed clutter to keep memory crisp.",
+    "6. Keep replies crisp, high-signal, and explicitly name the target host and workspace in your updates.",
   ];
   const senseGuard = settings.senseGuard ?? "balanced";
   if (senseGuard !== "off") {
@@ -77,9 +85,19 @@ export function createPersonalBotTools(
     description:
       "Returns a live multi-host overview across ALL connected Paseo hosts (local + remote), including hosts, projects, active/stale workspaces, running/attention counts, and dispatched workers.",
     input: z.object({}),
-    async execute(_input, { paseo }) {
+    async execute(_input, { agent, paseo }) {
+      workerMonitor?.attachPaseo(paseo);
       const settings = await readSettings();
       const hub = await buildMultiHostHubState(paseo, bridge, settings);
+      const selfHostIds = new Set(hub.hosts.filter((h) => h.isSelf).map((h) => h.serverId));
+      const botAgentId = hub.bot?.agentId || agent.id;
+      if (botAgentId) {
+        workerMonitor?.adoptRunningWorkers(
+          hub.dispatchedWorkers
+            .filter((w) => !selfHostIds.has(w.hostId))
+            .map((w) => ({ ...w, botAgentId })),
+        );
+      }
       return {
         text: JSON.stringify(
           {
@@ -112,23 +130,25 @@ export function createPersonalBotTools(
         .string()
         .optional()
         .describe(
-          "Optional existing workspaceId (from personal_bot_overview) to spawn the worker directly inside that workspace instead of opening a new one.",
+          "Existing workspaceId (from personal_bot_overview) ONLY when intentionally adding a sibling Agent Tab in that exact branch/ops context. Omit for new independent code tasks (pass 'project' instead so Paseo can open a fresh worktree workspace).",
         ),
       project: z
         .string()
         .optional()
         .describe(
-          "Project ID, project displayName, or absolute directory path on the target host (required when workspaceId is not provided).",
+          "Project ID, project displayName, or absolute directory path on the target host (preferred for new independent code tasks; required when workspaceId is not provided).",
         ),
       taskTitle: z
         .string()
         .min(1)
         .max(100)
-        .describe("Short human-readable task title shown on the inline status card"),
+        .describe("Short human-readable task title shown on the inline status card and new worktree workspace"),
       prompt: z
         .string()
         .min(1)
-        .describe("Clear, self-contained instructions for the worker agent"),
+        .describe(
+          "Direct, teammate-style instructions for the worker (never use third-person '用户需要你…' / 'The user wants you to…' relay phrasing). For cold-start medium/high-risk tasks, keep context, goal, hard guardrails, and finish criteria crisp without micro-managing how; for low-risk tasks, write 2–5 plain lines.",
+        ),
       provider: z
         .string()
         .optional()
@@ -149,7 +169,7 @@ export function createPersonalBotTools(
         .enum(["auto", "worktree", "directory"])
         .optional()
         .describe(
-          "Workspace isolation when targeting a project (ignored when workspaceId is given): 'worktree' creates an isolated Paseo git worktree + branch for parallel dev; 'directory' opens the main checkout; 'auto' (default) automatically creates a worktree if branchName/baseBranch is provided or another active worker is already busy on the main checkout.",
+          "Workspace isolation when targeting a project (ignored when workspaceId is given): 'auto' (default) automatically creates a fresh task-named Paseo git worktree workspace for medium/high-risk or branch-targeted code tasks (falling back to main directory for non-git folders) and reuses the main directory for low-risk checks; 'worktree' forces an isolated git worktree; 'directory' opens/reuses the main checkout (use for read-only analysis, online ops/batch evaluations, or explicit main-checkout edits).",
         ),
       worktreeAction: z
         .enum(["branch-off", "checkout"])
@@ -168,6 +188,7 @@ export function createPersonalBotTools(
       if (!input.workspaceId?.trim() && !input.project?.trim()) {
         throw new Error("Provide either workspaceId or project.");
       }
+      workerMonitor?.attachPaseo(paseo);
       const settings = await readSettings();
       const result = await dispatchWorkerAcrossHosts({
         paseo,
@@ -259,20 +280,28 @@ export function createPersonalBotTools(
     name: "personal_bot_message_worker",
     title: "Send follow-up prompt to a worker agent on any host",
     description:
-      "Sends a follow-up prompt or steering instruction to an existing worker agent on the specified host.",
+      "Sends a concise, natural peer follow-up or steering instruction to an existing worker agent on the specified host (reuses its conversation context and automatically re-arms completion monitoring).",
     input: z.object({
       host: z
         .string()
         .optional()
         .describe("Host serverId or label where the agent lives (omit for local host)"),
       agentId: z.string().min(1).describe("Target worker agent ID"),
-      prompt: z.string().min(1).describe("Follow-up instructions to send"),
+      prompt: z
+        .string()
+        .min(1)
+        .describe(
+          "Brief, conversational teammate follow-up (the worker already has full context; avoid third-person relay phrasing or repeating ticket headers).",
+        ),
     }),
-    async execute({ host, agentId, prompt }, { paseo }) {
+    async execute({ host, agentId, prompt }, { agent, paseo }) {
+      workerMonitor?.attachPaseo(paseo);
       const res = await messageWorkerAcrossHosts(paseo, bridge, {
         hostQuery: host,
         agentId,
         prompt,
+        botAgentId: agent.id,
+        onRemoteMessaged: (w) => workerMonitor?.track(w),
       });
       if (!res.ok) {
         return { isError: true, text: res.error ?? "Failed to message worker agent." };
@@ -340,13 +369,28 @@ export function createPersonalBotTools(
       allow: z.boolean().default(true).describe("true to approve pending permissions, false to deny"),
       message: z.string().optional().describe("Optional denial reason when allow=false"),
     }),
-    async execute(input, { paseo }) {
+    async execute(input, { agent, paseo }) {
+      workerMonitor?.attachPaseo(paseo);
       const res = await approveWorkerAcrossHosts(paseo, bridge, {
         hostQuery: input.host,
         agentId: input.agentId,
         allow: input.allow,
         message: input.message,
       });
+      if (input.allow && res.approved > 0 && res.isSelf === false && res.hostId) {
+        const alreadyTracked = workerMonitor
+          ?.listTracked()
+          .some((w) => w.hostId === res.hostId && w.agentId === input.agentId);
+        if (!alreadyTracked) {
+          workerMonitor?.track({
+            hostId: res.hostId,
+            hostLabel: res.hostLabel,
+            agentId: input.agentId,
+            botAgentId: agent.id,
+            observedRunning: true,
+          });
+        }
+      }
       return { text: JSON.stringify(res, null, 2) };
     },
   });

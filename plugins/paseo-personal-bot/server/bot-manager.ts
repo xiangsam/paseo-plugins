@@ -24,7 +24,11 @@ import {
   type WorkspaceIsolationMode,
   type WorktreeAction,
 } from "../shared/contracts";
-import { extractProviderId, pickWorkerModeId } from "../shared/worker-mode";
+import {
+  extractProviderId,
+  pickWorkerModeId,
+  shouldCreateWorktreeForDispatch,
+} from "../shared/worker-mode";
 import type { MultiHostBridge } from "./host-bridge";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -665,7 +669,7 @@ async function resolveModeForProvider(
   }
 }
 
-function frameWorkerPrompt(
+export function frameWorkerPrompt(
   prompt: string,
   settings: PersonalBotSettings,
   riskLevel: TaskRiskLevel,
@@ -673,14 +677,14 @@ function frameWorkerPrompt(
 ): string {
   const parts = [prompt.trim()];
   if (verificationCriteria?.trim()) {
-    parts.push("", `Verification target: ${verificationCriteria.trim()}`);
+    parts.push("", `Done when: ${verificationCriteria.trim()}`);
   }
   if ((settings.senseGuard ?? "balanced") !== "off" && riskLevel !== "low") {
     parts.push(
       "",
-      "When you finish, end your final response briefly with:",
-      "- Verification: exact command/check run & observed result (plus anything not verified).",
-      "- Assumptions/Decisions: only non-obvious defaults or tradeoffs you made (skip if none).",
+      "At the end of your reply, briefly note:",
+      "- Verified: commands/checks run and observed results (plus any gap).",
+      "- Tradeoffs/Assumptions: only non-obvious defaults you chose (omit if none).",
     );
   }
   return parts.join("\n");
@@ -693,37 +697,6 @@ function toWorktreeSlug(input: string): string {
     .replace(/^-+|-+$/g, "")
     .slice(0, 32);
   return cleaned || `task-${crypto.randomUUID().slice(0, 6)}`;
-}
-
-async function hasBusyMainCheckout(
-  api: PaseoApi,
-  targetDir: string,
-): Promise<boolean> {
-  try {
-    const normTarget = normalizeDir(targetDir);
-    const [wsRes, agRes] = await Promise.all([
-      api.workspaces.list(),
-      api.agents.list({ scope: "active" }),
-    ]);
-    const mainWsIds = new Set(
-      wsRes.entries
-        .filter((ws) => normalizeDir(ws.workspaceDirectory ?? ws.projectRootPath) === normTarget)
-        .map((ws) => ws.id),
-    );
-    if (mainWsIds.size === 0) return false;
-    return agRes.entries.some(
-      (e) =>
-        !e.agent.archivedAt &&
-        !e.agent.background &&
-        e.agent.workspaceId != null &&
-        mainWsIds.has(e.agent.workspaceId) &&
-        (e.agent.status === "running" ||
-          e.agent.status === "initializing" ||
-          Boolean(e.agent.requiresAttention)),
-    );
-  } catch {
-    return false;
-  }
 }
 
 async function dispatchDirectOnApi(input: {
@@ -774,7 +747,7 @@ async function dispatchDirectOnApi(input: {
   let workspaceName: string;
   let workspaceDirectory: string | undefined;
   let worktreeCreated = false;
-  const resolvedBranchName: string | undefined = branchName?.trim() || undefined;
+  let resolvedBranchName: string | undefined = branchName?.trim() || undefined;
 
   if (workspaceId?.trim()) {
     const ref = api.workspaces.ref(workspaceId.trim());
@@ -815,12 +788,12 @@ async function dispatchDirectOnApi(input: {
       targetDir = path.join(os.homedir(), targetDir.slice(1));
     }
 
-    const explicitBranchRequested = Boolean(branchName?.trim() || baseBranch?.trim());
-    const shouldCreateWorktree =
-      isolation === "worktree" ||
-      (isolation === "auto" &&
-        (explicitBranchRequested ||
-          (riskLevel !== "low" && (await hasBusyMainCheckout(api, targetDir)))));
+    const shouldCreateWorktree = shouldCreateWorktreeForDispatch({
+      isolation,
+      riskLevel,
+      branchName,
+      baseBranch,
+    });
 
     if (shouldCreateWorktree) {
       const slug = toWorktreeSlug(branchName?.trim() || taskTitle);
@@ -844,6 +817,11 @@ async function dispatchDirectOnApi(input: {
         const snap = await workspace.refresh().catch(() => null);
         workspaceDirectory = snap?.workspaceDirectory ?? undefined;
         workspaceName = snap?.title || workspace.name || `${projectName} · ${slug}`;
+        const snapBranch =
+          snap && "branch" in snap && typeof snap.branch === "string" && snap.branch.trim()
+            ? snap.branch.trim()
+            : undefined;
+        if (snapBranch) resolvedBranchName = snapBranch;
         worktreeCreated = true;
       } catch (err) {
         if (isolation === "worktree") {
@@ -1159,6 +1137,12 @@ async function inspectDirectOnApi(
 
   return {
     agentId: refreshed.agent.id,
+    workspaceId: refreshed.agent.workspaceId ?? null,
+    cwd: refreshed.agent.cwd ?? null,
+    provider: refreshed.agent.provider ?? null,
+    model: refreshed.agent.model ?? null,
+    labels: refreshed.agent.labels ?? {},
+    archivedAt: refreshed.agent.archivedAt ?? null,
     title: refreshed.agent.title,
     status: refreshed.agent.status,
     requiresAttention: refreshed.agent.requiresAttention,
@@ -1181,8 +1165,9 @@ export async function inspectWorkerAcrossHosts(
   },
 ) {
   const { hosts } = await bridge.listKnownHosts(paseo);
-  const candidates = input.hostQuery?.trim()
-    ? [await bridge.resolveHost(paseo, input.hostQuery)].filter(
+  const trimmedHost = input.hostQuery?.trim() ?? "";
+  const candidates = trimmedHost
+    ? [await bridge.resolveHost(paseo, trimmedHost)].filter(
         (h): h is HubHostItem => Boolean(h),
       )
     : hosts.filter((h) => h.status === "online");
@@ -1221,18 +1206,138 @@ export async function inspectWorkerAcrossHosts(
       // Try next host
     }
   }
+
+  // Fallback for plugin-reload / reconnect windows where hostBridgeSub is already live
+  // but registerAppHostsRpc has not re-populated bridge.appHosts yet.
+  if (candidates.length === 0 && trimmedHost && bridge.hasClientBridge()) {
+    try {
+      const detail = await bridge.callClientBridge<Record<string, unknown> | null>(
+        trimmedHost,
+        "inspect-worker",
+        {
+          agentId: input.agentId,
+          ...(input.maxChars !== undefined ? { maxChars: input.maxChars } : {}),
+          ...(input.fullText !== undefined ? { fullText: input.fullText } : {}),
+          ...(input.messageLimit !== undefined ? { messageLimit: input.messageLimit } : {}),
+        },
+      );
+      if (detail) {
+        return { hostId: trimmedHost, hostLabel: trimmedHost, ...detail };
+      }
+    } catch {
+      // Host unavailable on client bridge
+    }
+  }
+
   return null;
+}
+
+export async function discoverRunningRemoteWorkers(
+  paseo: PaseoApi,
+  bridge: MultiHostBridge,
+  settings: PersonalBotSettings,
+): Promise<
+  Array<{
+    hostId: string;
+    hostLabel: string;
+    workspaceId: string;
+    workspaceName: string;
+    agentId: string;
+    botAgentId: string;
+    taskTitle: string;
+    provider: string;
+    status: DispatchCardStatus;
+  }>
+> {
+  const [{ hosts }, commanderAgents] = await Promise.all([
+    bridge.listKnownHosts(paseo),
+    listCommanderAgents(paseo),
+  ]);
+  const activeBotId = commanderAgents[0]?.id;
+  if (!activeBotId) return [];
+
+  const remoteHosts = hosts.filter((h) => !h.isSelf && h.status === "online");
+  if (remoteHosts.length === 0) return [];
+
+  const collected = await Promise.all(
+    remoteHosts.map((host) =>
+      collectFromTargetHost(paseo, bridge, host, settings.staleWorkspaceHours),
+    ),
+  );
+
+  const results: Array<{
+    hostId: string;
+    hostLabel: string;
+    workspaceId: string;
+    workspaceName: string;
+    agentId: string;
+    botAgentId: string;
+    taskTitle: string;
+    provider: string;
+    status: DispatchCardStatus;
+  }> = [];
+
+  for (const item of collected) {
+    if (!item) continue;
+    for (const w of item.dispatchedWorkers) {
+      if (w.status !== "running" && w.status !== "needs_input") continue;
+      results.push({
+        hostId: w.hostId,
+        hostLabel: w.hostLabel,
+        workspaceId: w.workspaceId,
+        workspaceName: w.workspaceName,
+        agentId: w.agentId,
+        botAgentId: activeBotId,
+        taskTitle: w.taskTitle,
+        provider: w.provider,
+        status: w.status,
+      });
+    }
+  }
+  return results;
 }
 
 export async function messageWorkerAcrossHosts(
   paseo: PaseoApi,
   bridge: MultiHostBridge,
-  input: { hostQuery?: string; agentId: string; prompt: string },
-): Promise<{ ok: boolean; hostId?: string; hostLabel?: string; error?: string }> {
+  input: {
+    hostQuery?: string;
+    agentId: string;
+    prompt: string;
+    botAgentId?: string;
+    onRemoteMessaged?: (worker: {
+      hostId: string;
+      hostLabel: string;
+      workspaceId?: string;
+      workspaceName?: string;
+      agentId: string;
+      botAgentId: string;
+      taskTitle?: string;
+      riskLevel?: TaskRiskLevel;
+      provider?: string;
+      observedRunning?: boolean;
+      baselineUpdatedAt?: string | null;
+      baselineAssistantText?: string | null;
+    }) => void;
+  },
+): Promise<{ ok: boolean; hostId?: string; hostLabel?: string; isSelf?: boolean; error?: string }> {
   const host = await bridge.resolveHost(paseo, input.hostQuery);
   if (!host || host.status !== "online") {
     return { ok: false, error: `Host "${input.hostQuery || "local"}" is offline or not found.` };
   }
+
+  // Capture pre-prompt baseline before sending to a remote host so RemoteWorkerMonitor
+  // can re-activate tracking without falsely treating a stale pre-prompt idle snapshot as completed.
+  let preDetail: Record<string, unknown> | null = null;
+  if (!host.isSelf) {
+    preDetail = (await inspectWorkerAcrossHosts(paseo, bridge, {
+      hostQuery: host.serverId,
+      agentId: input.agentId,
+      maxChars: 800,
+      messageLimit: 4,
+    }).catch(() => null)) as Record<string, unknown> | null;
+  }
+
   try {
     if (host.transport === "self") {
       await paseo.agents.ref(input.agentId).send(input.prompt);
@@ -1245,7 +1350,64 @@ export async function messageWorkerAcrossHosts(
         prompt: input.prompt,
       });
     }
-    return { ok: true, hostId: host.serverId, hostLabel: host.label };
+
+    if (!host.isSelf && input.botAgentId && input.onRemoteMessaged) {
+      const labels =
+        preDetail?.labels && typeof preDetail.labels === "object"
+          ? (preDetail.labels as Record<string, unknown>)
+          : {};
+      const recentMessages = Array.isArray(preDetail?.recentMessages)
+        ? (preDetail.recentMessages as Array<{ type?: string; text?: string }>)
+        : [];
+      const baselineAssistantText =
+        [...recentMessages]
+          .reverse()
+          .find(
+            (m) =>
+              m.type === "assistant_message" && typeof m.text === "string" && m.text.trim(),
+          )
+          ?.text?.trim() ?? null;
+      const baselineUpdatedAt =
+        typeof preDetail?.updatedAt === "string" ? preDetail.updatedAt : null;
+      const workspaceId =
+        typeof preDetail?.workspaceId === "string" ? preDetail.workspaceId : undefined;
+      const cwd = typeof preDetail?.cwd === "string" ? preDetail.cwd : "";
+      const workspaceName = cwd ? path.basename(cwd) : workspaceId;
+      const taskTitle =
+        (typeof labels[BOT_TASK_TITLE_LABEL] === "string"
+          ? labels[BOT_TASK_TITLE_LABEL]
+          : typeof preDetail?.title === "string"
+            ? preDetail.title
+            : undefined) || undefined;
+      const rawRisk = labels[BOT_RISK_LEVEL_LABEL];
+      const riskLevel: TaskRiskLevel | undefined =
+        rawRisk === "low" || rawRisk === "medium" || rawRisk === "high"
+          ? rawRisk
+          : undefined;
+      const provider =
+        typeof preDetail?.provider === "string" && preDetail.provider
+          ? typeof preDetail?.model === "string" && preDetail.model
+            ? `${preDetail.provider}/${preDetail.model}`
+            : preDetail.provider
+          : undefined;
+
+      input.onRemoteMessaged({
+        hostId: host.serverId,
+        hostLabel: host.label,
+        workspaceId,
+        workspaceName,
+        agentId: input.agentId,
+        botAgentId: input.botAgentId,
+        taskTitle,
+        riskLevel,
+        provider,
+        observedRunning: false,
+        baselineUpdatedAt,
+        baselineAssistantText,
+      });
+    }
+
+    return { ok: true, hostId: host.serverId, hostLabel: host.label, isSelf: host.isSelf };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
@@ -1264,6 +1426,7 @@ export async function approveWorkerAcrossHosts(
   approved: number;
   hostId: string;
   hostLabel: string;
+  isSelf?: boolean;
   error?: string;
 }> {
   const host = await bridge.resolveHost(paseo, input.hostQuery);
@@ -1291,12 +1454,12 @@ export async function approveWorkerAcrossHosts(
   try {
     if (host.transport === "self") {
       const count = await respondOnApi(paseo);
-      return { approved: count, hostId: host.serverId, hostLabel: host.label };
+      return { approved: count, hostId: host.serverId, hostLabel: host.label, isSelf: true };
     }
     if (host.transport === "daemon") {
       const remoteApi = await paseo.hosts.client(host.serverId);
       const count = await respondOnApi(remoteApi);
-      return { approved: count, hostId: host.serverId, hostLabel: host.label };
+      return { approved: count, hostId: host.serverId, hostLabel: host.label, isSelf: false };
     }
     const res = await bridge.callClientBridge<{ approved: number }>(
       host.serverId,
@@ -1307,7 +1470,7 @@ export async function approveWorkerAcrossHosts(
         message: input.message,
       },
     );
-    return { approved: res.approved, hostId: host.serverId, hostLabel: host.label };
+    return { approved: res.approved, hostId: host.serverId, hostLabel: host.label, isSelf: false };
   } catch (error) {
     return {
       approved: 0,
