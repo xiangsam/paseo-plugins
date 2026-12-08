@@ -775,7 +775,6 @@ const UserMessageBlock = memo(function UserMessageBlock({
   t,
   compact = false,
   pending = false,
-  onReply,
 }: {
   text: string;
   theme: PluginTheme;
@@ -783,7 +782,6 @@ const UserMessageBlock = memo(function UserMessageBlock({
   t: TranslateFn;
   compact?: boolean;
   pending?: boolean;
-  onReply?: (quote: ReplyQuoteTarget) => void;
 }) {
   const systemWake = parseSystemWakeBanner(text);
   if (systemWake) {
@@ -872,31 +870,6 @@ const UserMessageBlock = memo(function UserMessageBlock({
             {text}
           </Text>
         </View>
-        {!pending && onReply ? (
-          <Pressable
-            onPress={() =>
-              onReply({
-                role: "user",
-                preview: text.replace(/\s+/g, " ").trim().slice(0, 140),
-              })
-            }
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              paddingHorizontal: 6,
-              paddingVertical: 2,
-              marginTop: 2,
-              borderRadius: 6,
-              opacity: pressed ? 1 : 0.45,
-            })}
-          >
-            <Icon name="CornerUpLeft" size={11} color={theme.colors.foregroundMuted} />
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {t("replyAction")}
-            </Text>
-          </Pressable>
-        ) : null}
       </View>
     </View>
   );
@@ -2403,7 +2376,6 @@ export function BotChatView({
                   typography={typography}
                   t={t}
                   compact={compact}
-                  onReply={setReplyQuote}
                 />
               );
             }
