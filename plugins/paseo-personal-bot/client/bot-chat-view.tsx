@@ -1,7 +1,7 @@
 import { type PluginScreenProps, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, ProviderIcon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Animated, Easing, Keyboard, KeyboardAvoidingView, Platform, Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Animated, Easing, Keyboard, Platform, Pressable, Text, View } from "react-native";
 import {
   type DispatchCardData,
   DispatchCardDataSchema,
@@ -1713,6 +1713,82 @@ const BotComposer = memo(function BotComposer({
   );
 });
 
+/**
+ * Measures the exact vertical overlap between this screen's container and the
+ * native mobile soft keyboard using window coordinates.
+ *
+ * Unlike RN's built-in KeyboardAvoidingView (which breaks inside host headers
+ * like Paseo's CompactHeader unless keyboardVerticalOffset is hardcoded per
+ * device), measureInWindow computes exact overlap across Dynamic Island / Notch /
+ * iPad / Chinese IME toolbar height changes, and returns 0 when Android
+ * adjustResize already shrank the viewport.
+ */
+function useNativeKeyboardOverlap(
+  containerRef: {
+    current: {
+      measureInWindow?: (cb: (x: number, y: number, w: number, h: number) => void) => void;
+    } | null;
+  },
+  onShow?: () => void,
+): number {
+  const [overlap, setOverlap] = useState(0);
+  const onShowRef = useRef(onShow);
+  onShowRef.current = onShow;
+
+  useEffect(() => {
+    if (Platform.OS === "web") return;
+
+    const updateFromEvent = (e: {
+      endCoordinates?: { screenY?: number; height?: number };
+    }) => {
+      const kbHeight = e.endCoordinates?.height ?? 0;
+      const kbTopY = e.endCoordinates?.screenY ?? 0;
+      if (kbHeight <= 0) {
+        setOverlap(0);
+        return;
+      }
+      const node = containerRef.current;
+      if (node && typeof node.measureInWindow === "function" && kbTopY > 0) {
+        node.measureInWindow((_x, y, _w, h) => {
+          if (typeof y === "number" && typeof h === "number" && h > 0) {
+            const containerBottom = y + h;
+            setOverlap(Math.max(0, Math.ceil(containerBottom - kbTopY)));
+          } else {
+            setOverlap(Platform.OS === "ios" ? Math.ceil(kbHeight) : 0);
+          }
+          onShowRef.current?.();
+        });
+      } else {
+        setOverlap(Platform.OS === "ios" ? Math.ceil(kbHeight) : 0);
+        onShowRef.current?.();
+      }
+    };
+
+    const handleHide = () => {
+      setOverlap(0);
+    };
+
+    const subs =
+      Platform.OS === "ios"
+        ? [
+            Keyboard.addListener("keyboardWillShow", updateFromEvent),
+            Keyboard.addListener("keyboardDidShow", updateFromEvent),
+            Keyboard.addListener("keyboardWillHide", handleHide),
+            Keyboard.addListener("keyboardDidHide", handleHide),
+          ]
+        : [
+            Keyboard.addListener("keyboardDidShow", updateFromEvent),
+            Keyboard.addListener("keyboardDidHide", handleHide),
+          ];
+
+    return () => {
+      for (const s of subs) s.remove();
+    };
+  }, [containerRef]);
+
+  return overlap;
+}
+
 export function BotChatView({
   theme,
   compact,
@@ -1741,8 +1817,16 @@ export function BotChatView({
 }: BotChatViewProps) {
   const { t } = useTranslation(messages);
   const typography = usePaseoTypography(compact);
+  const containerRef = useRef<View | null>(null);
   const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
   const isNearBottomRef = useRef(true);
+  const keyboardOverlap = useNativeKeyboardOverlap(containerRef, () => {
+    if (isNearBottomRef.current) {
+      setTimeout(() => {
+        scrollRef.current?.scrollToEnd?.({ animated: true });
+      }, 60);
+    }
+  });
   const initialSnappedAgentRef = useRef<string | null>(null);
   const hostModels = useHostModels(botHostId);
 
@@ -2181,14 +2265,15 @@ export function BotChatView({
 
   if (!hasMessages && !isHydrating) {
     return (
-      <KeyboardAvoidingView
-        behavior={Platform.OS === "ios" ? "padding" : undefined}
+      <View
+        ref={containerRef}
         style={{
           flex: 1,
           justifyContent: "center",
           alignItems: "center",
           paddingHorizontal: compact ? 16 : 32,
-          paddingBottom: compact ? 20 : 40,
+          paddingTop: compact ? 54 : 0,
+          paddingBottom: keyboardOverlap > 0 ? keyboardOverlap + 12 : compact ? 20 : 40,
         }}
       >
         <View style={{ width: "100%", maxWidth: 680, gap: 22 }}>
@@ -2327,14 +2412,17 @@ export function BotChatView({
             </View>
           ) : null}
         </View>
-      </KeyboardAvoidingView>
+      </View>
     );
   }
 
   return (
-    <KeyboardAvoidingView
-      behavior={Platform.OS === "ios" ? "padding" : undefined}
-      style={{ flex: 1 }}
+    <View
+      ref={containerRef}
+      style={{
+        flex: 1,
+        paddingBottom: keyboardOverlap,
+      }}
     >
       <ScrollView
         ref={scrollRef as never}
@@ -2496,7 +2584,7 @@ export function BotChatView({
         style={{
           paddingHorizontal: compact ? 14 : 28,
           paddingTop: 8,
-          paddingBottom: compact ? 14 : 18,
+          paddingBottom: keyboardOverlap > 0 ? 8 : compact ? 14 : 18,
           alignItems: "center",
           zIndex: 30,
           overflow: "visible",
@@ -2504,6 +2592,6 @@ export function BotChatView({
       >
         <View style={{ width: "100%", maxWidth: typography.contentMaxWidth }}>{composerElement}</View>
       </View>
-    </KeyboardAvoidingView>
+    </View>
   );
 }

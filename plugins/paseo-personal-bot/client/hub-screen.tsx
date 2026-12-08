@@ -1351,8 +1351,8 @@ export function PersonalBotHubScreen({
                 padding: 3,
                 borderRadius: 999,
                 borderWidth: 1,
-                borderColor: withColorAlpha(theme.colors.border, 0.85),
-                backgroundColor: withColorAlpha(theme.colors.surface1, 0.74),
+                borderColor: withColorAlpha(theme.colors.border, 0.9),
+                backgroundColor: withColorAlpha(theme.colors.surface1, Platform.OS === "web" ? 0.74 : 0.94),
                 flexShrink: 1,
                 shadowColor: "#000",
                 shadowOpacity: 0.22,
@@ -1384,9 +1384,9 @@ export function PersonalBotHubScreen({
                     paddingVertical: 5.5,
                     borderRadius: 999,
                     backgroundColor: active
-                      ? withColorAlpha(theme.colors.surface2, 0.92)
+                      ? withColorAlpha(theme.colors.surface2, Platform.OS === "web" ? 0.92 : 1)
                       : pressed
-                        ? withColorAlpha(theme.colors.surface2, 0.65)
+                        ? withColorAlpha(theme.colors.surface2, 0.72)
                         : "transparent",
                   })}
                 >
@@ -1426,8 +1426,8 @@ export function PersonalBotHubScreen({
                       : withColorAlpha(theme.colors.border, 0.85),
                     backgroundColor:
                       confirmReset || pressed
-                        ? withColorAlpha(theme.colors.surface2, 0.9)
-                        : withColorAlpha(theme.colors.surface1, 0.74),
+                        ? withColorAlpha(theme.colors.surface2, Platform.OS === "web" ? 0.9 : 1)
+                        : withColorAlpha(theme.colors.surface1, Platform.OS === "web" ? 0.74 : 0.94),
                     opacity: busy ? 0.5 : 1,
                     shadowColor: "#000",
                     shadowOpacity: 0.22,
@@ -1467,8 +1467,8 @@ export function PersonalBotHubScreen({
                     borderWidth: 1,
                     borderColor: withColorAlpha(theme.colors.border, 0.85),
                     backgroundColor: pressed
-                      ? withColorAlpha(theme.colors.surface2, 0.9)
-                      : withColorAlpha(theme.colors.surface1, 0.74),
+                      ? withColorAlpha(theme.colors.surface2, Platform.OS === "web" ? 0.9 : 1)
+                      : withColorAlpha(theme.colors.surface1, Platform.OS === "web" ? 0.74 : 0.94),
                     alignItems: "center",
                     justifyContent: "center",
                     shadowColor: "#000",
