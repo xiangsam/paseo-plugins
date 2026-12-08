@@ -374,6 +374,21 @@ export function stripMarkdownForPreview(text: string): string {
 }
 
 /**
+ * Strips legacy standalone routing echo headers such as
+ * "→ `VM-8-247-tencentos / hot_graphv3 / easygraph`" on line 1 of an assistant
+ * reply when followed by real body content, keeping replies natural and clean.
+ */
+export function stripLeadingRouteEchoLine(text: string): string {
+  const normalized = text.replace(/\r\n/g, "\n");
+  const match = normalized.match(
+    /^\s*(?:→|->)\s*`?[^`\n]+\s+\/\s+[^`\n]+`?\s*\n+([\s\S]+)$/,
+  );
+  if (!match) return text;
+  const rest = match[1]?.trimStart() ?? "";
+  return rest.length > 0 ? rest : text;
+}
+
+/**
  * Recognizes system-generated wake/sync/heartbeat/routine prompts injected into
  * Personal Bot's thread so the UI renders them as compact 1-line banners instead of
  * sprawling raw user bubbles, and keeps them out of composer Up-Arrow input history.

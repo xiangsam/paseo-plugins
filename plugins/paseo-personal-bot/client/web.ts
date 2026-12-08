@@ -191,10 +191,15 @@ export function ensureWebChatPolishStyles(): void {
 @media (hover: hover) {
   [data-testid="pb-msg-turn"] [data-testid="pb-msg-actions"] {
     opacity: 0;
+    pointer-events: none;
     transition: opacity 140ms ease;
   }
   [data-testid="pb-msg-turn"]:hover [data-testid="pb-msg-actions"],
   [data-testid="pb-msg-turn"]:focus-within [data-testid="pb-msg-actions"] {
+    opacity: 0.72;
+    pointer-events: auto;
+  }
+  [data-testid="pb-msg-turn"] [data-testid="pb-msg-actions"]:hover {
     opacity: 1;
   }
 }

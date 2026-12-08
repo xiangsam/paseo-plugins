@@ -12,7 +12,6 @@ import {
   PERSONAL_BOT_CARD_KIND,
 } from "./contracts";
 import {
-  type ParsedSystemWakeBanner,
   parseSystemWakeBanner,
   shouldFoldSystemWakeIntoDispatch,
 } from "./markdown-parser";
@@ -341,18 +340,9 @@ export function extractToolDetailText(detail: unknown, error: unknown): string {
 
 export type ChatFeedBlock =
   | { kind: "user"; key: string; text: string }
-  | { kind: "assistant"; key: string; text: string; activity?: ActivityStepItem[] }
+  | { kind: "assistant"; key: string; text: string }
   | { kind: "activity_group"; key: string; items: ActivityStepItem[]; sealed: boolean }
-  | { kind: "dispatch"; key: string; data: DispatchCardData }
-  | {
-      kind: "briefing";
-      key: string;
-      sources: DispatchCardData[];
-      wakeBanner: ParsedSystemWakeBanner;
-      activity: ActivityStepItem[];
-      activitySealed: boolean;
-      assistantText: string;
-    };
+  | { kind: "dispatch"; key: string; data: DispatchCardData; wakeKind?: "worker" | "sync" };
 
 export interface TimelineEntryLike {
   seqStart: number;
@@ -360,12 +350,11 @@ export interface TimelineEntryLike {
 }
 
 /**
- * Groups raw timeline entries into a calm Chief-of-Staff feed:
- * - User Q&A turns attach their completed tool/thinking steps directly onto the
- *   assistant reply (so they stay tucked in the reply's quiet hover footer).
- * - Automated wakes (Worker Auto-Report, Session Sync, Heartbeat, Routine) fold
- *   preceding DispatchCard(s) + wake prompt + tool steps + Bot's Elevator Brief
- *   into ONE unified BriefingCard where Bot's conclusion is the visual star.
+ * Groups raw timeline entries in strict chronological order matching normal Paseo sessions:
+ * - Consecutive reasoning + tool_call steps stay right where they occurred (before the reply)
+ *   as one collapsible Paseo-native activity group.
+ * - Redundant worker/sync auto-wake prompts immediately following DispatchCard(s) fold into
+ *   those preceding slim worker rows so each automated event renders once instead of twice.
  */
 export function buildChatFeedBlocks(
   entries: readonly TimelineEntryLike[],
@@ -373,21 +362,15 @@ export function buildChatFeedBlocks(
   const blocks: ChatFeedBlock[] = [];
   let pendingActivity: ActivityStepItem[] = [];
   let pendingActivityKey = "";
-  let activeBriefing: Extract<ChatFeedBlock, { kind: "briefing" }> | null = null;
 
   const flushPendingActivity = (sealed: boolean) => {
     if (pendingActivity.length === 0) return;
-    if (activeBriefing) {
-      activeBriefing.activity.push(...pendingActivity);
-      if (sealed) activeBriefing.activitySealed = true;
-    } else {
-      blocks.push({
-        kind: "activity_group",
-        key: pendingActivityKey,
-        items: pendingActivity,
-        sealed,
-      });
-    }
+    blocks.push({
+      kind: "activity_group",
+      key: pendingActivityKey,
+      items: pendingActivity,
+      sealed,
+    });
     pendingActivity = [];
     pendingActivityKey = "";
   };
@@ -425,74 +408,37 @@ export function buildChatFeedBlocks(
       continue;
     }
 
+    flushPendingActivity(true);
+
     if (type === "user_message") {
       const text = typeof item.text === "string" ? item.text : "";
       if (!text.trim()) continue;
-      flushPendingActivity(true);
-      if (activeBriefing) {
-        activeBriefing.activitySealed = true;
-        activeBriefing = null;
-      }
-
       const wake = parseSystemWakeBanner(text);
-      if (wake) {
-        const sources: DispatchCardData[] = [];
-        if (shouldFoldSystemWakeIntoDispatch(wake)) {
-          while (blocks.length > 0 && blocks[blocks.length - 1]!.kind === "dispatch") {
-            const popped = blocks.pop() as Extract<ChatFeedBlock, { kind: "dispatch" }>;
-            sources.unshift(popped.data);
-          }
+      if (
+        shouldFoldSystemWakeIntoDispatch(wake) &&
+        blocks.length > 0 &&
+        blocks[blocks.length - 1]!.kind === "dispatch"
+      ) {
+        for (let j = blocks.length - 1; j >= 0; j--) {
+          const prev = blocks[j]!;
+          if (prev.kind !== "dispatch") break;
+          if (!prev.wakeKind) prev.wakeKind = wake.kind;
         }
-        const briefing: Extract<ChatFeedBlock, { kind: "briefing" }> = {
-          kind: "briefing",
-          key: `b-${entry.seqStart}`,
-          sources,
-          wakeBanner: wake,
-          activity: [],
-          activitySealed: false,
-          assistantText: "",
-        };
-        blocks.push(briefing);
-        activeBriefing = briefing;
-      } else {
-        blocks.push({ kind: "user", key: `u-${entry.seqStart}`, text });
+        continue;
       }
+      blocks.push({ kind: "user", key: `u-${entry.seqStart}`, text });
       continue;
     }
 
     if (type === "assistant_message") {
       const text = typeof item.text === "string" ? item.text : "";
-      if (!text.trim()) continue;
-      if (activeBriefing) {
-        if (pendingActivity.length > 0) {
-          activeBriefing.activity.push(...pendingActivity);
-          pendingActivity = [];
-          pendingActivityKey = "";
-        }
-        activeBriefing.activitySealed = true;
-        activeBriefing.assistantText = activeBriefing.assistantText
-          ? `${activeBriefing.assistantText}\n\n${text}`
-          : text;
-      } else {
-        const attached = pendingActivity.length > 0 ? pendingActivity : undefined;
-        pendingActivity = [];
-        pendingActivityKey = "";
-        blocks.push({
-          kind: "assistant",
-          key: `a-${entry.seqStart}`,
-          text,
-          activity: attached,
-        });
+      if (text.trim()) {
+        blocks.push({ kind: "assistant", key: `a-${entry.seqStart}`, text });
       }
       continue;
     }
 
     if (type === "plugin" && item.kind === PERSONAL_BOT_CARD_KIND) {
-      flushPendingActivity(true);
-      if (activeBriefing) {
-        activeBriefing.activitySealed = true;
-        activeBriefing = null;
-      }
       const parsed = DispatchCardDataSchema.safeParse(item.data ?? null);
       if (parsed.success) {
         blocks.push({
@@ -505,8 +451,5 @@ export function buildChatFeedBlocks(
   }
 
   flushPendingActivity(false);
-  if (activeBriefing && activeBriefing.assistantText && pendingActivity.length === 0) {
-    activeBriefing.activitySealed = true;
-  }
   return blocks;
 }

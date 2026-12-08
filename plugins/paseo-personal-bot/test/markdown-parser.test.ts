@@ -8,6 +8,7 @@ import {
   parsePaseoDeepLink,
   parseSystemWakeBanner,
   shouldFoldSystemWakeIntoDispatch,
+  stripLeadingRouteEchoLine,
   stripMarkdownForPreview,
 } from "../shared/markdown-parser";
 import { buildWorkerWakePrompt } from "../server/commander-wake";
@@ -209,6 +210,20 @@ describe("Markdown parser & auto-report readability", () => {
     assert.equal(
       stripMarkdownForPreview("---\n## **Summary**\n- Done [PR #1](https://example.com)\n..."),
       "Summary\nDone PR #1",
+    );
+
+    // Strip legacy standalone "→ host / project / track" echo line on line 1 while preserving real replies
+    assert.equal(
+      stripLeadingRouteEchoLine("→ `VM-8-247-tencentos / hot_graphv3 / easygraph`\n\n- 已下发处理"),
+      "- 已下发处理",
+    );
+    assert.equal(
+      stripLeadingRouteEchoLine("→ VM-8-247-tencentos / anime_director / story-00\n正文第一行"),
+      "正文第一行",
+    );
+    assert.equal(
+      stripLeadingRouteEchoLine("- 已下发处理：正常回复不误伤"),
+      "- 已下发处理：正常回复不误伤",
     );
   });
 });

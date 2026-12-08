@@ -92,7 +92,7 @@ describe("Native Paseo activity grouping & summary formatting", () => {
     );
   });
 
-  it("folds User Q&A tools into the assistant reply and merges Worker Auto-Report turns into one unified BriefingCard", () => {
+  it("keeps tool activity in strict chronological order before replies and folds redundant worker wake banners into preceding dispatch rows", () => {
     const blocks = buildChatFeedBlocks([
       { seqStart: 1, item: { type: "user_message", text: "更新一下 iWiki 文档" } },
       { seqStart: 2, item: { type: "tool_call", name: "personal_bot_message_worker", status: "completed" } },
@@ -127,19 +127,27 @@ describe("Native Paseo activity grouping & summary formatting", () => {
       { seqStart: 8, item: { type: "assistant_message", text: "已更新并回读核验 iWiki v4 -> v5。" } },
     ]);
 
-    assert.equal(blocks.length, 3);
+    assert.equal(blocks.length, 6);
     assert.equal(blocks[0]!.kind, "user");
-    assert.equal(blocks[1]!.kind, "assistant");
-    if (blocks[1]!.kind === "assistant") {
-      assert.equal(blocks[1]!.activity?.length, 2);
+    assert.equal(blocks[1]!.kind, "activity_group");
+    if (blocks[1]!.kind === "activity_group") {
+      assert.equal(blocks[1]!.items.length, 2);
+      assert.equal(blocks[1]!.sealed, true);
     }
-    assert.equal(blocks[2]!.kind, "briefing");
-    if (blocks[2]!.kind === "briefing") {
-      assert.equal(blocks[2]!.sources.length, 1);
-      assert.equal(blocks[2]!.sources[0]!.workspaceName, "story-00");
-      assert.equal(blocks[2]!.activity.length, 1);
-      assert.equal(blocks[2]!.activitySealed, true);
-      assert.match(blocks[2]!.assistantText, /v4 -> v5/);
+    assert.equal(blocks[2]!.kind, "assistant");
+    assert.equal(blocks[3]!.kind, "dispatch");
+    if (blocks[3]!.kind === "dispatch") {
+      assert.equal(blocks[3]!.wakeKind, "worker");
+      assert.equal(blocks[3]!.data.workspaceName, "story-00");
+    }
+    assert.equal(blocks[4]!.kind, "activity_group");
+    if (blocks[4]!.kind === "activity_group") {
+      assert.equal(blocks[4]!.items.length, 1);
+      assert.equal(blocks[4]!.sealed, true);
+    }
+    assert.equal(blocks[5]!.kind, "assistant");
+    if (blocks[5]!.kind === "assistant") {
+      assert.match(blocks[5]!.text, /v4 -> v5/);
     }
   });
 });
