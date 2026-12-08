@@ -52,6 +52,7 @@ import { CommanderWaker, shouldSendWorkerNotification } from "./server/commander
 import { readFilePreview } from "./server/file-preview";
 import { MultiHostBridge } from "./server/host-bridge";
 import { readDoc, readMemory, readProjects, undoDoc, writeDoc } from "./server/memory-store";
+import { ProactiveHeartbeat } from "./server/proactive-heartbeat";
 import { RoutineScheduler } from "./server/routine-scheduler";
 import { RemoteWorkerMonitor } from "./server/worker-monitor";
 
@@ -74,6 +75,7 @@ export default function contribute(server: PluginServerContext) {
       return discoverRunningRemoteWorkers(paseo, bridge, settings);
     },
   });
+  const heartbeat = new ProactiveHeartbeat(readSettings, bridge);
   const commanderTools = createPersonalBotTools(readSettings, bridge, workerMonitor);
 
   cleanups.push(
@@ -105,6 +107,7 @@ export default function contribute(server: PluginServerContext) {
   cleanups.push(
     server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
       workerMonitor.attachPaseo(paseo);
+      heartbeat.attachPaseo(paseo);
       const settings = await readSettings();
       if (
         !settings.autoReportWorkers &&
@@ -333,6 +336,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(hostBridgeSub, async (_input, { paseo, push, signal }) => {
     scheduler.attachPaseo(paseo);
     workerMonitor.onBridgeConnected(paseo);
+    heartbeat.attachPaseo(paseo);
     await bridge.addSubscriber(push, signal);
   });
 
@@ -344,6 +348,7 @@ export default function contribute(server: PluginServerContext) {
   server.handle(getHubStateRpc, async (_input, { paseo }) => {
     scheduler.attachPaseo(paseo);
     workerMonitor.attachPaseo(paseo);
+    heartbeat.attachPaseo(paseo);
     const settings = await readSettings();
     const rawHub = await buildMultiHostHubState(paseo, bridge, settings);
     const hub = mergeTrackedWorkersIntoHub(rawHub, workerMonitor.listTracked());
@@ -422,6 +427,7 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(ensureBotRpc, async (_input, { paseo }) => {
     workerMonitor.attachPaseo(paseo);
+    heartbeat.attachPaseo(paseo);
     try {
       const settings = await readSettings();
       const result = await ensureCommanderBot(paseo, settings);
@@ -557,6 +563,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    heartbeat.dispose();
     waker.dispose();
     workerMonitor.dispose();
     scheduler.dispose();

@@ -1,0 +1,461 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import type {
+  HubWorkspaceItem,
+  PersonalBotSettings,
+} from "../shared/contracts";
+import { buildMultiHostHubState, ensureCommanderBot } from "./bot-manager";
+import type { MultiHostBridge } from "./host-bridge";
+import { readProjects } from "./memory-store";
+
+type PaseoApi = PluginHandlerContext["paseo"];
+
+const DEFAULT_HEARTBEAT_STATE_PATH = path.join(
+  os.homedir(),
+  ".paseo",
+  "personal-bot",
+  "heartbeat-state.json",
+);
+const DEFAULT_CHECK_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
+const DEFAULT_IDLE_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour idle before nudging open decisions
+const DEFAULT_REMIND_COOLDOWN_MS = 4 * 60 * 60 * 1000; // at most once per 4h per unchanged decision
+const DEFAULT_MAX_REMINDERS_PER_ITEM = 2;
+
+export interface ParsedDecisionItem {
+  key: string;
+  text: string;
+}
+
+interface TrackedDecisionState {
+  text: string;
+  firstSeenAt: number;
+  lastRemindedAt: number | null;
+  remindedCount: number;
+}
+
+interface HeartbeatPersistedState {
+  decisions: Record<string, TrackedDecisionState>;
+  investigatedErrors: Record<string, number>;
+}
+
+export interface HeartbeatHubSnapshot {
+  bot: {
+    agentId: string;
+    status: string;
+  } | null;
+  botUpdatedAtMs?: number | null;
+  workspaces: HubWorkspaceItem[];
+}
+
+export interface FailedWorkerSignal {
+  hostId: string;
+  hostLabel: string;
+  workspaceId: string;
+  workspaceName: string;
+  agentId: string;
+  title: string;
+  updatedAt: string;
+  signature: string;
+}
+
+export interface HeartbeatTickResult {
+  triggered: boolean;
+  reason?: "stale_decisions" | "failed_workers" | "combined";
+  staleDecisions: ParsedDecisionItem[];
+  failedWorkers: FailedWorkerSignal[];
+}
+
+export interface ProactiveHeartbeatOptions {
+  statePath?: string;
+  projectsBaseDir?: string;
+  checkIntervalMs?: number;
+  idleThresholdMs?: number;
+  remindCooldownMs?: number;
+  maxRemindersPerItem?: number;
+  now?: () => number;
+  readHub?: (
+    paseo: PaseoApi,
+    settings: PersonalBotSettings,
+  ) => Promise<HeartbeatHubSnapshot>;
+  sendWakePrompt?: (
+    paseo: PaseoApi,
+    settings: PersonalBotSettings,
+    botAgentId: string,
+    prompt: string,
+  ) => Promise<void>;
+}
+
+const PLACEHOLDER_RE =
+  /^\(?\s*(?:none|nothing|empty|暂无|无|目前没有|no open decisions)/i;
+
+/**
+ * Parses top-level bullets under `## Needs Your Call` (or Chinese alias `## 待拍板`)
+ * in PROJECTS.md, ignoring empty placeholders.
+ */
+export function parsePendingDecisionsFromProjects(markdown: string): ParsedDecisionItem[] {
+  const lines = markdown.replace(/\r\n/g, "\n").split("\n");
+  let inSection = false;
+  const items: ParsedDecisionItem[] = [];
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (/^##\s+/.test(trimmed)) {
+      const heading = trimmed.replace(/^##\s+/, "").trim().toLowerCase();
+      inSection =
+        heading.includes("needs your call") ||
+        heading.includes("待拍板") ||
+        heading.includes("pending decision");
+      continue;
+    }
+    if (!inSection) continue;
+    // Match top-level markdown bullets only (not indented sub-notes)
+    const bulletMatch = rawLine.match(/^\s{0,1}[-*]\s+(.+)$/);
+    if (!bulletMatch) continue;
+    const text = bulletMatch[1]!.trim();
+    if (!text || PLACEHOLDER_RE.test(text)) continue;
+
+    const normalized = text
+      .replace(/paseo:\/\/[^\s)]+/g, "")
+      .replace(/[`*_~]/g, "")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+    const key = crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 16);
+    items.push({ key, text });
+  }
+
+  return items;
+}
+
+export function buildProactiveHeartbeatPrompt(input: {
+  staleDecisions: readonly ParsedDecisionItem[];
+  failedWorkers: readonly FailedWorkerSignal[];
+  idleMinutes: number;
+}): string {
+  const lines: string[] = [
+    "[Proactive Chief-of-Staff Heartbeat · Tiered Autonomy]",
+  ];
+
+  if (input.failedWorkers.length > 0) {
+    lines.push("", "Uninvestigated Error Sessions:");
+    for (const w of input.failedWorkers) {
+      const link = `[${w.workspaceName} · ${w.agentId.slice(0, 8)}](paseo://agent/${w.hostId}/${w.agentId})`;
+      lines.push(
+        `- ${link} on ${w.hostLabel} (workspaceId: ${w.workspaceId}, agentId: ${w.agentId}, title: ${w.title}, updatedAt: ${w.updatedAt})`,
+      );
+    }
+  }
+
+  if (input.staleDecisions.length > 0) {
+    lines.push(
+      "",
+      `Open items under PROJECTS.md -> Needs Your Call (idle >= ${input.idleMinutes} min):`,
+    );
+    for (const d of input.staleDecisions) {
+      lines.push(`- ${d.text}`);
+    }
+  }
+
+  lines.push(
+    "",
+    "Instructions (follow Tiered Autonomy strictly — ZERO nagging, ZERO unauthorized side effects):",
+    "1. Autonomous Read-Only Actions (DO IT NOW without asking): for any error session above or any item that only needs read-only verification (checking Bore/GPU job status, reading logs, checking issue/ticket updates, inspecting worker output via personal_bot_inspect_worker), investigate autonomously right now and update PROJECTS.md with the verified facts.",
+    "2. High-Impact / Side-Effect Decisions (NEVER execute unilaterally): for production rollouts, full scaling, batch restarts, code pushes, or external messages, verify preconditions read-only if helpful, then present a crisp Elevator Brief (<= 6–8 lines in the user's language) with concrete Option A (Recommended) / Option B so the user can approve in one short reply.",
+    "3. If everything turns out to be already resolved or needs zero user action after your read-only check, update PROJECTS.md silently and leave just a 1–2 line note.",
+  );
+
+  return lines.join("\n");
+}
+
+/**
+ * Zero-config Chief-of-Staff heartbeat:
+ * - Zero LLM calls when nothing needs attention.
+ * - Wakes Personal Bot only when:
+ *   (a) PROJECTS.md has unresolved `## Needs Your Call` items AND both the item and Personal Bot
+ *       have been idle for >= 1 hour (with a 4h cooldown & max 2 nudges per unchanged item), OR
+ *   (b) A non-commander worker across any online host entered `failed` (`error`) state and has not
+ *       yet been investigated.
+ */
+export class ProactiveHeartbeat {
+  private livePaseo: PaseoApi | null = null;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private running = false;
+  private disposed = false;
+
+  private readonly statePath: string;
+  private readonly projectsBaseDir?: string;
+  private readonly checkIntervalMs: number;
+  private readonly idleThresholdMs: number;
+  private readonly remindCooldownMs: number;
+  private readonly maxRemindersPerItem: number;
+  private readonly nowFn: () => number;
+  private readonly readHubFn: (
+    paseo: PaseoApi,
+    settings: PersonalBotSettings,
+  ) => Promise<HeartbeatHubSnapshot>;
+  private readonly sendWakePromptFn: (
+    paseo: PaseoApi,
+    settings: PersonalBotSettings,
+    botAgentId: string,
+    prompt: string,
+  ) => Promise<void>;
+
+  constructor(
+    private readonly readSettings: () => Promise<PersonalBotSettings>,
+    private readonly bridge: MultiHostBridge,
+    options?: ProactiveHeartbeatOptions,
+  ) {
+    this.statePath = options?.statePath ?? DEFAULT_HEARTBEAT_STATE_PATH;
+    this.projectsBaseDir = options?.projectsBaseDir;
+    this.checkIntervalMs = options?.checkIntervalMs ?? DEFAULT_CHECK_INTERVAL_MS;
+    this.idleThresholdMs = options?.idleThresholdMs ?? DEFAULT_IDLE_THRESHOLD_MS;
+    this.remindCooldownMs = options?.remindCooldownMs ?? DEFAULT_REMIND_COOLDOWN_MS;
+    this.maxRemindersPerItem = options?.maxRemindersPerItem ?? DEFAULT_MAX_REMINDERS_PER_ITEM;
+    this.nowFn = options?.now ?? (() => Date.now());
+    this.readHubFn =
+      options?.readHub ??
+      (async (paseo, settings) => {
+        const hub = await buildMultiHostHubState(paseo, this.bridge, settings);
+        let botUpdatedAtMs: number | null = null;
+        if (hub.bot?.agentId) {
+          const snap = await paseo.agents.ref(hub.bot.agentId).refresh().catch(() => null);
+          const rawTs = snap?.agent?.updatedAt;
+          if (typeof rawTs === "string") {
+            const parsed = Date.parse(rawTs);
+            if (!Number.isNaN(parsed)) botUpdatedAtMs = parsed;
+          }
+        }
+        return {
+          bot: hub.bot ? { agentId: hub.bot.agentId, status: hub.bot.status } : null,
+          botUpdatedAtMs,
+          workspaces: hub.workspaces,
+        };
+      });
+    this.sendWakePromptFn =
+      options?.sendWakePrompt ??
+      (async (paseo, settings, botAgentId, prompt) => {
+        let targetId = botAgentId;
+        const snap = await paseo.agents.ref(targetId).refresh().catch(() => null);
+        if (!snap?.agent || snap.agent.archivedAt) {
+          const ensured = await ensureCommanderBot(paseo, settings);
+          targetId = ensured.agentId;
+        }
+        await paseo.agents.ref(targetId).send(prompt);
+      });
+  }
+
+  attachPaseo(paseo: PaseoApi): void {
+    if (this.disposed) return;
+    this.livePaseo = paseo;
+    this.ensureTimer();
+  }
+
+  private ensureTimer(): void {
+    if (this.disposed || this.timer || this.checkIntervalMs <= 0) return;
+    this.timer = setInterval(() => {
+      if (this.disposed || this.running || !this.livePaseo) return;
+      void this.tick();
+    }, this.checkIntervalMs);
+  }
+
+  private async loadState(): Promise<HeartbeatPersistedState> {
+    try {
+      const raw = await fs.readFile(this.statePath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<HeartbeatPersistedState>;
+      return {
+        decisions: parsed?.decisions && typeof parsed.decisions === "object" ? parsed.decisions : {},
+        investigatedErrors:
+          parsed?.investigatedErrors && typeof parsed.investigatedErrors === "object"
+            ? parsed.investigatedErrors
+            : {},
+      };
+    } catch {
+      return { decisions: {}, investigatedErrors: {} };
+    }
+  }
+
+  private async saveState(state: HeartbeatPersistedState): Promise<void> {
+    try {
+      await fs.mkdir(path.dirname(this.statePath), { recursive: true, mode: 0o700 });
+      const tmp = `${this.statePath}.${crypto.randomUUID()}.tmp`;
+      await fs.writeFile(tmp, JSON.stringify(state, null, 2), { encoding: "utf8", mode: 0o600 });
+      await fs.rename(tmp, this.statePath);
+    } catch {
+      // Best-effort persistence
+    }
+  }
+
+  async tick(): Promise<HeartbeatTickResult> {
+    if (this.disposed || this.running || !this.livePaseo) {
+      return { triggered: false, staleDecisions: [], failedWorkers: [] };
+    }
+    this.running = true;
+    try {
+      const settings = await this.readSettings();
+      if (!settings.autoWakeCommander) {
+        return { triggered: false, staleDecisions: [], failedWorkers: [] };
+      }
+
+      const [projectsSnap, hub, state] = await Promise.all([
+        readProjects(this.projectsBaseDir).catch(() => null),
+        this.readHubFn(this.livePaseo, settings).catch(() => null),
+        this.loadState(),
+      ]);
+
+      if (!hub?.bot?.agentId) {
+        return { triggered: false, staleDecisions: [], failedWorkers: [] };
+      }
+
+      // Never interrupt Personal Bot while it is actively mid-turn
+      if (hub.bot.status === "running" || hub.bot.status === "initializing") {
+        return { triggered: false, staleDecisions: [], failedWorkers: [] };
+      }
+
+      const now = this.nowFn();
+      let stateMutated = false;
+
+      // 1. Track & evaluate open `Needs Your Call` items in PROJECTS.md
+      const currentDecisions = projectsSnap
+        ? parsePendingDecisionsFromProjects(projectsSnap.content)
+        : [];
+      const activeDecisionKeys = new Set(currentDecisions.map((d) => d.key));
+
+      // Prune resolved decisions so re-adding a similar item later starts fresh
+      for (const oldKey of Object.keys(state.decisions)) {
+        if (!activeDecisionKeys.has(oldKey)) {
+          delete state.decisions[oldKey];
+          stateMutated = true;
+        }
+      }
+
+      const botIdleMs =
+        typeof hub.botUpdatedAtMs === "number"
+          ? Math.max(0, now - hub.botUpdatedAtMs)
+          : this.idleThresholdMs;
+      const staleDecisions: ParsedDecisionItem[] = [];
+
+      for (const item of currentDecisions) {
+        let tracked = state.decisions[item.key];
+        if (!tracked) {
+          tracked = {
+            text: item.text,
+            firstSeenAt: now,
+            lastRemindedAt: null,
+            remindedCount: 0,
+          };
+          state.decisions[item.key] = tracked;
+          stateMutated = true;
+        }
+
+        const itemAgeMs = Math.max(0, now - tracked.firstSeenAt);
+        const sinceLastRemindMs =
+          tracked.lastRemindedAt !== null ? Math.max(0, now - tracked.lastRemindedAt) : Infinity;
+
+        if (
+          itemAgeMs >= this.idleThresholdMs &&
+          botIdleMs >= this.idleThresholdMs &&
+          tracked.remindedCount < this.maxRemindersPerItem &&
+          sinceLastRemindMs >= this.remindCooldownMs
+        ) {
+          staleDecisions.push(item);
+        }
+      }
+
+      // 2. Scan for uninvestigated failed/error workers across all hosts
+      const activeErrorSignatures = new Set<string>();
+      const failedWorkers: FailedWorkerSignal[] = [];
+
+      for (const ws of hub.workspaces) {
+        for (const ag of ws.agents ?? []) {
+          if (ag.status !== "failed") continue;
+          const sig = `${ws.hostId}:${ag.agentId}@${ag.updatedAt}`;
+          activeErrorSignatures.add(sig);
+          if (!(sig in state.investigatedErrors)) {
+            failedWorkers.push({
+              hostId: ws.hostId,
+              hostLabel: ws.hostLabel,
+              workspaceId: ws.id,
+              workspaceName: ws.title,
+              agentId: ag.agentId,
+              title: ag.title || ws.title,
+              updatedAt: ag.updatedAt,
+              signature: sig,
+            });
+          }
+        }
+      }
+
+      // Prune old error signatures older than 7 days that are no longer active
+      const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
+      for (const [sig, ts] of Object.entries(state.investigatedErrors)) {
+        if (!activeErrorSignatures.has(sig) && now - ts > sevenDaysMs) {
+          delete state.investigatedErrors[sig];
+          stateMutated = true;
+        }
+      }
+
+      if (staleDecisions.length === 0 && failedWorkers.length === 0) {
+        if (stateMutated) {
+          await this.saveState(state);
+        }
+        return { triggered: false, staleDecisions: [], failedWorkers: [] };
+      }
+
+      const prompt = buildProactiveHeartbeatPrompt({
+        staleDecisions,
+        failedWorkers,
+        idleMinutes: Math.max(1, Math.round(this.idleThresholdMs / 60_000)),
+      });
+
+      try {
+        await this.sendWakePromptFn(this.livePaseo, settings, hub.bot.agentId, prompt);
+      } catch {
+        // Persist firstSeenAt tracking even if wake fails, but do NOT mark reminded/investigated
+        if (stateMutated) {
+          await this.saveState(state);
+        }
+        return { triggered: false, staleDecisions: [], failedWorkers: [] };
+      }
+
+      for (const item of staleDecisions) {
+        const tracked = state.decisions[item.key];
+        if (tracked) {
+          tracked.lastRemindedAt = now;
+          tracked.remindedCount += 1;
+        }
+      }
+      for (const fw of failedWorkers) {
+        state.investigatedErrors[fw.signature] = now;
+      }
+      await this.saveState(state);
+
+      const reason =
+        staleDecisions.length > 0 && failedWorkers.length > 0
+          ? "combined"
+          : staleDecisions.length > 0
+            ? "stale_decisions"
+            : "failed_workers";
+
+      return {
+        triggered: true,
+        reason,
+        staleDecisions,
+        failedWorkers,
+      };
+    } finally {
+      this.running = false;
+    }
+  }
+
+  dispose(): void {
+    this.disposed = true;
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
+    this.livePaseo = null;
+  }
+}
