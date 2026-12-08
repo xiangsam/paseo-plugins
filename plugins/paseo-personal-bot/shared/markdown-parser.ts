@@ -335,6 +335,45 @@ export interface ParsedSystemWakeBanner {
 }
 
 /**
+ * Returns true when an automated wake banner duplicates an immediately preceding
+ * DispatchCard (single or batched worker completion / session auto-sync) and
+ * should fold into that card instead of rendering a second fragmented card.
+ */
+export function shouldFoldSystemWakeIntoDispatch(
+  wake: ParsedSystemWakeBanner | null,
+): wake is { kind: "worker" | "sync"; summary: string } {
+  return wake !== null && (wake.kind === "worker" || wake.kind === "sync");
+}
+
+/**
+ * Strips inline/block markdown noise (horizontal rules, heading hashes, links,
+ * stray ellipsis-only lines) so DispatchCard summary previews stay crisp.
+ */
+export function stripMarkdownForPreview(text: string): string {
+  const cleaned = text
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !/^[-*_]{3,}$/.test(line) && !/^(?:\.{2,}|…)$/.test(line))
+    .map((line) =>
+      line
+        .replace(/^#{1,6}\s+/, "")
+        .replace(/^(?:>+\s*|[-*+]\s+)/, "")
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+        .replace(/\*\*([^*]+)\*\*/g, "$1")
+        .replace(/__([^_]+)__/g, "$1")
+        .replace(/`([^`]+)`/g, "$1")
+        .trim(),
+    )
+    .filter((line) => line.length > 0 && !/^[-*_.\s…]+$/.test(line))
+    .join("\n")
+    .trim();
+
+  if (!cleaned || /^[-*_.\s…]+$/.test(cleaned)) return "";
+  return cleaned;
+}
+
+/**
  * Recognizes system-generated wake/sync/heartbeat/routine prompts injected into
  * Personal Bot's thread so the UI renders them as compact 1-line banners instead of
  * sprawling raw user bubbles, and keeps them out of composer Up-Arrow input history.

@@ -15,7 +15,12 @@ import {
   type PendingPermissionLike,
 } from "./question-permission-card";
 import { useLiveWorkerStatus } from "./live-worker-status";
-import { type ParsedFileUrlTarget, parseSystemWakeBanner } from "../shared/markdown-parser";
+import {
+  type ParsedFileUrlTarget,
+  parseSystemWakeBanner,
+  shouldFoldSystemWakeIntoDispatch,
+  stripMarkdownForPreview,
+} from "../shared/markdown-parser";
 import {
   type AnsweredReceipt,
   AnsweredReceiptsRow,
@@ -605,24 +610,16 @@ function formatCompactProviderLabel(raw?: string): string {
   return `${parts[0]} · ${parts[parts.length - 1]}`;
 }
 
-function stripInlineMarkdownForPreview(text: string): string {
-  return text
-    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
-    .replace(/\*\*([^*]+)\*\*/g, "$1")
-    .replace(/__([^_]+)__/g, "$1")
-    .replace(/`([^`]+)`/g, "$1")
-    .replace(/^#{1,6}\s+/gm, "")
-    .trim();
-}
-
 const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
   data,
+  wakeKind,
   botHostId,
   theme,
   t,
   onOpenWorker,
 }: {
   data: DispatchCardData;
+  wakeKind?: "worker" | "sync";
   botHostId: string;
   theme: PluginTheme;
   t: TranslateFn;
@@ -632,7 +629,13 @@ const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
   const liveStatus = useLiveWorkerStatus(targetHostId, data.agentId, data.status);
   const statusColor = resolveStatusColor(liveStatus, theme.colors);
   const providerLabel = formatCompactProviderLabel(data.provider);
-  const cleanSummary = data.summary ? stripInlineMarkdownForPreview(data.summary) : "";
+  const cleanSummary = data.summary ? stripMarkdownForPreview(data.summary) : "";
+  const headerBase =
+    wakeKind === "sync"
+      ? t("cardHeaderAutoSync")
+      : wakeKind === "worker"
+        ? t("cardHeaderAutoReport")
+        : t("cardHeader");
 
   return (
     <Pressable
@@ -666,7 +669,7 @@ const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
                 color={theme.colors.accent}
               />
             ) : (
-              <Icon name="Sparkles" size={12} color={theme.colors.accent} />
+              <Icon icon={PASEO_BUTTERFLY_ICON} size={13} color={theme.colors.accent} />
             )}
           </View>
           <Text
@@ -679,7 +682,7 @@ const LiveDispatchCardBlock = memo(function LiveDispatchCardBlock({
               minWidth: 0,
             }}
           >
-            {providerLabel ? `${t("cardHeader")} · ${providerLabel}` : t("cardHeader")}
+            {providerLabel ? `${headerBase} · ${providerLabel}` : headerBase}
           </Text>
         </View>
         <View style={{ flexShrink: 0 }}>
@@ -967,7 +970,7 @@ type RenderBlock =
   | { kind: "assistant"; key: string; text: string }
   | { kind: "reasoning"; key: string; text: string; isLast: boolean }
   | { kind: "tool_group"; key: string; items: ToolCallItem[] }
-  | { kind: "dispatch"; key: string; data: DispatchCardData };
+  | { kind: "dispatch"; key: string; data: DispatchCardData; wakeKind?: "worker" | "sync" };
 
 function groupTimelineEntries(entries: BotChatEntry[]): RenderBlock[] {
   const blocks: RenderBlock[] = [];
@@ -1008,6 +1011,23 @@ function groupTimelineEntries(entries: BotChatEntry[]): RenderBlock[] {
     if (item.type === "user_message") {
       const text = "text" in item && typeof item.text === "string" ? item.text : "";
       if (text.trim()) {
+        const wake = parseSystemWakeBanner(text);
+        if (
+          shouldFoldSystemWakeIntoDispatch(wake) &&
+          blocks.length > 0 &&
+          blocks[blocks.length - 1]!.kind === "dispatch"
+        ) {
+          // Fold redundant worker/sync auto-wake banner into the immediately preceding
+          // DispatchCard(s) so each worker completion renders as a single unified card.
+          for (let j = blocks.length - 1; j >= 0; j--) {
+            const prev = blocks[j]!;
+            if (prev.kind !== "dispatch") break;
+            if (!prev.wakeKind) {
+              prev.wakeKind = wake.kind;
+            }
+          }
+          continue;
+        }
         blocks.push({ kind: "user", key: `u-${entry.seqStart}`, text });
       }
       continue;
@@ -2506,6 +2526,7 @@ export function BotChatView({
               <LiveDispatchCardBlock
                 key={block.key}
                 data={block.data}
+                wakeKind={block.wakeKind}
                 botHostId={botHostId}
                 theme={theme}
                 t={t}

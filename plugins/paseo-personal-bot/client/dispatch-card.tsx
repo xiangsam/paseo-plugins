@@ -5,6 +5,8 @@ import {
 import { Icon } from "@getpaseo/plugin/client/ui";
 import { Text, View } from "react-native";
 import type { DispatchCardData, DispatchCardStatus } from "../shared/contracts";
+import { stripMarkdownForPreview } from "../shared/markdown-parser";
+import { PASEO_BUTTERFLY_ICON } from "./butterfly-icon";
 import { useLiveWorkerStatus } from "./live-worker-status";
 import { messages } from "./translations";
 import { usePaseoTypography } from "./typography";
@@ -63,6 +65,7 @@ export function DispatchCard({
   );
   const statusColor = resolveStatusColor(effectiveStatus, theme.colors);
   const statusText = formatStatusLabel(effectiveStatus, t);
+  const cleanSummary = data.summary ? stripMarkdownForPreview(data.summary) : "";
 
   return (
     <View
@@ -88,7 +91,7 @@ export function DispatchCard({
       >
         <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
           <View style={{ flexShrink: 0 }}>
-            <Icon name="Sparkles" size={13} color={theme.colors.accent} />
+            <Icon icon={PASEO_BUTTERFLY_ICON} size={13.5} color={theme.colors.accent} />
           </View>
           <Text
             numberOfLines={1}
@@ -184,7 +187,7 @@ export function DispatchCard({
         </View>
       </View>
 
-      {data.summary ? (
+      {cleanSummary ? (
         <Text
           style={{
             color: theme.colors.foregroundMuted,
@@ -193,7 +196,7 @@ export function DispatchCard({
           }}
           numberOfLines={3}
         >
-          {data.summary}
+          {cleanSummary}
         </Text>
       ) : null}
     </View>

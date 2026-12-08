@@ -7,6 +7,8 @@ import {
   parseMarkdownInline,
   parsePaseoDeepLink,
   parseSystemWakeBanner,
+  shouldFoldSystemWakeIntoDispatch,
+  stripMarkdownForPreview,
 } from "../shared/markdown-parser";
 import { buildWorkerWakePrompt } from "../server/commander-wake";
 import {
@@ -179,5 +181,34 @@ describe("Markdown parser & auto-report readability", () => {
       { kind: "routine", summary: "Daily Wrap-up" },
     );
     assert.equal(parseSystemWakeBanner("帮我看看 hot_graphv3 最新进度"), null);
+
+    // Worker & sync wakes fold into preceding DispatchCards; heartbeat & routine remain standalone
+    assert.equal(
+      shouldFoldSystemWakeIntoDispatch(
+        parseSystemWakeBanner("[Worker Event · Auto-Report] [COMPLETED] Task A"),
+      ),
+      true,
+    );
+    assert.equal(
+      shouldFoldSystemWakeIntoDispatch(
+        parseSystemWakeBanner("[Session Activity · Auto-Sync] [COMPLETED] Task B"),
+      ),
+      true,
+    );
+    assert.equal(shouldFoldSystemWakeIntoDispatch(hb), false);
+    assert.equal(
+      shouldFoldSystemWakeIntoDispatch(
+        parseSystemWakeBanner("[Scheduled Routine: Daily Wrap-up]\n\nPrompt body"),
+      ),
+      false,
+    );
+    assert.equal(shouldFoldSystemWakeIntoDispatch(null), false);
+
+    // Preview cleaner strips horizontal rules and stray ellipsis-only fragments
+    assert.equal(stripMarkdownForPreview("---\n\n..."), "");
+    assert.equal(
+      stripMarkdownForPreview("---\n## **Summary**\n- Done [PR #1](https://example.com)\n..."),
+      "Summary\nDone PR #1",
+    );
   });
 });
