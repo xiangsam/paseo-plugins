@@ -208,7 +208,10 @@ function renderInlineNodes(
             fontWeight: "600",
           }}
         >
-          {renderInlineNodes(node.children, theme, typo, key, handlers)}
+          {renderInlineNodes(node.children, theme, typo, key, {
+            ...handlers,
+            entityIndex: undefined,
+          })}
           {" ↗"}
         </Text>
       );

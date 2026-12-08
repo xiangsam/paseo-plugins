@@ -13,6 +13,7 @@ import {
   BOT_DISPATCHED_BY_LABEL,
   BOT_ROLE_COMMANDER,
   BOT_ROLE_LABEL,
+  getHubStateRpc,
   PERSONAL_BOT_HUB_SCREEN_ID,
   personalBotSettings,
   registerAppHostsRpc,
@@ -37,7 +38,11 @@ interface SidebarStatusSummary {
   attentionWorkers: number;
 }
 
-function classifyAgentSnapshot(raw: unknown): TrackedAgentMeta | null {
+function classifyAgentSnapshot(
+  raw: unknown,
+  serverId: string,
+  trackedWorkerKeys: ReadonlySet<string>,
+): TrackedAgentMeta | null {
   if (!raw || typeof raw !== "object") return null;
   const a = raw as {
     id?: unknown;
@@ -53,7 +58,8 @@ function classifyAgentSnapshot(raw: unknown): TrackedAgentMeta | null {
 
   const labels = a.labels ?? {};
   const isCommander = labels[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER;
-  const isDispatchedWorker = Boolean(labels[BOT_DISPATCHED_BY_LABEL]);
+  const isDispatchedWorker =
+    Boolean(labels[BOT_DISPATCHED_BY_LABEL]) || trackedWorkerKeys.has(`${serverId}:${a.id}`);
   if (!isCommander && !isDispatchedWorker) return null;
 
   const archived = Boolean(a.archivedAt);
@@ -134,7 +140,13 @@ export function PersonalBotSidebarItem({
   const settings = useSettings(personalBotSettings);
   const hosts = useHosts();
   const registerAppHosts = useRpc(registerAppHostsRpc);
+  const fetchHubState = useRpc(getHubStateRpc);
   const isActive = currentScreen?.screenId === PERSONAL_BOT_HUB_SCREEN_ID;
+  const [trackedWorkerKeysSig, setTrackedWorkerKeysSig] = useState("");
+  const trackedWorkerKeys = useMemo(
+    () => new Set(trackedWorkerKeysSig ? trackedWorkerKeysSig.split("|").filter(Boolean) : []),
+    [trackedWorkerKeysSig],
+  );
 
   const hostsSignature = useMemo(
     () => hosts.map((h) => `${h.serverId}:${h.label}:${h.status}`).join("|"),
@@ -175,6 +187,33 @@ export function PersonalBotSidebarItem({
   const prevBotStatusRef = useRef<BotLiveStatus>("idle");
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
+
+  // Keep tracked-worker keys (including Bot-messaged pre-existing agents without BOT_DISPATCHED_BY_LABEL)
+  // synced on mount and after commander turns finish.
+  const refreshTrackedKeys = useCallback(() => {
+    void fetchHubState({})
+      .then((res) => {
+        const nextSig = (res.dispatchedWorkers ?? [])
+          .map((w) => `${w.hostId}:${w.agentId}`)
+          .sort()
+          .join("|");
+        setTrackedWorkerKeysSig((prev) => (prev === nextSig ? prev : nextSig));
+      })
+      .catch(() => undefined);
+  }, [fetchHubState]);
+
+  useEffect(() => {
+    refreshTrackedKeys();
+  }, [onlineHostIdsKey, refreshTrackedKeys]);
+
+  const prevBotStatusForTrackedRef = useRef<BotLiveStatus>("idle");
+  useEffect(() => {
+    const prev = prevBotStatusForTrackedRef.current;
+    prevBotStatusForTrackedRef.current = summary.botStatus;
+    if (prev === "running" && summary.botStatus !== "running") {
+      refreshTrackedKeys();
+    }
+  }, [refreshTrackedKeys, summary.botStatus]);
 
   // Clear unread badge as soon as the user opens Personal Bot
   useEffect(() => {
@@ -277,7 +316,7 @@ export function PersonalBotSidebarItem({
           if (update.kind === "remove") {
             hostAgents.delete(update.agentId);
           } else if (update.kind === "upsert" && update.agent) {
-            const parsed = classifyAgentSnapshot(update.agent);
+            const parsed = classifyAgentSnapshot(update.agent, serverId, trackedWorkerKeys);
             if (parsed) {
               hostAgents.set(parsed.id, parsed);
             } else {
@@ -312,7 +351,7 @@ export function PersonalBotSidebarItem({
               };
             }
             for (const entry of res.entries) {
-              const parsed = classifyAgentSnapshot(entry.agent);
+              const parsed = classifyAgentSnapshot(entry.agent, serverId, trackedWorkerKeys);
               if (parsed) hostAgents.set(parsed.id, parsed);
             }
             recompute();
@@ -333,7 +372,7 @@ export function PersonalBotSidebarItem({
         }
       }
     };
-  }, [host?.id, onlineHostIdsKey]);
+  }, [host?.id, onlineHostIdsKey, trackedWorkerKeys]);
 
   const openHub = useCallback(() => {
     setHasUnread(false);

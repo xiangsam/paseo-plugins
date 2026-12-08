@@ -1365,6 +1365,138 @@ export async function inspectWorkerAcrossHosts(
   return null;
 }
 
+export interface TrackedWorkerSummary {
+  hostId: string;
+  hostLabel: string;
+  workspaceId: string;
+  workspaceName: string;
+  agentId: string;
+  taskTitle: string;
+  provider: string;
+  lastStatus: DispatchCardStatus;
+  startedAt: number;
+  observedRunning?: boolean;
+}
+
+function sanitizeWorkerDisplayTitle(
+  rawTitle: string | undefined,
+  workspaceName: string,
+  agentId: string,
+): string {
+  const trimmed = (rawTitle ?? "").trim();
+  const isSlashOnly = /^\/[a-z0-9_-]+(?:\s+.*)?$/i.test(trimmed) && trimmed.length <= 24;
+  if (!trimmed || isSlashOnly) {
+    return workspaceName ? `${workspaceName} · ${agentId.slice(0, 7)}` : agentId.slice(0, 7);
+  }
+  return trimmed;
+}
+
+/**
+ * Merges workers actively managed/tracked by RemoteWorkerMonitor (including pre-existing
+ * user-created agents that Personal Bot took over via personal_bot_message_worker and
+ * therefore lack BOT_DISPATCHED_BY_LABEL) into hub.dispatchedWorkers with live status.
+ */
+export function mergeTrackedWorkersIntoHub<
+  THub extends {
+    dispatchedWorkers: HubWorkerItem[];
+    workspaces: HubWorkspaceItem[];
+  },
+>(hub: THub, trackedWorkers: readonly TrackedWorkerSummary[], nowMs = Date.now()): THub {
+  if (trackedWorkers.length === 0) return hub;
+
+  const liveAgentByKey = new Map<
+    string,
+    {
+      hostId: string;
+      hostLabel: string;
+      workspaceId: string;
+      workspaceName: string;
+      agent: NonNullable<HubWorkspaceItem["agents"]>[number];
+    }
+  >();
+
+  for (const ws of hub.workspaces) {
+    for (const ag of ws.agents ?? []) {
+      liveAgentByKey.set(`${ws.hostId}:${ag.agentId}`, {
+        hostId: ws.hostId,
+        hostLabel: ws.hostLabel,
+        workspaceId: ws.id,
+        workspaceName: ws.title,
+        agent: ag,
+      });
+    }
+  }
+
+  const merged = new Map<string, HubWorkerItem>();
+  for (const w of hub.dispatchedWorkers) {
+    const key = `${w.hostId}:${w.agentId}`;
+    merged.set(key, {
+      ...w,
+      taskTitle: sanitizeWorkerDisplayTitle(w.taskTitle, w.workspaceName, w.agentId),
+    });
+  }
+
+  for (const t of trackedWorkers) {
+    const key = `${t.hostId}:${t.agentId}`;
+    const live = liveAgentByKey.get(key);
+    const justStarted = !t.observedRunning && nowMs - t.startedAt < 15_000;
+
+    if (merged.has(key)) {
+      const existing = merged.get(key)!;
+      if (justStarted && existing.status === "idle") {
+        merged.set(key, { ...existing, status: "running" });
+      }
+      continue;
+    }
+
+    if (live) {
+      const status: DispatchCardStatus =
+        justStarted && live.agent.status === "idle" ? "running" : live.agent.status;
+      merged.set(key, {
+        hostId: live.hostId,
+        hostLabel: live.hostLabel || t.hostLabel,
+        agentId: t.agentId,
+        workspaceId: live.workspaceId || t.workspaceId,
+        workspaceName: live.workspaceName || t.workspaceName,
+        taskTitle: sanitizeWorkerDisplayTitle(
+          live.agent.title || t.taskTitle,
+          live.workspaceName || t.workspaceName,
+          t.agentId,
+        ),
+        provider: live.agent.provider || t.provider,
+        status,
+        updatedAt: live.agent.updatedAt || new Date(t.startedAt).toISOString(),
+      });
+    } else if (t.lastStatus === "running" || t.lastStatus === "needs_input" || justStarted) {
+      merged.set(key, {
+        hostId: t.hostId,
+        hostLabel: t.hostLabel,
+        agentId: t.agentId,
+        workspaceId: t.workspaceId,
+        workspaceName: t.workspaceName,
+        taskTitle: sanitizeWorkerDisplayTitle(t.taskTitle, t.workspaceName, t.agentId),
+        provider: t.provider,
+        status: justStarted && t.lastStatus === "idle" ? "running" : t.lastStatus,
+        updatedAt: new Date(t.startedAt).toISOString(),
+      });
+    }
+  }
+
+  const rank = (s: DispatchCardStatus) =>
+    s === "needs_input" ? 3 : s === "running" ? 2 : 1;
+
+  const sorted = [...merged.values()].sort((a, b) => {
+    const diff = rank(b.status) - rank(a.status);
+    if (diff !== 0) return diff;
+    return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+  });
+
+  return {
+    ...hub,
+    dispatchedWorkers: sorted,
+  };
+}
+
 export async function discoverRunningRemoteWorkers(
   paseo: PaseoApi,
   bridge: MultiHostBridge,

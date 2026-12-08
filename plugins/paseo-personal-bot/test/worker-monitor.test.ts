@@ -11,7 +11,7 @@ import {
   type DispatchCardData,
   type PersonalBotSettings,
 } from "../shared/contracts";
-import { inspectWorkerAcrossHosts, messageWorkerAcrossHosts } from "../server/bot-manager";
+import { inspectWorkerAcrossHosts, mergeTrackedWorkersIntoHub, messageWorkerAcrossHosts } from "../server/bot-manager";
 import { CommanderWaker } from "../server/commander-wake";
 import { MultiHostBridge } from "../server/host-bridge";
 import { RemoteWorkerMonitor } from "../server/worker-monitor";
@@ -872,5 +872,94 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
       bridge.dispose();
       await fs.rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("mergeTrackedWorkersIntoHub includes Bot-messaged pre-existing workers (without BOT_DISPATCHED_BY_LABEL) and cleans /model titles", () => {
+    const nowMs = Date.parse("2026-12-08T07:30:00Z");
+    const hub = {
+      dispatchedWorkers: [
+        {
+          hostId: "srv_remote",
+          hostLabel: "VM-8-247-tencentos",
+          agentId: "086ed488-d2ca-4040-83a9-79fc1a58d5b3",
+          workspaceId: "wks_ops",
+          workspaceName: "运行维护",
+          taskTitle: "本地流程全阶段模型选型对比",
+          provider: "pi/gemini-4-neon",
+          status: "running" as const,
+          updatedAt: "2026-12-08T07:28:00Z",
+        },
+      ],
+      workspaces: [
+        {
+          hostId: "srv_remote",
+          hostLabel: "VM-8-247-tencentos",
+          id: "wks_sft",
+          projectId: "proj_sft",
+          projectName: "event_relation",
+          title: "sft",
+          directory: "/cfs/event_relation",
+          status: "active",
+          agentCount: 1,
+          runningCount: 1,
+          attentionCount: 0,
+          primaryAgentId: "c1e526d4-62ca-43f4-8982-f56ca46a81b2",
+          lastActivityAt: "2026-12-08T07:29:40Z",
+          isStale: false,
+          agents: [
+            {
+              agentId: "c1e526d4-62ca-43f4-8982-f56ca46a81b2",
+              title: "/model",
+              provider: "claude/gemini-4-neon",
+              status: "running" as const,
+              updatedAt: "2026-12-08T07:29:40Z",
+              isDispatched: false,
+              isStale: false,
+            },
+          ],
+        },
+      ],
+    };
+
+    const merged = mergeTrackedWorkersIntoHub(
+      hub,
+      [
+        {
+          hostId: "srv_remote",
+          hostLabel: "VM-8-247-tencentos",
+          workspaceId: "wks_sft",
+          workspaceName: "sft",
+          agentId: "c1e526d4-62ca-43f4-8982-f56ca46a81b2",
+          taskTitle: "/model",
+          provider: "claude/gemini-4-neon",
+          lastStatus: "running",
+          startedAt: nowMs - 30_000,
+          observedRunning: true,
+        },
+        {
+          // Duplicate of already-dispatched worker should not create duplicate rows
+          hostId: "srv_remote",
+          hostLabel: "VM-8-247-tencentos",
+          workspaceId: "wks_ops",
+          workspaceName: "运行维护",
+          agentId: "086ed488-d2ca-4040-83a9-79fc1a58d5b3",
+          taskTitle: "本地流程全阶段模型选型对比",
+          provider: "pi/gemini-4-neon",
+          lastStatus: "running",
+          startedAt: nowMs - 60_000,
+          observedRunning: true,
+        },
+      ],
+      nowMs,
+    );
+
+    assert.equal(merged.dispatchedWorkers.length, 2);
+    const sft = merged.dispatchedWorkers.find(
+      (w) => w.agentId === "c1e526d4-62ca-43f4-8982-f56ca46a81b2",
+    );
+    assert.ok(sft, "Pre-existing Bot-messaged worker c1e526d4 must appear in dispatchedWorkers");
+    assert.equal(sft.status, "running");
+    assert.equal(sft.taskTitle, "sft · c1e526d");
+    assert.equal(sft.workspaceName, "sft");
   });
 });

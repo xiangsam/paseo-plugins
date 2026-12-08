@@ -8,7 +8,7 @@ import {
   useTranslation,
 } from "@getpaseo/plugin/client";
 import { Icon, ProviderIcon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
-import { Component, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
+import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   archiveAgentRpc,
@@ -208,6 +208,18 @@ export function PersonalBotHubScreen({
 
   const activeBotAgentId = selectedBotAgentId ?? data?.bot?.agentId ?? null;
   const chat = useBotChat(host.id, activeBotAgentId);
+
+  // Refresh hub state whenever the commander transitions running -> idle (e.g. after dispatching
+  // or messaging a worker, or after an auto-report finishes) so LiveWorkerStrip stays current.
+  const prevChatStatusRef = useRef<string | null>(null);
+  useEffect(() => {
+    const status = chat.agent?.status ?? null;
+    const prev = prevChatStatusRef.current;
+    prevChatStatusRef.current = status;
+    if (prev && status && prev !== status && (prev === "running" || prev === "initializing")) {
+      void loadHub();
+    }
+  }, [chat.agent?.status, loadHub]);
 
   // Clear optimistic pending bubble once real timeline entries arrive
   useEffect(() => {

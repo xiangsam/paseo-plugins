@@ -40,6 +40,7 @@ import {
   createCommanderChat,
   discoverRunningRemoteWorkers,
   ensureCommanderBot,
+  mergeTrackedWorkersIntoHub,
   getPendingHandoff,
 } from "./server/bot-manager";
 import {
@@ -312,7 +313,8 @@ export default function contribute(server: PluginServerContext) {
     scheduler.attachPaseo(paseo);
     workerMonitor.attachPaseo(paseo);
     const settings = await readSettings();
-    const hub = await buildMultiHostHubState(paseo, bridge, settings);
+    const rawHub = await buildMultiHostHubState(paseo, bridge, settings);
+    const hub = mergeTrackedWorkersIntoHub(rawHub, workerMonitor.listTracked());
     if (hub.bot?.agentId) {
       const selfHostIds = new Set(hub.hosts.filter((h) => h.isSelf).map((h) => h.serverId));
       workerMonitor.adoptRunningWorkers(
