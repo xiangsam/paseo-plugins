@@ -352,7 +352,6 @@ export function PersonalBotComposerPill({
     <ComposerPill
       icon="Sparkles"
       label={label}
-      title={t("pillTitle")}
       onPress={() => openPopover(PersonalBotPillSheet)}
     />
   );
