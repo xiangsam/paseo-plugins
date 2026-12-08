@@ -16,6 +16,15 @@ import {
 } from "./question-permission-card";
 import { useLiveWorkerStatus } from "./live-worker-status";
 import {
+  type ActivityStepItem,
+  type ActivityToolCallItem,
+  extractToolDetailText,
+  extractToolInlinePreview,
+  formatActivitySummaryLabel,
+  normalizeToolName,
+  summarizeActivitySteps,
+} from "../shared/activity-summary";
+import {
   type ParsedFileUrlTarget,
   parseSystemWakeBanner,
   shouldFoldSystemWakeIntoDispatch,
@@ -135,54 +144,64 @@ interface BotChatViewProps {
   onOpenFile?: (target: ParsedFileUrlTarget) => void;
 }
 
-function normalizeToolName(raw: string): string {
-  // Strip MCP server namespaces like "mcp__paseo__personal_bot_overview"
-  if (raw.startsWith("mcp__")) {
-    const parts = raw.split("__");
-    return parts[parts.length - 1] || raw;
-  }
-  return raw;
-}
-
 function formatToolDisplay(
   rawName: string,
+  detail: unknown,
   t: TranslateFn,
-): { label: string; shortKey: string; icon: string } {
+): { label: string; icon: string } {
+  const detailType =
+    detail && typeof detail === "object" && !Array.isArray(detail) && typeof (detail as Record<string, unknown>).type === "string"
+      ? String((detail as Record<string, unknown>).type).toLowerCase()
+      : "";
   const name = normalizeToolName(rawName);
+  const lower = name.trim().toLowerCase();
+
+  if (detailType === "shell" || lower === "bash" || lower === "shell" || lower === "run_command") {
+    return { label: "Shell", icon: "SquareTerminal" };
+  }
+  if (detailType === "edit" || lower === "edit" || lower === "edit_file") {
+    return { label: "Edit", icon: "Pencil" };
+  }
+  if (detailType === "write" || lower === "write" || lower === "write_file") {
+    return { label: "Write", icon: "Pencil" };
+  }
+  if (detailType === "read" || lower === "read" || lower === "read_file") {
+    return { label: "Read", icon: "FileText" };
+  }
+  if (detailType === "search" || lower === "search" || lower === "grep" || lower === "glob") {
+    return { label: "Search", icon: "Search" };
+  }
+  if (detailType === "fetch" || lower === "web_fetch") {
+    return { label: "Fetch", icon: "Globe" };
+  }
+
   switch (name) {
     case "personal_bot_overview":
-      return { label: t("toolInspectOverview"), shortKey: "overview", icon: "Globe" };
+      return { label: t("toolInspectOverview"), icon: "Globe" };
     case "personal_bot_dispatch":
-      return { label: t("toolDispatchWorker"), shortKey: "dispatch", icon: "Rocket" };
+      return { label: t("toolDispatchWorker"), icon: "Rocket" };
     case "personal_bot_inspect_worker":
-      return { label: t("toolInspectWorker"), shortKey: "inspect", icon: "Search" };
+      return { label: t("toolInspectWorker"), icon: "Search" };
     case "personal_bot_message_worker":
-      return { label: t("toolMessageWorker"), shortKey: "message", icon: "MessageSquare" };
+      return { label: t("toolMessageWorker"), icon: "MessageSquare" };
     case "personal_bot_approve_worker":
-      return { label: t("toolApproveWorker"), shortKey: "approve", icon: "ShieldCheck" };
+      return { label: t("toolApproveWorker"), icon: "ShieldCheck" };
     case "personal_bot_archive_agent":
-      return { label: t("toolArchiveAgent"), shortKey: "archive", icon: "Archive" };
+      return { label: t("toolArchiveAgent"), icon: "Archive" };
     case "personal_bot_archive_workspace":
-      return { label: t("toolArchiveWorkspace"), shortKey: "archive", icon: "Trash2" };
+      return { label: t("toolArchiveWorkspace"), icon: "Trash2" };
     case "personal_bot_projects_read":
-      return { label: t("toolProjectsRead"), shortKey: "projects", icon: "FolderKanban" };
+      return { label: t("toolProjectsRead"), icon: "FolderKanban" };
     case "personal_bot_projects_update":
-      return { label: t("toolProjectsUpdate"), shortKey: "projects", icon: "FolderKanban" };
+      return { label: t("toolProjectsUpdate"), icon: "FolderKanban" };
     case "personal_bot_memory_read":
-      return { label: t("toolMemoryRead"), shortKey: "memory", icon: "BookOpen" };
+      return { label: t("toolMemoryRead"), icon: "BookOpen" };
     case "personal_bot_memory_update":
-      return { label: t("toolMemoryUpdate"), shortKey: "memory", icon: "Bookmark" };
-    case "bash":
-      return { label: "bash", shortKey: "bash", icon: "Terminal" };
-    case "read":
-      return { label: "read", shortKey: "read", icon: "FileText" };
-    case "edit":
-    case "write":
-      return { label: name, shortKey: name, icon: "Pencil" };
+      return { label: t("toolMemoryUpdate"), icon: "Bookmark" };
     case "codemode":
-      return { label: "codemode", shortKey: "codemode", icon: "Cpu" };
+      return { label: "Codemode", icon: "Wrench" };
     default:
-      return { label: name, shortKey: name, icon: "Wrench" };
+      return { label: name, icon: "Wrench" };
   }
 }
 
@@ -424,174 +443,246 @@ const PrismReasoningBlock = memo(function PrismReasoningBlock({
   );
 });
 
-interface ToolCallItem {
-  key: string;
-  name: string;
-  status: string;
-}
-
 /**
- * Obsidian Prism–styled collapsible tool-call group:
- * Collapses consecutive tool invocations (e.g., 8 reads + bash + overview) into one
- * calm glass-tinted bar instead of 12 noisy vertical rows.
+ * Native Paseo–style borderless single tool call row:
+ * Renders "[Icon] Title  inline-argument-preview" with zero box chrome; tapping
+ * expands an indented muted detail view when command/input/output/error exist.
  */
-const PrismToolGroupBlock = memo(function PrismToolGroupBlock({
-  items,
+const NativeToolCallRow = memo(function NativeToolCallRow({
+  item,
   theme,
   t,
 }: {
-  items: ToolCallItem[];
+  item: ActivityToolCallItem;
   theme: PluginTheme;
   t: TranslateFn;
 }) {
   const [expanded, setExpanded] = useState(false);
-
-  const runningItem = items.find((i) => i.status === "running");
-  const hasError = items.some((i) => i.status === "failed" || i.status === "canceled");
-
-  const summaryText = useMemo(() => {
-    if (runningItem) {
-      const active = formatToolDisplay(runningItem.name, t);
-      return items.length > 1
-        ? `${active.label} · ${items.length} ${t("toolStepsUnit")}`
-        : active.label;
-    }
-    if (items.length === 1) {
-      return formatToolDisplay(items[0].name, t).label;
-    }
-    const counts = new Map<string, number>();
-    for (const item of items) {
-      const disp = formatToolDisplay(item.name, t);
-      counts.set(disp.shortKey, (counts.get(disp.shortKey) ?? 0) + 1);
-    }
-    const breakdown = [...counts.entries()]
-      .slice(0, 3)
-      .map(([k, n]) => (n > 1 ? `${k} ×${n}` : k))
-      .join(", ");
-    return `${t("toolGroupDonePrefix")} ${items.length} ${t("toolStepsUnit")} · ${breakdown}`;
-  }, [items, runningItem, t]);
-
-  const leadingIcon = runningItem
-    ? formatToolDisplay(runningItem.name, t).icon
-    : hasError
-      ? "AlertCircle"
-      : items.length === 1
-        ? formatToolDisplay(items[0].name, t).icon
-        : "Layers";
+  const disp = formatToolDisplay(item.name, item.detail, t);
+  const preview = useMemo(
+    () => extractToolInlinePreview(item.name, item.detail),
+    [item.detail, item.name],
+  );
+  const detailText = useMemo(
+    () => (expanded ? extractToolDetailText(item.detail, item.error) : ""),
+    [expanded, item.detail, item.error],
+  );
+  const hasDetail = Boolean(item.detail || item.error);
+  const itemRunning = item.status === "running";
+  const itemError = item.status === "failed" || item.status === "canceled";
 
   return (
     <View
-      testID={runningItem ? "op-thinking-streaming" : undefined}
-      style={{ alignSelf: "stretch", gap: 6 }}
+      testID={itemRunning ? "op-thinking-streaming" : undefined}
+      style={{ alignSelf: "stretch", gap: 4 }}
     >
       <Pressable
+        disabled={!hasDetail}
         onPress={() => setExpanded((v) => !v)}
         style={({ pressed }) => ({
           flexDirection: "row",
           alignItems: "center",
-          gap: 7,
-          paddingHorizontal: 9,
-          paddingVertical: 5,
-          borderRadius: 9,
-          alignSelf: "flex-start",
-          maxWidth: "100%",
-          backgroundColor: expanded || pressed ? theme.colors.surface2 : theme.colors.surface1,
-          borderWidth: 1,
-          borderColor: theme.colors.border,
-          opacity: runningItem ? 0.94 : 0.78,
+          gap: 8,
+          paddingVertical: 2.5,
+          opacity: pressed && hasDetail ? 0.65 : itemRunning ? 0.94 : 0.72,
         })}
       >
-        <View style={{ width: 14, height: 14, flexShrink: 0, alignItems: "center", justifyContent: "center" }}>
+        <View
+          style={{
+            width: 15,
+            height: 15,
+            flexShrink: 0,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
           <Icon
-            name={leadingIcon}
-            size={12.5}
+            name={itemError ? "AlertCircle" : disp.icon}
+            size={13.5}
             color={
-              runningItem
+              itemRunning
                 ? theme.colors.accent
-                : hasError
+                : itemError
                   ? theme.colors.statusDanger
                   : theme.colors.foregroundMuted
             }
           />
         </View>
         <Text
-          testID={runningItem ? "op-thinking-line" : undefined}
+          testID={itemRunning ? "op-thinking-line" : undefined}
           numberOfLines={1}
+          ellipsizeMode="tail"
           style={{
-            color: hasError ? theme.colors.statusDanger : theme.colors.foregroundMuted,
-            fontSize: 12,
-            fontWeight: "500",
-            flexShrink: 1,
+            flex: 1,
+            minWidth: 0,
+            fontSize: 13,
+            lineHeight: 19,
+            color: itemError ? theme.colors.statusDanger : theme.colors.foregroundMuted,
           }}
         >
-          {summaryText}
+          <Text style={{ fontWeight: "500" }}>{disp.label}</Text>
+          {preview ? <Text style={{ opacity: 0.78 }}>{`  ${preview}`}</Text> : null}
         </Text>
-        {!runningItem && !hasError ? (
-          <Icon name="Check" size={11.5} color={theme.colors.statusSuccess} />
-        ) : null}
-        {items.length > 1 ? (
-          <Icon
-            name={expanded ? "ChevronDown" : "ChevronRight"}
-            size={11.5}
-            color={theme.colors.foregroundMuted}
-          />
-        ) : null}
       </Pressable>
 
-      {expanded && items.length > 1 ? (
+      {expanded && detailText ? (
         <View
-          testID="tool-call-group-sheet"
           style={{
-            borderRadius: 10,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            backgroundColor: theme.colors.surface1,
-            paddingHorizontal: 10,
-            paddingVertical: 7,
+            marginLeft: 7,
+            paddingLeft: 12,
+            borderLeftWidth: 1.5,
+            borderLeftColor: itemError ? theme.colors.statusDanger : theme.colors.border,
+          }}
+        >
+          <Text
+            selectable
+            style={{
+              color: itemError ? theme.colors.statusDanger : theme.colors.foregroundMuted,
+              fontSize: 12,
+              lineHeight: 18,
+              opacity: 0.84,
+            }}
+          >
+            {detailText}
+          </Text>
+        </View>
+      ) : null}
+    </View>
+  );
+});
+
+/**
+ * Native Paseo–style unified activity group (reasoning + tool calls):
+ * - Single lone reasoning step -> renders directly as borderless "🦋 思考过程 ..."
+ * - Active / running turn -> renders borderless live rows inline ("🦋 思考过程", "🔧 Codemode", "✏️ Edit ...", ">_ Shell ...")
+ * - Completed / sealed turn -> collapses into one borderless Paseo summary line
+ *   ("[ListEnd] 编辑了 1 个文件，运行了 1 个命令，并使用了 1 个其他工具"), clickable to expand inline.
+ */
+const NativeActivityGroupBlock = memo(function NativeActivityGroupBlock({
+  items,
+  sealed,
+  isRunning,
+  isTail,
+  theme,
+  t,
+}: {
+  items: ActivityStepItem[];
+  sealed: boolean;
+  isRunning: boolean;
+  isTail: boolean;
+  theme: PluginTheme;
+  t: TranslateFn;
+}) {
+  const [userExpanded, setUserExpanded] = useState(false);
+
+  const summary = useMemo(() => summarizeActivitySteps(items), [items]);
+  const locale = t("activityLocale") === "zh" ? "zh" : "en";
+  const summaryLabel = useMemo(
+    () => formatActivitySummaryLabel(summary, locale),
+    [locale, summary],
+  );
+
+  // A lone reasoning step without any tool calls stays a single clean butterfly line
+  if (items.length === 1 && items[0]!.kind === "reasoning") {
+    return (
+      <PrismReasoningBlock
+        text={items[0]!.text}
+        isStreaming={isRunning && isTail && !sealed}
+        theme={theme}
+        t={t}
+      />
+    );
+  }
+
+  const isSealed = sealed || (!isRunning && !summary.hasRunning);
+
+  // While actively streaming/executing, show every reasoning & tool row borderless inline
+  if (!isSealed) {
+    return (
+      <View style={{ alignSelf: "stretch", gap: 6 }}>
+        {items.map((step, idx) =>
+          step.kind === "reasoning" ? (
+            <PrismReasoningBlock
+              key={step.key}
+              text={step.text}
+              isStreaming={isRunning && isTail && idx === items.length - 1}
+              theme={theme}
+              t={t}
+            />
+          ) : (
+            <NativeToolCallRow key={step.key} item={step} theme={theme} t={t} />
+          ),
+        )}
+      </View>
+    );
+  }
+
+  // Completed activity: single borderless native summary row, expandable with IndentRail
+  return (
+    <View testID="tool-call-group" style={{ alignSelf: "stretch", gap: 6 }}>
+      <Pressable
+        onPress={() => setUserExpanded((v) => !v)}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 8,
+          paddingVertical: 2.5,
+          opacity: pressed ? 0.55 : 0.72,
+        })}
+      >
+        <View
+          style={{
+            width: 15,
+            height: 15,
+            flexShrink: 0,
+            alignItems: "center",
+            justifyContent: "center",
+          }}
+        >
+          <Icon
+            name={userExpanded ? "ChevronDown" : summary.hasError ? "AlertCircle" : "ListEnd"}
+            size={14}
+            color={summary.hasError ? theme.colors.statusDanger : theme.colors.foregroundMuted}
+          />
+        </View>
+        <Text
+          numberOfLines={1}
+          ellipsizeMode="tail"
+          style={{
+            flex: 1,
+            minWidth: 0,
+            fontSize: 13,
+            lineHeight: 19,
+            color: summary.hasError ? theme.colors.statusDanger : theme.colors.foregroundMuted,
+          }}
+        >
+          {summaryLabel}
+        </Text>
+      </Pressable>
+
+      {userExpanded ? (
+        <View
+          style={{
+            marginLeft: 7,
+            paddingLeft: 12,
+            borderLeftWidth: 1,
+            borderLeftColor: theme.colors.border,
             gap: 5,
           }}
         >
-          {items.map((item) => {
-            const disp = formatToolDisplay(item.name, t);
-            const itemRunning = item.status === "running";
-            const itemError = item.status === "failed" || item.status === "canceled";
-            return (
-              <View
-                key={item.key}
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 7,
-                  paddingVertical: 1,
-                }}
-              >
-                <Icon
-                  name={itemError ? "AlertCircle" : disp.icon}
-                  size={12}
-                  color={
-                    itemRunning
-                      ? theme.colors.accent
-                      : itemError
-                        ? theme.colors.statusDanger
-                        : theme.colors.foregroundMuted
-                  }
-                />
-                <Text
-                  style={{
-                    color: itemError ? theme.colors.statusDanger : theme.colors.foregroundMuted,
-                    fontSize: 12,
-                    flex: 1,
-                  }}
-                  numberOfLines={1}
-                >
-                  {disp.label}
-                </Text>
-                {!itemRunning && !itemError ? (
-                  <Icon name="Check" size={11} color={theme.colors.statusSuccess} />
-                ) : null}
-              </View>
-            );
-          })}
+          {items.map((step) =>
+            step.kind === "reasoning" ? (
+              <PrismReasoningBlock
+                key={step.key}
+                text={step.text}
+                isStreaming={false}
+                theme={theme}
+                t={t}
+              />
+            ) : (
+              <NativeToolCallRow key={step.key} item={step} theme={theme} t={t} />
+            ),
+          )}
         </View>
       ) : null}
     </View>
@@ -968,24 +1059,24 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
 type RenderBlock =
   | { kind: "user"; key: string; text: string }
   | { kind: "assistant"; key: string; text: string }
-  | { kind: "reasoning"; key: string; text: string; isLast: boolean }
-  | { kind: "tool_group"; key: string; items: ToolCallItem[] }
+  | { kind: "activity_group"; key: string; items: ActivityStepItem[]; sealed: boolean }
   | { kind: "dispatch"; key: string; data: DispatchCardData; wakeKind?: "worker" | "sync" };
 
 function groupTimelineEntries(entries: BotChatEntry[]): RenderBlock[] {
   const blocks: RenderBlock[] = [];
-  let pendingTools: ToolCallItem[] = [];
-  let pendingToolKey = "";
+  let pendingActivity: ActivityStepItem[] = [];
+  let pendingActivityKey = "";
 
-  const flushTools = () => {
-    if (pendingTools.length > 0) {
+  const flushActivity = (sealed: boolean) => {
+    if (pendingActivity.length > 0) {
       blocks.push({
-        kind: "tool_group",
-        key: pendingToolKey,
-        items: pendingTools,
+        kind: "activity_group",
+        key: pendingActivityKey,
+        items: pendingActivity,
+        sealed,
       });
-      pendingTools = [];
-      pendingToolKey = "";
+      pendingActivity = [];
+      pendingActivityKey = "";
     }
   };
 
@@ -993,20 +1084,38 @@ function groupTimelineEntries(entries: BotChatEntry[]): RenderBlock[] {
     const entry = entries[i];
     const item = entry.item;
 
+    if (item.type === "reasoning") {
+      const text = "text" in item && typeof item.text === "string" ? item.text.trim() : "";
+      if (text) {
+        if (!pendingActivityKey) pendingActivityKey = `ag-${entry.seqStart}`;
+        pendingActivity.push({
+          kind: "reasoning",
+          key: `r-${entry.seqStart}-${i}`,
+          text,
+        });
+      }
+      continue;
+    }
+
     if (item.type === "tool_call") {
       const name = "name" in item && typeof item.name === "string" ? item.name : "tool";
       const status =
         "status" in item && typeof item.status === "string" ? item.status : "completed";
-      if (!pendingToolKey) pendingToolKey = `tg-${entry.seqStart}`;
-      pendingTools.push({
+      const detail = "detail" in item ? item.detail : undefined;
+      const error = "error" in item ? item.error : undefined;
+      if (!pendingActivityKey) pendingActivityKey = `ag-${entry.seqStart}`;
+      pendingActivity.push({
+        kind: "tool_call",
         key: `tc-${entry.seqStart}-${i}`,
         name,
         status,
+        detail,
+        error,
       });
       continue;
     }
 
-    flushTools();
+    flushActivity(true);
 
     if (item.type === "user_message") {
       const text = "text" in item && typeof item.text === "string" ? item.text : "";
@@ -1041,19 +1150,6 @@ function groupTimelineEntries(entries: BotChatEntry[]): RenderBlock[] {
       continue;
     }
 
-    if (item.type === "reasoning") {
-      const text = "text" in item && typeof item.text === "string" ? item.text.trim() : "";
-      if (text) {
-        blocks.push({
-          kind: "reasoning",
-          key: `r-${entry.seqStart}`,
-          text,
-          isLast: i === entries.length - 1,
-        });
-      }
-      continue;
-    }
-
     if (item.type === "plugin" && "kind" in item && item.kind === PERSONAL_BOT_CARD_KIND) {
       const parsed = DispatchCardDataSchema.safeParse("data" in item ? item.data : null);
       if (parsed.success) {
@@ -1066,7 +1162,7 @@ function groupTimelineEntries(entries: BotChatEntry[]): RenderBlock[] {
     }
   }
 
-  flushTools();
+  flushActivity(false);
   return blocks;
 }
 
@@ -2471,7 +2567,7 @@ export function BotChatView({
               </Text>
             </View>
           ) : null}
-          {blocks.map((block) => {
+          {blocks.map((block, blockIdx) => {
             if (block.kind === "user") {
               return (
                 <UserMessageBlock
@@ -2501,22 +2597,14 @@ export function BotChatView({
                 />
               );
             }
-            if (block.kind === "reasoning") {
+            if (block.kind === "activity_group") {
               return (
-                <PrismReasoningBlock
-                  key={block.key}
-                  text={block.text}
-                  isStreaming={isRunning && block.isLast}
-                  theme={theme}
-                  t={t}
-                />
-              );
-            }
-            if (block.kind === "tool_group") {
-              return (
-                <PrismToolGroupBlock
+                <NativeActivityGroupBlock
                   key={block.key}
                   items={block.items}
+                  sealed={block.sealed}
+                  isRunning={isRunning}
+                  isTail={blockIdx === blocks.length - 1}
                   theme={theme}
                   t={t}
                 />

@@ -41,7 +41,22 @@ function entryFingerprint(e: BotChatEntry): string {
   const status = typeof item.status === "string" ? item.status : "";
   const name = typeof item.name === "string" ? item.name : "";
   const id = typeof item.id === "string" ? item.id : "";
-  return `${e.seqStart}:${e.seqEnd}:${type}:${status}:${name}:${id}:${text.length}:${text.slice(-32)}`;
+  let detailTag = "";
+  if (type === "tool_call" && item.detail && typeof item.detail === "object") {
+    const d = item.detail as Record<string, unknown>;
+    const dType = typeof d.type === "string" ? d.type : "";
+    const dKey =
+      typeof d.command === "string"
+        ? d.command.slice(0, 40)
+        : typeof d.filePath === "string"
+          ? d.filePath.slice(-40)
+          : typeof d.query === "string"
+            ? d.query.slice(0, 40)
+            : "";
+    const outLen = typeof d.output === "string" ? d.output.length : 0;
+    detailTag = `:${dType}:${dKey}:${outLen}`;
+  }
+  return `${e.seqStart}:${e.seqEnd}:${type}:${status}:${name}:${id}:${text.length}:${text.slice(-32)}${detailTag}`;
 }
 
 /**
