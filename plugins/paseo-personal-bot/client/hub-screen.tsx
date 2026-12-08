@@ -1190,6 +1190,7 @@ export function PersonalBotHubScreen({
         target={filePreviewTarget}
         theme={theme}
         typography={typography}
+        compact={layout.compact}
         onOpenFile={(next) => setFilePreviewTarget(next)}
         onClose={() => setFilePreviewTarget(null)}
       />
