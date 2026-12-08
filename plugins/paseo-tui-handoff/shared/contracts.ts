@@ -105,6 +105,7 @@ export const returnToChatRpc = defineRpc({
   output: z.object({
     ok: z.boolean(),
     agentId: z.string().optional(),
+    agentWorkspaceId: z.string().optional(),
     provider: z.string().optional(),
     imported: z.boolean().optional(),
     conflict: z.boolean().optional(),
