@@ -1,0 +1,150 @@
+export interface QuestionFormOption {
+  label: string;
+  description?: string;
+  preview?: string;
+}
+
+export interface QuestionFormItem {
+  question: string;
+  header: string;
+  options: QuestionFormOption[];
+  multiSelect: boolean;
+  allowOther: boolean;
+  allowEmpty: boolean;
+  placeholder?: string;
+  dismissLabel?: string;
+}
+
+function readOptionalString(record: Record<string, unknown>, key: string): string | undefined {
+  const val = record[key];
+  return typeof val === "string" ? val : undefined;
+}
+
+/**
+ * Parses Paseo's structured question permission input (kind === "question",
+ * e.g. pi ask_user_question / Claude AskUserQuestion).
+ */
+export function parseQuestionFormQuestions(input: unknown): QuestionFormItem[] | null {
+  if (!input || typeof input !== "object" || !("questions" in input)) return null;
+  const rawList = (input as { questions?: unknown }).questions;
+  if (!Array.isArray(rawList)) return null;
+
+  const parsed: QuestionFormItem[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") return null;
+    const rec = item as Record<string, unknown>;
+    if (typeof rec.question !== "string" || typeof rec.header !== "string") return null;
+    if (!Array.isArray(rec.options)) return null;
+
+    const options: QuestionFormOption[] = [];
+    for (const rawOpt of rec.options) {
+      if (!rawOpt || typeof rawOpt !== "object") return null;
+      const opt = rawOpt as Record<string, unknown>;
+      if (typeof opt.label !== "string") return null;
+      options.push({
+        label: opt.label,
+        description: readOptionalString(opt, "description"),
+        preview: readOptionalString(opt, "preview"),
+      });
+    }
+
+    parsed.push({
+      question: rec.question,
+      header: rec.header,
+      options,
+      multiSelect: rec.multiSelect === true,
+      allowOther: rec.allowOther === true || rec.isOther === true,
+      allowEmpty: rec.allowEmpty === true,
+      placeholder: readOptionalString(rec, "placeholder"),
+      dismissLabel: readOptionalString(rec, "dismissLabel"),
+    });
+  }
+
+  return parsed.length > 0 ? parsed : null;
+}
+
+export function isQuestionAnswered(
+  q: QuestionFormItem,
+  index: number,
+  selectedByIndex: Record<number, Set<number>>,
+  otherTextByIndex: Record<number, string>,
+): boolean {
+  const sel = selectedByIndex[index];
+  if (sel && sel.size > 0) return true;
+  const custom = otherTextByIndex[index]?.trim();
+  if (custom && custom.length > 0) return true;
+  return q.allowEmpty && q.options.length === 0;
+}
+
+export function areQuestionsAnswered(
+  questions: readonly QuestionFormItem[] | null,
+  selectedByIndex: Record<number, Set<number>>,
+  otherTextByIndex: Record<number, string>,
+): boolean {
+  if (!questions || questions.length === 0) return false;
+  return questions.every((q, i) => isQuestionAnswered(q, i, selectedByIndex, otherTextByIndex));
+}
+
+/**
+ * Builds Paseo's expected answers map (Record<header, answerString>) matching
+ * Paseo native QuestionFormCard's buildQuestionFormAnswers protocol.
+ */
+export function buildQuestionFormAnswers(
+  questions: readonly QuestionFormItem[],
+  selectedByIndex: Record<number, Set<number>>,
+  otherTextByIndex: Record<number, string>,
+): Record<string, string> {
+  const answers: Record<string, string> = {};
+  for (let i = 0; i < questions.length; i++) {
+    const q = questions[i]!;
+    const sel = selectedByIndex[i];
+    const custom = otherTextByIndex[i]?.trim();
+    const pickedLabels = sel
+      ? Array.from(sel)
+          .filter((idx) => idx >= 0 && idx < q.options.length)
+          .sort((a, b) => a - b)
+          .map((idx) => q.options[idx]!.label)
+      : [];
+
+    if (custom && custom.length > 0) {
+      answers[q.header] = q.multiSelect ? [...pickedLabels, custom].join(", ") : custom;
+      continue;
+    }
+
+    if (q.allowEmpty && q.options.length === 0) {
+      answers[q.header] = "";
+      continue;
+    }
+
+    if (pickedLabels.length > 0) {
+      answers[q.header] = pickedLabels.join(", ");
+    }
+  }
+  return answers;
+}
+
+export function shouldSubmitEmptyOnDismiss(questions: readonly QuestionFormItem[]): boolean {
+  return questions.length > 0 && questions.every((q) => q.allowEmpty && q.options.length === 0);
+}
+
+export function resolveDismissLabel(
+  questions: readonly QuestionFormItem[],
+  fallback: string,
+): string {
+  return questions.find((q) => q.dismissLabel)?.dismissLabel ?? fallback;
+}
+
+export function buildQuestionSubmitResponse(
+  rawInput: Record<string, unknown> | undefined,
+  questions: readonly QuestionFormItem[],
+  selectedByIndex: Record<number, Set<number>>,
+  otherTextByIndex: Record<number, string>,
+): { behavior: "allow"; updatedInput: Record<string, unknown> } {
+  return {
+    behavior: "allow",
+    updatedInput: {
+      ...(rawInput ?? {}),
+      answers: buildQuestionFormAnswers(questions, selectedByIndex, otherTextByIndex),
+    },
+  };
+}

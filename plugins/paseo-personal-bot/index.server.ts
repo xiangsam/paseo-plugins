@@ -1,6 +1,7 @@
 import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  archiveAgentRpc,
   archiveBotChatRpc,
   archiveWorkspaceRpc,
   BOT_DISPATCHED_BY_LABEL,
@@ -30,6 +31,7 @@ import {
 } from "./shared/contracts";
 import {
   appendDispatchCard,
+  archiveAgentAcrossHosts,
   archiveCommanderChat,
   archiveWorkspaceAcrossHosts,
   buildMultiHostHubState,
@@ -450,6 +452,22 @@ export default function contribute(server: PluginServerContext) {
       const res = await archiveWorkspaceAcrossHosts(paseo, bridge, {
         hostQuery: hostId,
         workspaceId,
+      });
+      if (!res.ok) return { ok: false, error: res.error };
+      return { ok: true };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
+
+  server.handle(archiveAgentRpc, async ({ hostId, agentId }, { paseo }) => {
+    try {
+      const res = await archiveAgentAcrossHosts(paseo, bridge, {
+        hostQuery: hostId,
+        agentId,
       });
       if (!res.ok) return { ok: false, error: res.error };
       return { ok: true };

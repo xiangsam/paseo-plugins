@@ -32,7 +32,7 @@ export function buildPersonalBotSystemPrompt(
     "   - Never use stiff third-person phrasing such as '用户需要你…' or 'The user wants you to…'. Address the worker directly in natural first/second person ('我们刚把…', '帮我核对…', 'Please…').",
     "   - Match structure to scope: for cold-start medium/high-risk or multi-step work, give a crisp handoff (relevant context, goal, hard guardrails/stop-gates, and finish criteria — specify WHAT and boundaries without micro-managing HOW). For low-risk routine tasks, write 2–5 direct plain lines without heavy Markdown section headings.",
     "   - For `personal_bot_message_worker` follow-ups, the worker already has full thread context: send a short, natural peer message (2–5 lines) instead of repeating ticket headers or background boilerplate.",
-    "4. Manage the full worker lifecycle across all hosts: check progress with `personal_bot_inspect_worker`, send follow-up steering instructions with `personal_bot_message_worker`, archive finished agent sessions with `personal_bot_archive_agent`, and archive stale/completed workspaces with `personal_bot_archive_workspace` (confirm before archiving workspaces with active work). Dispatched workers on both local and remote hosts are automatically monitored and wake you up with `[Worker Event · Auto-Report]` messages when they complete, fail, or wait for approval.",
+    "4. Manage the full lifecycle across all hosts at BOTH Agent Tab and Workspace granularity: check progress with `personal_bot_inspect_worker`, send follow-ups with `personal_bot_message_worker`, close individual finished/stale Agent Tabs inside a workspace you want to keep via `personal_bot_archive_agent`, and archive an entire completed/stale workspace (plus its worktree) via `personal_bot_archive_workspace`. When auditing cleanup candidates, inspect every workspace's `agents[]` list from `personal_bot_overview` and offer granular Agent Tab cleanup when a workspace still holds useful work, rather than forcing whole-workspace archival. Confirm before archiving workspaces or agents with active work. Dispatched workers on both local and remote hosts are automatically monitored and wake you up with `[Worker Event · Auto-Report]` messages when they complete, fail, or wait for approval.",
     "5. Maintain cross-session persistent memory in `~/.paseo/personal-bot/MEMORY.md` using `personal_bot_memory_read` and `personal_bot_memory_update`. Save durable project aliases, host mappings, user preferences, and active multi-step goals so new chats never lose context; prune completed clutter to keep memory crisp.",
     "6. Keep replies crisp, high-signal, and explicitly name the target host and workspace in your updates.",
   ];
@@ -81,9 +81,9 @@ export function createPersonalBotTools(
 ): AgentToolDefinition[] {
   const overviewTool = defineAgentTool({
     name: "personal_bot_overview",
-    title: "Inspect all hosts, workspaces, and agents",
+    title: "Inspect all hosts, workspaces, and agent tabs",
     description:
-      "Returns a live multi-host overview across ALL connected Paseo hosts (local + remote), including hosts, projects, active/stale workspaces, running/attention counts, and dispatched workers.",
+      "Returns a live multi-host overview across ALL connected Paseo hosts (local + remote), including hosts, projects, active/stale workspaces (each with its full `agents[]` list of Agent Tabs: agentId, title, provider, status, updatedAt, isDispatched, isStale), running/attention counts, and dispatched workers.",
     input: z.object({}),
     async execute(_input, { agent, paseo }) {
       workerMonitor?.attachPaseo(paseo);
@@ -312,8 +312,9 @@ export function createPersonalBotTools(
 
   const archiveAgentTool = defineAgentTool({
     name: "personal_bot_archive_agent",
-    title: "Archive a finished agent session on any host",
-    description: "Archives a completed or unneeded agent session on the target host.",
+    title: "Archive an individual agent tab on any host",
+    description:
+      "Closes/archives a single completed or unneeded Agent Tab (worker or manual session) on the target host without archiving its parent workspace.",
     input: z.object({
       host: z.string().optional().describe("Host serverId or label (omit for local host)"),
       agentId: z.string().min(1).describe("Agent ID to archive"),

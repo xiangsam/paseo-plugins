@@ -10,6 +10,10 @@ import {
   PERSONAL_BOT_CARD_KIND,
 } from "../shared/contracts";
 import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
+import {
+  PermissionRequestCard,
+  type PendingPermissionLike,
+} from "./question-permission-card";
 import { useLiveWorkerStatus } from "./live-worker-status";
 import { MarkdownView } from "./markdown";
 import {
@@ -1511,7 +1515,7 @@ export function BotChatView({
         label: t("chipCleanup"),
         icon: "Trash2",
         prompt:
-          "Call personal_bot_overview and list all stale/idle workspaces across all hosts in a clean Markdown table so I can decide which ones to archive.",
+          "Call personal_bot_overview and inspect both stale/idle Agent Tabs (inside workspaces we want to keep) and stale Workspaces across all hosts, then list concrete cleanup options so I can pick which Agent Tabs or Workspaces to archive.",
       },
       {
         label: t("chipWorkers"),
@@ -1826,57 +1830,13 @@ export function BotChatView({
           ) : null}
 
           {pendingPermissions.map((perm) => (
-            <View
+            <PermissionRequestCard
               key={perm.id}
-              style={{
-                borderRadius: 12,
-                borderWidth: 1,
-                borderColor: theme.colors.statusWarning,
-                backgroundColor: theme.colors.surface1,
-                padding: 12,
-                gap: 10,
-              }}
-            >
-              <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
-                {t("permissionRequired")}: {perm.title || perm.name}
-              </Text>
-              <View style={{ flexDirection: "row", gap: 8 }}>
-                <Pressable
-                  onPress={() => void chat.respondPermission(perm.id, true)}
-                  style={{
-                    paddingHorizontal: 14,
-                    paddingVertical: 6,
-                    borderRadius: 999,
-                    backgroundColor: theme.colors.accent,
-                  }}
-                >
-                  <Text
-                    style={{
-                      color: theme.colors.accentForeground,
-                      fontSize: 12,
-                      fontWeight: "600",
-                    }}
-                  >
-                    {t("allow")}
-                  </Text>
-                </Pressable>
-                <Pressable
-                  onPress={() => void chat.respondPermission(perm.id, false)}
-                  style={{
-                    paddingHorizontal: 14,
-                    paddingVertical: 6,
-                    borderRadius: 999,
-                    borderWidth: 1,
-                    borderColor: theme.colors.border,
-                    backgroundColor: theme.colors.surface2,
-                  }}
-                >
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                    {t("deny")}
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
+              perm={perm as unknown as PendingPermissionLike}
+              theme={theme}
+              t={t as unknown as (key: string) => string}
+              onRespond={chat.respondPermission}
+            />
           ))}
         </View>
       </ScrollView>

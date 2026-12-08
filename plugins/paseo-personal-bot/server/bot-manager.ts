@@ -401,12 +401,12 @@ export async function collectSingleHostState(
   let totalAgents = 0;
 
   for (const agent of activeAgents) {
+    if (excludeAgentId && agent.id === excludeAgentId) continue;
     if (agent.workspaceId) {
       const list = agentsByWorkspace.get(agent.workspaceId) ?? [];
       list.push(agent);
       agentsByWorkspace.set(agent.workspaceId, list);
     }
-    if (excludeAgentId && agent.id === excludeAgentId) continue;
     totalAgents++;
     if (agent.status === "running" || agent.status === "initializing") {
       running++;
@@ -451,6 +451,19 @@ export async function collectSingleHostState(
         primaryAgentId: wsAgents[0]?.id ?? null,
         lastActivityAt,
         isStale,
+        agents: wsAgents.map((a) => {
+          const isRunning = a.status === "running" || a.status === "initializing";
+          const aAgeMs = a.updatedAt ? nowMs - Date.parse(a.updatedAt) : staleThresholdMs + 1;
+          return {
+            agentId: a.id,
+            title: a.labels?.[BOT_TASK_TITLE_LABEL] || a.title || `Agent ${a.id.slice(0, 7)}`,
+            provider: a.model ? `${a.provider}/${a.model}` : a.provider,
+            status: mapAgentStatusToCardStatus(a),
+            updatedAt: a.updatedAt,
+            isDispatched: Boolean(a.labels?.[BOT_DISPATCHED_BY_LABEL]),
+            isStale: !isRunning && !a.requiresAttention && aAgeMs >= staleThresholdMs,
+          };
+        }),
       };
     });
 

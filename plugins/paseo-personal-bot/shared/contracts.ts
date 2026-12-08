@@ -101,6 +101,17 @@ export const HubWorkerItemSchema = z.object({
 });
 export type HubWorkerItem = z.infer<typeof HubWorkerItemSchema>;
 
+export const HubWorkspaceAgentItemSchema = z.object({
+  agentId: z.string(),
+  title: z.string(),
+  provider: z.string(),
+  status: DispatchCardStatusSchema,
+  updatedAt: z.string(),
+  isDispatched: z.boolean(),
+  isStale: z.boolean(),
+});
+export type HubWorkspaceAgentItem = z.infer<typeof HubWorkspaceAgentItemSchema>;
+
 export const HubWorkspaceItemSchema = z.object({
   hostId: z.string(),
   hostLabel: z.string(),
@@ -116,6 +127,7 @@ export const HubWorkspaceItemSchema = z.object({
   primaryAgentId: z.string().nullable(),
   lastActivityAt: z.string().nullable(),
   isStale: z.boolean(),
+  agents: z.array(HubWorkspaceAgentItemSchema).optional(),
 });
 export type HubWorkspaceItem = z.infer<typeof HubWorkspaceItemSchema>;
 
@@ -237,6 +249,18 @@ export const archiveWorkspaceRpc = defineRpc({
   input: z.object({
     hostId: z.string().optional(),
     workspaceId: z.string().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    error: z.string().optional(),
+  }),
+});
+
+export const archiveAgentRpc = defineRpc({
+  name: "personal-bot.archive-agent",
+  input: z.object({
+    hostId: z.string().optional(),
+    agentId: z.string().min(1),
   }),
   output: z.object({
     ok: z.boolean(),

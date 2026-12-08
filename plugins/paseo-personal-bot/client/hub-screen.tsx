@@ -11,6 +11,7 @@ import { Icon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { Component, type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
+  archiveAgentRpc,
   archiveWorkspaceRpc,
   type BotChatThread,
   getHubStateRpc,
@@ -124,6 +125,7 @@ export function PersonalBotHubScreen({
   const createNewChat = useRpc(newBotChatRpc);
   const sendToBot = useRpc(sendToBotRpc);
   const archiveWorkspace = useRpc(archiveWorkspaceRpc);
+  const archiveAgent = useRpc(archiveAgentRpc);
   const settingsState = useSettings(personalBotSettings);
 
   const botName =
@@ -134,6 +136,7 @@ export function PersonalBotHubScreen({
   const [tab, setTab] = useState<HubTab>("chat");
   const [confirmReset, setConfirmReset] = useState(false);
   const [selectedHostId, setSelectedHostId] = useState<string>("all");
+  const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
   const [liveComposer, setLiveComposer] = useState<PluginComposer | null>(null);
 
   useEffect(() => {
@@ -501,6 +504,26 @@ export function PersonalBotHubScreen({
     [archiveWorkspace, loadHub, t, toast],
   );
 
+  const handleArchiveAgent = useCallback(
+    async (hostId: string, agentId: string) => {
+      setBusy(true);
+      try {
+        const res = await archiveAgent({ hostId, agentId });
+        if (!res.ok) {
+          toast.error(res.error ?? "Failed to archive agent tab");
+          return;
+        }
+        toast.show(t("agentArchivedToast"), { variant: "success" });
+        await loadHub();
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [archiveAgent, loadHub, t, toast],
+  );
+
   const dailyBriefPrompt =
     "Call personal_bot_overview and give me a crisp Markdown daily briefing grouped by host covering all active workspaces, running agents, items needing attention, and recommended next actions.";
 
@@ -834,102 +857,233 @@ export function PersonalBotHubScreen({
                   overflow: "hidden",
                 }}
               >
-                {filteredWorkspaces.map((ws, idx) => (
-                  <View
-                    key={`${ws.hostId}:${ws.id}`}
-                    style={{
-                      paddingHorizontal: 14,
-                      paddingVertical: 11,
-                      borderTopWidth: idx > 0 ? 1 : 0,
-                      borderTopColor: theme.colors.border,
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                    }}
-                  >
-                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                      <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                {filteredWorkspaces.map((ws, idx) => {
+                  const wsKey = `${ws.hostId}:${ws.id}`;
+                  const wsAgents = ws.agents ?? [];
+                  const expanded = Boolean(expandedWorkspaces[wsKey]);
+                  const canExpand = wsAgents.length > 0;
+
+                  return (
+                    <View
+                      key={wsKey}
+                      style={{
+                        borderTopWidth: idx > 0 ? 1 : 0,
+                        borderTopColor: theme.colors.border,
+                      }}
+                    >
+                      <View
+                        style={{
+                          paddingHorizontal: 14,
+                          paddingVertical: 11,
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                        }}
+                      >
+                        <Pressable
+                          disabled={!canExpand}
+                          onPress={() =>
+                            setExpandedWorkspaces((prev) => ({
+                              ...prev,
+                              [wsKey]: !prev[wsKey],
+                            }))
+                          }
+                          style={{ flex: 1, minWidth: 0, gap: 2 }}
+                        >
+                          <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flexWrap: "wrap" }}>
+                            {canExpand ? (
+                              <Icon
+                                name={expanded ? "ChevronDown" : "ChevronRight"}
+                                size={12}
+                                color={theme.colors.foregroundMuted}
+                              />
+                            ) : (
+                              <View style={{ width: 12 }} />
+                            )}
+                            <View
+                              style={{
+                                width: 6,
+                                height: 6,
+                                borderRadius: 999,
+                                backgroundColor:
+                                  ws.attentionCount > 0
+                                    ? theme.colors.statusWarning
+                                    : ws.runningCount > 0
+                                      ? theme.colors.accent
+                                      : theme.colors.foregroundMuted,
+                              }}
+                            />
+                            <Text
+                              style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "500" }}
+                              numberOfLines={1}
+                            >
+                              {ws.title}
+                            </Text>
+                            {multiHost ? (
+                              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                                {ws.hostLabel}
+                              </Text>
+                            ) : null}
+                            {ws.isStale ? (
+                              <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
+                                · {t("staleBadge")}
+                              </Text>
+                            ) : null}
+                          </View>
+                          <Text
+                            style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, paddingLeft: 25 }}
+                            numberOfLines={1}
+                          >
+                            {ws.projectName} · {ws.agentCount} {t("agentsCount")} · {formatAge(ws.lastActivityAt)}
+                          </Text>
+                        </Pressable>
+
+                        <View style={{ flexDirection: "row", gap: 6 }}>
+                          <Pressable
+                            onPress={() =>
+                              ws.primaryAgentId
+                                ? navigation?.openAgent({
+                                    agentId: ws.primaryAgentId,
+                                    serverId: ws.hostId,
+                                  })
+                                : navigation?.openWorkspace({
+                                    workspaceId: ws.id,
+                                    serverId: ws.hostId,
+                                  })
+                            }
+                            style={({ pressed }) => ({
+                              paddingHorizontal: 10,
+                              paddingVertical: 5,
+                              borderRadius: 8,
+                              backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                            })}
+                          >
+                            <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
+                              {t("openAction")}
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            disabled={busy}
+                            onPress={() => void handleArchiveWorkspace(ws.hostId, ws.id)}
+                            style={({ pressed }) => ({
+                              paddingHorizontal: 10,
+                              paddingVertical: 5,
+                              borderRadius: 8,
+                              backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                              opacity: busy ? 0.5 : 1,
+                            })}
+                          >
+                            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                              {t("archiveAction")}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+
+                      {expanded && wsAgents.length > 0 ? (
                         <View
                           style={{
-                            width: 6,
-                            height: 6,
-                            borderRadius: 999,
-                            backgroundColor:
-                              ws.attentionCount > 0
-                                ? theme.colors.statusWarning
-                                : ws.runningCount > 0
-                                  ? theme.colors.accent
-                                  : theme.colors.foregroundMuted,
+                            paddingLeft: 32,
+                            paddingRight: 14,
+                            paddingBottom: 10,
+                            gap: 4,
                           }}
-                        />
-                        <Text
-                          style={{ color: theme.colors.foreground, fontSize: 13.5, fontWeight: "500" }}
-                          numberOfLines={1}
                         >
-                          {ws.title}
-                        </Text>
-                        {multiHost ? (
-                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                            {ws.hostLabel}
-                          </Text>
-                        ) : null}
-                        {ws.isStale ? (
-                          <Text style={{ color: theme.colors.statusWarning, fontSize: 11 }}>
-                            · {t("staleBadge")}
-                          </Text>
-                        ) : null}
-                      </View>
-                      <Text
-                        style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, paddingLeft: 13 }}
-                        numberOfLines={1}
-                      >
-                        {ws.projectName} · {ws.agentCount} {t("agentsCount")} · {formatAge(ws.lastActivityAt)}
-                      </Text>
+                          {wsAgents.map((ag) => (
+                            <View
+                              key={ag.agentId}
+                              style={{
+                                flexDirection: "row",
+                                alignItems: "center",
+                                justifyContent: "space-between",
+                                gap: 8,
+                                paddingHorizontal: 10,
+                                paddingVertical: 7,
+                                borderRadius: 8,
+                                backgroundColor: theme.colors.surface0,
+                                borderWidth: 1,
+                                borderColor: theme.colors.border,
+                              }}
+                            >
+                              <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
+                                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                                  <View
+                                    style={{
+                                      width: 5.5,
+                                      height: 5.5,
+                                      borderRadius: 999,
+                                      backgroundColor:
+                                        ag.status === "needs_input"
+                                          ? theme.colors.statusWarning
+                                          : ag.status === "running"
+                                            ? theme.colors.accent
+                                            : ag.status === "failed"
+                                              ? theme.colors.statusDanger
+                                              : theme.colors.foregroundMuted,
+                                    }}
+                                  />
+                                  <Text
+                                    style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}
+                                    numberOfLines={1}
+                                  >
+                                    {ag.title}
+                                  </Text>
+                                  {ag.isStale ? (
+                                    <Text style={{ color: theme.colors.statusWarning, fontSize: 10.5 }}>
+                                      · {t("staleBadge")}
+                                    </Text>
+                                  ) : null}
+                                </View>
+                                <Text
+                                  style={{ color: theme.colors.foregroundMuted, fontSize: 11, paddingLeft: 11 }}
+                                  numberOfLines={1}
+                                >
+                                  {ag.provider} · {formatAge(ag.updatedAt)}
+                                </Text>
+                              </View>
+                              <View style={{ flexDirection: "row", gap: 4 }}>
+                                <Pressable
+                                  onPress={() =>
+                                    navigation?.openAgent({
+                                      agentId: ag.agentId,
+                                      serverId: ws.hostId,
+                                    })
+                                  }
+                                  style={({ pressed }) => ({
+                                    paddingHorizontal: 8,
+                                    paddingVertical: 4,
+                                    borderRadius: 6,
+                                    backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                                  })}
+                                >
+                                  <Text style={{ color: theme.colors.foreground, fontSize: 11.5 }}>
+                                    {t("openAction")}
+                                  </Text>
+                                </Pressable>
+                                <Pressable
+                                  disabled={busy}
+                                  onPress={() => void handleArchiveAgent(ws.hostId, ag.agentId)}
+                                  style={({ pressed }) => ({
+                                    paddingHorizontal: 8,
+                                    paddingVertical: 4,
+                                    borderRadius: 6,
+                                    backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                                    opacity: busy ? 0.5 : 1,
+                                  })}
+                                >
+                                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
+                                    {t("archiveAgentAction")}
+                                  </Text>
+                                </Pressable>
+                              </View>
+                            </View>
+                          ))}
+                        </View>
+                      ) : null}
                     </View>
-
-                    <View style={{ flexDirection: "row", gap: 6 }}>
-                      <Pressable
-                        onPress={() =>
-                          ws.primaryAgentId
-                            ? navigation?.openAgent({
-                                agentId: ws.primaryAgentId,
-                                serverId: ws.hostId,
-                              })
-                            : navigation?.openWorkspace({
-                                workspaceId: ws.id,
-                                serverId: ws.hostId,
-                              })
-                        }
-                        style={({ pressed }) => ({
-                          paddingHorizontal: 10,
-                          paddingVertical: 5,
-                          borderRadius: 8,
-                          backgroundColor: pressed ? theme.colors.surface2 : "transparent",
-                        })}
-                      >
-                        <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>
-                          {t("openAction")}
-                        </Text>
-                      </Pressable>
-                      <Pressable
-                        disabled={busy}
-                        onPress={() => void handleArchiveWorkspace(ws.hostId, ws.id)}
-                        style={({ pressed }) => ({
-                          paddingHorizontal: 10,
-                          paddingVertical: 5,
-                          borderRadius: 8,
-                          backgroundColor: pressed ? theme.colors.surface2 : "transparent",
-                          opacity: busy ? 0.5 : 1,
-                        })}
-                      >
-                        <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                          {t("archiveAction")}
-                        </Text>
-                      </Pressable>
-                    </View>
-                  </View>
-                ))}
+                  );
+                })}
               </View>
             )}
           </View>

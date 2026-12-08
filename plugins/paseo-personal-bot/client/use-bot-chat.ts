@@ -7,6 +7,19 @@ type TimelinePage = Awaited<ReturnType<AgentHandle["timeline"]["refetch"]>>;
 export type BotChatEntry = TimelinePage["entries"][number];
 export type BotChatAgentSnapshot = NonNullable<TimelinePage["agent"]>;
 
+export type BotPermissionResponse =
+  | {
+      behavior: "allow";
+      selectedActionId?: string;
+      updatedInput?: Record<string, unknown>;
+    }
+  | {
+      behavior: "deny";
+      selectedActionId?: string;
+      message?: string;
+      interrupt?: boolean;
+    };
+
 export interface BotChatState {
   entries: BotChatEntry[];
   agent: BotChatAgentSnapshot | null;
@@ -15,7 +28,10 @@ export interface BotChatState {
   error: string | null;
   refresh: () => Promise<void>;
   stop: () => Promise<void>;
-  respondPermission: (requestId: string, allow: boolean) => Promise<void>;
+  respondPermission: (
+    requestId: string,
+    response: boolean | BotPermissionResponse,
+  ) => Promise<{ ok: boolean; error?: string }>;
 }
 
 function entryFingerprint(e: BotChatEntry): string {
@@ -305,16 +321,33 @@ export function useBotChat(
   }, [agentId, fetchTail, hostId]);
 
   const respondPermission = useCallback(
-    async (requestId: string, allow: boolean) => {
-      if (!hostId || !agentId) return;
-      const api = getPaseoClient(hostId);
-      await api.agents.ref(agentId).respondToPermission({
-        requestId,
-        response: allow
-          ? { behavior: "allow" }
-          : { behavior: "deny", interrupt: false, message: "Denied by user." },
-      });
-      await fetchTail(false);
+    async (
+      requestId: string,
+      response: boolean | BotPermissionResponse,
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (!hostId || !agentId) return { ok: false, error: "Bot session is not ready." };
+      try {
+        const api = getPaseoClient(hostId);
+        const payload: BotPermissionResponse =
+          typeof response === "boolean"
+            ? response
+              ? { behavior: "allow" }
+              : { behavior: "deny", interrupt: false, message: "Denied by user." }
+            : response;
+        await api.agents.ref(agentId).respondToPermission({
+          requestId,
+          response: payload as Parameters<
+            ReturnType<PaseoApi["agents"]["ref"]>["respondToPermission"]
+          >[0]["response"],
+        });
+        await fetchTail(false);
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
     },
     [agentId, fetchTail, hostId],
   );
