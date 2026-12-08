@@ -5,7 +5,6 @@ import {
   useAgents,
   useRpc,
   useTranslation,
-  useWorkspaceLayout,
 } from "@getpaseo/plugin/client";
 import { ComposerPill, Icon, ScrollView } from "@getpaseo/plugin/client/ui";
 import { useEffect, useMemo, useState } from "react";
@@ -19,9 +18,8 @@ import {
   getMemoryRpc,
   type HubWorkerItem,
   PERSONAL_BOT_HUB_SCREEN_ID,
-  PERSONAL_BOT_STATUS_PANEL_ID,
 } from "../shared/contracts";
-import { resolveStatusColor } from "./dispatch-card";
+import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
 import { messages } from "./translations";
 
 function extractNeedsYourCallLines(projectsMarkdown: string): string[] {
@@ -55,14 +53,12 @@ function extractNeedsYourCallLines(projectsMarkdown: string): string[] {
 function PersonalBotPillSheet({
   theme,
   layout,
-  workspaceId,
   agentId,
   close,
   openScreen,
 }: PluginComposerPillPopoverProps) {
   const { t } = useTranslation(messages);
   const currentAgent = useAgent(agentId);
-  const workspaceLayout = useWorkspaceLayout(workspaceId);
   const getHubState = useRpc(getHubStateRpc);
   const getMemory = useRpc(getMemoryRpc);
 
@@ -97,18 +93,6 @@ function PersonalBotPillSheet({
   const handleOpenBot = () => {
     close();
     openScreen({ screenId: PERSONAL_BOT_HUB_SCREEN_ID });
-  };
-
-  const handleOpenStatusPanel = () => {
-    close();
-    try {
-      workspaceLayout.open(
-        { panelId: PERSONAL_BOT_STATUS_PANEL_ID },
-        { placement: layout.compact ? { type: "focused" } : { type: "explorer" } },
-      );
-    } catch {
-      openScreen({ screenId: PERSONAL_BOT_HUB_SCREEN_ID });
-    }
   };
 
   return (
@@ -242,7 +226,7 @@ function PersonalBotPillSheet({
                         numberOfLines={1}
                         style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
                       >
-                        {w.hostLabel} · {w.workspaceName}
+                        {w.hostLabel} · {w.workspaceName} · {formatStatusLabel(w.status, t)}
                       </Text>
                     </View>
                   </View>
@@ -292,38 +276,6 @@ function PersonalBotPillSheet({
           </>
         )}
       </ScrollView>
-
-      <View
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "flex-end",
-          gap: 8,
-          paddingTop: 4,
-          borderTopWidth: 1,
-          borderTopColor: theme.colors.border,
-        }}
-      >
-        <Pressable
-          onPress={handleOpenStatusPanel}
-          style={({ pressed }) => ({
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 5,
-            paddingHorizontal: 10,
-            paddingVertical: 6,
-            borderRadius: 8,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-          })}
-        >
-          <Icon name="FolderKanban" size={12.5} color={theme.colors.foregroundMuted} />
-          <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>
-            {t("pillOpenPanelAction")}
-          </Text>
-        </Pressable>
-      </View>
     </View>
   );
 }
@@ -331,8 +283,8 @@ function PersonalBotPillSheet({
 /**
  * Quiet, context-aware Composer Pill (Paseo 0.20.2 `addComposerPillItem`):
  * Renders `null` (0px) in idle sessions so the composer stays clean; appears only when
- * this session was dispatched by Personal Bot or other workers are actively running /
- * waiting for approval across hosts.
+ * this session was dispatched by Personal Bot or other workers are actively running,
+ * waiting for permission approval, or have an unread error.
  */
 export function PersonalBotComposerPill({
   agentId,
@@ -341,12 +293,12 @@ export function PersonalBotComposerPill({
   const { t } = useTranslation(messages);
   const currentAgent = useAgent(agentId);
 
-  const attentionQuery = useMemo(
+  const permissionQuery = useMemo(
     () => ({
       where: (a: NonNullable<typeof currentAgent>) =>
         !a.background &&
         a.labels[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER &&
-        (a.attentionReason === "permission" || a.status === "error"),
+        a.attentionReason === "permission",
     }),
     [],
   );
@@ -359,27 +311,41 @@ export function PersonalBotComposerPill({
     }),
     [],
   );
+  const failedQuery = useMemo(
+    () => ({
+      where: (a: NonNullable<typeof currentAgent>) =>
+        !a.background &&
+        a.labels[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER &&
+        a.status === "error" &&
+        a.requiresAttention,
+    }),
+    [],
+  );
 
-  const attentionRefs = useAgents(attentionQuery);
+  const permissionRefs = useAgents(permissionQuery);
   const runningRefs = useAgents(runningQuery);
+  const failedRefs = useAgents(failedQuery);
 
   if (currentAgent?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER) {
     return null;
   }
 
   const isDispatched = Boolean(currentAgent?.labels?.[BOT_DISPATCHED_BY_LABEL]);
-  const otherAttention = attentionRefs.filter((ref) => ref.id !== agentId).length;
+  const otherPermission = permissionRefs.filter((ref) => ref.id !== agentId).length;
   const otherRunning = runningRefs.filter((ref) => ref.id !== agentId).length;
+  const otherFailed = failedRefs.filter((ref) => ref.id !== agentId).length;
 
-  if (!isDispatched && otherAttention === 0 && otherRunning === 0) {
+  if (!isDispatched && otherPermission === 0 && otherRunning === 0 && otherFailed === 0) {
     return null;
   }
 
   let label = t("pillDispatchedLabel");
-  if (otherAttention > 0) {
-    label = `Bot · ${otherAttention} ${t("statusNeedsInput")}`;
+  if (otherPermission > 0) {
+    label = `Bot · ${otherPermission} ${t("statusNeedsInput")}`;
   } else if (otherRunning > 0) {
     label = `Bot · ${otherRunning} ${t("statusRunning")}`;
+  } else if (otherFailed > 0) {
+    label = `Bot · ${otherFailed} ${t("statusFailed")}`;
   }
 
   return (

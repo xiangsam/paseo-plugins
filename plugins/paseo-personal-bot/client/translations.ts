@@ -208,9 +208,7 @@ export const messages = defineTranslations({
       settingCustomPromptHint: "Optional extra preferences appended to Personal Bot's system prompt.",
       cmdOpenHub: "Personal Bot: Open Control Hub",
       cmdOpenChat: "Personal Bot: Jump to Commander Chat",
-      cmdOpenPanel: "Personal Bot: Open Projects & Status Panel",
-      panelTitle: "Bot Projects & Status",
-      panelTitleShort: "Bot Status",
+
       pillTitle: "Personal Bot status",
       pillSheetTitle: "Personal Bot · Live Pulse",
       pillDispatchedLabel: "Bot · Dispatched",
@@ -218,7 +216,6 @@ export const messages = defineTranslations({
       pillNeedsCallHeading: "Needs Your Call",
       pillAllQuietHint: "All tracked tracks are quiet right now.",
       pillOpenBotAction: "Open Bot",
-      pillOpenPanelAction: "Open Projects Panel",
     },
     "zh-CN": {
       sidebarTitle: "Personal Bot",
@@ -426,9 +423,7 @@ export const messages = defineTranslations({
       settingCustomPromptHint: "追加到 Personal Bot 系统提示词中的个人偏好与规则。",
       cmdOpenHub: "Personal Bot：打开总管中心",
       cmdOpenChat: "Personal Bot：直达总管对话",
-      cmdOpenPanel: "Personal Bot：在侧栏打开项目态势",
-      panelTitle: "Personal Bot 态势",
-      panelTitleShort: "Bot 态势",
+
       pillTitle: "Personal Bot 实时状态",
       pillSheetTitle: "Personal Bot · 实时脉搏",
       pillDispatchedLabel: "Bot · 派发任务",
@@ -436,7 +431,6 @@ export const messages = defineTranslations({
       pillNeedsCallHeading: "待你拍板",
       pillAllQuietHint: "当前各条项目线均平稳无阻滞。",
       pillOpenBotAction: "打开 Bot",
-      pillOpenPanelAction: "侧栏看项目态势",
     },
   },
 });

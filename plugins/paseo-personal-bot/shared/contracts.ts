@@ -9,7 +9,6 @@ export const BOT_RISK_LEVEL_LABEL = "paseo-personal-bot.risk-level";
 export const BOT_HANDOFF_ID_LABEL = "paseo-personal-bot.handoff-id";
 export const PERSONAL_BOT_CARD_KIND = "personal-bot-dispatch-card";
 export const PERSONAL_BOT_HUB_SCREEN_ID = "personal-bot-hub";
-export const PERSONAL_BOT_STATUS_PANEL_ID = "personal-bot-status";
 export const PERSONAL_BOT_COMPOSER_PILL_ID = "personal-bot-context-pill";
 
 export const WorkerPermissionPolicySchema = z.enum(["auto", "full", "default"]);
