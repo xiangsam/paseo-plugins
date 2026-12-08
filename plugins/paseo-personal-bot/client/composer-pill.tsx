@@ -74,8 +74,12 @@ function PersonalBotPillSheet({
       getMemory({ doc: "projects" }).catch(() => null),
     ]).then(([hub, proj]) => {
       if (!alive) return;
+      // Exclude the current agent the user is already viewing so the popover list
+      // matches the pill badge count 1-to-1 (other active tasks across all hosts).
       const activeWorkers = (hub?.dispatchedWorkers ?? []).filter(
-        (w) => w.status === "running" || w.status === "needs_input" || w.status === "failed",
+        (w) =>
+          w.agentId !== agentId &&
+          (w.status === "running" || w.status === "needs_input" || w.status === "failed"),
       );
       setWorkers(activeWorkers);
       setNeedsCall(proj?.content ? extractNeedsYourCallLines(proj.content) : []);
@@ -84,7 +88,7 @@ function PersonalBotPillSheet({
     return () => {
       alive = false;
     };
-  }, [getHubState, getMemory]);
+  }, [agentId, getHubState, getMemory]);
 
   const isDispatched = Boolean(currentAgent?.labels?.[BOT_DISPATCHED_BY_LABEL]);
   const taskTitle =
