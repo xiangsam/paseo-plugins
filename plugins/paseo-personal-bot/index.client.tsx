@@ -4,14 +4,18 @@ import {
   ensureBotRpc,
   hostBridgeSub,
   PERSONAL_BOT_CARD_KIND,
+  PERSONAL_BOT_COMPOSER_PILL_ID,
   PERSONAL_BOT_HUB_SCREEN_ID,
+  PERSONAL_BOT_STATUS_PANEL_ID,
 } from "./shared/contracts";
+import { PersonalBotComposerPill } from "./client/composer-pill";
 import { DispatchCard } from "./client/dispatch-card";
 import { handleHostBridgeCommand } from "./client/host-bridge-runner";
 import { PersonalBotHubScreen } from "./client/hub-screen";
 import { PersonalBotSettingsScreen } from "./client/settings-screen";
 import { PersonalBotSidebarItem } from "./client/sidebar-item";
 import { messages } from "./client/translations";
+import { PersonalBotStatusPanel } from "./client/workspace-panel";
 
 export default function contribute(client: PluginClientContext) {
   const msg = messages.message;
@@ -44,6 +48,31 @@ export default function contribute(client: PluginClientContext) {
       Component: PersonalBotSidebarItem,
     }),
   );
+
+  // Paseo 0.20.2: Workspace Explorer/Pane panel with dynamic tab.setTitle, minWidth, and openScreen
+  if (typeof client.addWorkspacePanel === "function") {
+    cleanups.push(
+      client.addWorkspacePanel({
+        id: PERSONAL_BOT_STATUS_PANEL_ID,
+        title: msg("panelTitle"),
+        icon: "Sparkles",
+        locations: ["explorer", "main"],
+        minWidth: 340,
+        Component: PersonalBotStatusPanel,
+      }),
+    );
+  }
+
+  // Paseo 0.20.2: Quiet, context-aware Composer Pill (renders null when idle -> 0px footprint)
+  if (typeof client.addComposerPillItem === "function") {
+    cleanups.push(
+      client.addComposerPillItem({
+        id: PERSONAL_BOT_COMPOSER_PILL_ID,
+        title: msg("pillTitle"),
+        Component: PersonalBotComposerPill,
+      }),
+    );
+  }
 
   cleanups.push(
     client.addTimelineRenderer({
@@ -79,6 +108,22 @@ export default function contribute(client: PluginClientContext) {
         if (res.ok && res.workspaceId && res.agentId) {
           ctx.openScreen({ screenId: PERSONAL_BOT_HUB_SCREEN_ID });
         }
+      },
+    }),
+  );
+
+  cleanups.push(
+    client.addCommandCenterItem({
+      id: "personal-bot-open-panel",
+      title: msg("cmdOpenPanel"),
+      icon: "FolderKanban",
+      keywords: ["bot", "personal", "projects", "status", "panel", "explorer"],
+      context: "workspace",
+      onSelect(ctx) {
+        ctx.workspaceLayout.open(
+          { panelId: PERSONAL_BOT_STATUS_PANEL_ID },
+          { placement: "explorer" },
+        );
       },
     }),
   );
