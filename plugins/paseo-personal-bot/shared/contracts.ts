@@ -109,6 +109,9 @@ export const HubWorkspaceAgentItemSchema = z.object({
   updatedAt: z.string(),
   isDispatched: z.boolean(),
   isStale: z.boolean(),
+  observedMessages: z.number().int().optional(),
+  lastMessageRole: z.enum(["assistant", "user"]).nullable().optional(),
+  lastMessagePreview: z.string().nullable().optional(),
 });
 export type HubWorkspaceAgentItem = z.infer<typeof HubWorkspaceAgentItemSchema>;
 

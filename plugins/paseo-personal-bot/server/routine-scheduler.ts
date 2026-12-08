@@ -35,7 +35,7 @@ const BUILTIN_ROUTINES: RoutineItem[] = [
     description:
       "Scan idle workspaces older than your threshold across all hosts and list safe archive candidates.",
     prompt:
-      "Call personal_bot_overview, inspect all stale/idle workspaces across all hosts, and present a clean Markdown table grouped by host of workspaces safe to archive (ask for my confirmation before archiving).",
+      "Call personal_bot_overview({ includeLastReply: true }) to inspect the actual last messages of all non-running Agent Tabs and Workspaces across all hosts (never judge from title or idle time alone). Flag any tab waiting for my reply so we keep it, and present separate Agent Tab vs. Workspace cleanup candidates for confirmation before archiving.",
     schedule: { kind: "daily", hour: 18, minute: 30 },
     enabled: false,
     builtIn: true,

@@ -7,6 +7,7 @@ import {
   archiveWorkspaceAcrossHosts,
   buildMultiHostHubState,
   dispatchWorkerAcrossHosts,
+  enrichHubWorkspacesWithLastReplies,
   inspectWorkerAcrossHosts,
   messageWorkerAcrossHosts,
 } from "./bot-manager";
@@ -32,7 +33,8 @@ export function buildPersonalBotSystemPrompt(
     "   - Never use stiff third-person phrasing such as '用户需要你…' or 'The user wants you to…'. Address the worker directly in natural first/second person ('我们刚把…', '帮我核对…', 'Please…').",
     "   - Match structure to scope: for cold-start medium/high-risk or multi-step work, give a crisp handoff (relevant context, goal, hard guardrails/stop-gates, and finish criteria — specify WHAT and boundaries without micro-managing HOW). For low-risk routine tasks, write 2–5 direct plain lines without heavy Markdown section headings.",
     "   - For `personal_bot_message_worker` follow-ups, the worker already has full thread context: send a short, natural peer message (2–5 lines) instead of repeating ticket headers or background boilerplate.",
-    "4. Manage the full lifecycle across all hosts at BOTH Agent Tab and Workspace granularity: check progress with `personal_bot_inspect_worker`, send follow-ups with `personal_bot_message_worker`, close individual finished/stale Agent Tabs inside a workspace you want to keep via `personal_bot_archive_agent`, and archive an entire completed/stale workspace (plus its worktree) via `personal_bot_archive_workspace`. When auditing cleanup candidates, inspect every workspace's `agents[]` list from `personal_bot_overview` and offer granular Agent Tab cleanup when a workspace still holds useful work, rather than forcing whole-workspace archival. Confirm before archiving workspaces or agents with active work. Dispatched workers on both local and remote hosts are automatically monitored and wake you up with `[Worker Event · Auto-Report]` messages when they complete, fail, or wait for approval.",
+    "4. Manage the full lifecycle across all hosts at BOTH Agent Tab and Workspace granularity: check progress with `personal_bot_inspect_worker`, send follow-ups with `personal_bot_message_worker`, close individual finished/stale Agent Tabs inside a workspace you want to keep via `personal_bot_archive_agent`, and archive an entire completed/stale workspace (plus its worktree) via `personal_bot_archive_workspace`. Dispatched workers on both local and remote hosts are automatically monitored and wake you up with `[Worker Event · Auto-Report]` messages when they complete, fail, or wait for approval.",
+    "   - Cleanup Audit Rule (CRITICAL): NEVER judge whether an Agent Tab or Workspace is empty, throwaway, or safe to close from its `title`, `status: 'idle'`, or age (`isStale`) alone — a tab titled '/model' or 'Resume...' only reflects its first command, and an idle tab may actually be waiting for the user's reply/decision! Before recommending ANY cleanup, ALWAYS call `personal_bot_overview({ includeLastReply: true })` (and `personal_bot_inspect_worker` if still ambiguous) to read each tab's actual `lastMessagePreview` and `observedMessages`. Separate candidates honestly: (a) tabs whose last assistant message asks a question or waits for user confirmation -> DO NOT recommend closing (highlight what it is waiting on), (b) tabs with unfinished/unreviewed work -> keep or ask cautiously, (c) truly finished/empty/one-off tabs -> safe cleanup candidates (prefer `personal_bot_archive_agent` to close stale tabs inside workspaces worth keeping, and `personal_bot_archive_workspace` only when the whole workspace is done).",
     "5. Maintain cross-session persistent memory in `~/.paseo/personal-bot/MEMORY.md` using `personal_bot_memory_read` and `personal_bot_memory_update`. Save durable project aliases, host mappings, user preferences, and active multi-step goals so new chats never lose context; prune completed clutter to keep memory crisp.",
     "6. Keep replies crisp, high-signal, and explicitly name the target host and workspace in your updates.",
   ];
@@ -83,9 +85,16 @@ export function createPersonalBotTools(
     name: "personal_bot_overview",
     title: "Inspect all hosts, workspaces, and agent tabs",
     description:
-      "Returns a live multi-host overview across ALL connected Paseo hosts (local + remote), including hosts, projects, active/stale workspaces (each with its full `agents[]` list of Agent Tabs: agentId, title, provider, status, updatedAt, isDispatched, isStale), running/attention counts, and dispatched workers.",
-    input: z.object({}),
-    async execute(_input, { agent, paseo }) {
+      "Returns a live multi-host overview across ALL connected Paseo hosts (local + remote), including hosts, projects, active/stale workspaces (each with its full `agents[]` list of Agent Tabs: agentId, title, provider, status, updatedAt, isDispatched, isStale), running/attention counts, and dispatched workers. Pass `includeLastReply: true` when auditing cleanup candidates so every non-running Agent Tab includes its actual `observedMessages`, `lastMessageRole`, and head+tail `lastMessagePreview`.",
+    input: z.object({
+      includeLastReply: z
+        .boolean()
+        .optional()
+        .describe(
+          "Set true during cleanup audits or status reviews to attach each non-running Agent Tab's actual last-message head+tail preview (never judge cleanup from title/idle alone).",
+        ),
+    }),
+    async execute(input, { agent, paseo }) {
       workerMonitor?.attachPaseo(paseo);
       const settings = await readSettings();
       const hub = await buildMultiHostHubState(paseo, bridge, settings);
@@ -98,13 +107,16 @@ export function createPersonalBotTools(
             .map((w) => ({ ...w, botAgentId })),
         );
       }
+      const workspaces = input.includeLastReply
+        ? await enrichHubWorkspacesWithLastReplies(paseo, bridge, hub.workspaces)
+        : hub.workspaces;
       return {
         text: JSON.stringify(
           {
             hosts: hub.hosts,
             summary: hub.summary,
             projects: hub.projects,
-            workspaces: hub.workspaces,
+            workspaces,
             dispatchedWorkers: hub.dispatchedWorkers,
           },
           null,

@@ -396,6 +396,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
           text: truncated
             ? `${sliced}\n… [truncated, ${omitted} chars omitted — call personal_bot_inspect_worker with fullText: true or higher maxChars]`
             : sliced,
+          ...(truncated ? { tailText: full.slice(-280) } : {}),
           totalChars: full.length,
           truncated,
         };

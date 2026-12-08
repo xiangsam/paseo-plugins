@@ -1515,7 +1515,7 @@ export function BotChatView({
         label: t("chipCleanup"),
         icon: "Trash2",
         prompt:
-          "Call personal_bot_overview and inspect both stale/idle Agent Tabs (inside workspaces we want to keep) and stale Workspaces across all hosts, then list concrete cleanup options so I can pick which Agent Tabs or Workspaces to archive.",
+          "Call personal_bot_overview({ includeLastReply: true }) to read the actual last messages of all non-running Agent Tabs and Workspaces across all hosts (never judge from title or idle time alone). Flag any tab waiting for my reply so we keep it, and list safe Agent Tab vs. Workspace cleanup candidates for me to choose.",
       },
       {
         label: t("chipWorkers"),

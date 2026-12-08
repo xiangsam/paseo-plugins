@@ -1120,6 +1120,7 @@ function formatInspectMessages(
       text: truncated
         ? `${sliced}\n… [truncated, ${omitted} chars omitted — call personal_bot_inspect_worker with fullText: true or higher maxChars]`
         : sliced,
+      ...(truncated ? { tailText: full.slice(-280) } : {}),
       totalChars: full.length,
       truncated,
     };
@@ -1164,6 +1165,125 @@ async function inspectDirectOnApi(
     updatedAt: refreshed.agent.updatedAt,
     recentMessages,
   };
+}
+
+export interface RecentMessagePreviewInput {
+  type?: string;
+  text?: string;
+  tailText?: string;
+  truncated?: boolean;
+}
+
+/**
+ * Summarizes the latest conversation turn for cleanup audits, preserving BOTH the
+ * opening and the closing tail of long messages so unanswered questions or pending
+ * user prompts at the end of an assistant reply are never lost.
+ */
+export function formatConversationPreview(
+  recentMessages: readonly RecentMessagePreviewInput[],
+): {
+  observedMessages: number;
+  lastMessageRole: "assistant" | "user" | null;
+  lastMessagePreview: string | null;
+} {
+  const valid = recentMessages.filter(
+    (m) =>
+      (m.type === "assistant_message" || m.type === "user_message") &&
+      typeof m.text === "string" &&
+      m.text.trim().length > 0,
+  );
+  if (valid.length === 0) {
+    return {
+      observedMessages: 0,
+      lastMessageRole: null,
+      lastMessagePreview: null,
+    };
+  }
+  const last = valid[valid.length - 1]!;
+  const lastMessageRole = last.type === "assistant_message" ? "assistant" : "user";
+  const normalize = (s: string) => s.replace(/\s+/g, " ").trim();
+  const rawText = normalize(last.text ?? "");
+  const rawTail = typeof last.tailText === "string" ? normalize(last.tailText) : "";
+
+  let preview: string;
+  if (last.truncated && rawTail) {
+    const cleanHead = rawText.replace(/… \[truncated,[\s\S]*$/, "").trim().slice(0, 120);
+    const cleanTail = rawTail.slice(-220);
+    preview = cleanHead ? `${cleanHead} … ${cleanTail}` : cleanTail;
+  } else if (rawText.length <= 360) {
+    preview = rawText;
+  } else {
+    preview = `${rawText.slice(0, 130)} … ${rawText.slice(-210)}`;
+  }
+
+  return {
+    observedMessages: valid.length,
+    lastMessageRole,
+    lastMessagePreview: preview || null,
+  };
+}
+
+export async function enrichHubWorkspacesWithLastReplies(
+  paseo: PaseoApi,
+  bridge: MultiHostBridge,
+  workspaces: HubWorkspaceItem[],
+  inspectFn: typeof inspectWorkerAcrossHosts = inspectWorkerAcrossHosts,
+): Promise<HubWorkspaceItem[]> {
+  const targets: Array<{
+    wsIdx: number;
+    agIdx: number;
+    hostId: string;
+    agentId: string;
+  }> = [];
+
+  for (let wsIdx = 0; wsIdx < workspaces.length; wsIdx++) {
+    const ws = workspaces[wsIdx]!;
+    const agents = ws.agents ?? [];
+    for (let agIdx = 0; agIdx < agents.length; agIdx++) {
+      const ag = agents[agIdx]!;
+      if (ag.status === "running") continue;
+      targets.push({ wsIdx, agIdx, hostId: ws.hostId, agentId: ag.agentId });
+    }
+  }
+
+  if (targets.length === 0) return workspaces;
+
+  const cloned: HubWorkspaceItem[] = workspaces.map((ws) => ({
+    ...ws,
+    ...(ws.agents ? { agents: ws.agents.map((ag) => ({ ...ag })) } : {}),
+  }));
+
+  const CONCURRENCY = 5;
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < targets.length) {
+      const item = targets[cursor++]!;
+      const detail = await inspectFn(paseo, bridge, {
+        hostQuery: item.hostId,
+        agentId: item.agentId,
+        messageLimit: 4,
+        maxChars: 600,
+      }).catch(() => null);
+      if (!detail) continue;
+      const rec = detail as Record<string, unknown>;
+      const recent = Array.isArray(rec.recentMessages)
+        ? (rec.recentMessages as RecentMessagePreviewInput[])
+        : [];
+      const summary = formatConversationPreview(recent);
+      const targetAgent = cloned[item.wsIdx]?.agents?.[item.agIdx];
+      if (targetAgent) {
+        targetAgent.observedMessages = summary.observedMessages;
+        targetAgent.lastMessageRole = summary.lastMessageRole;
+        targetAgent.lastMessagePreview = summary.lastMessagePreview;
+      }
+    }
+  };
+
+  await Promise.all(
+    Array.from({ length: Math.min(CONCURRENCY, targets.length) }, () => worker()),
+  );
+
+  return cloned;
 }
 
 export async function inspectWorkerAcrossHosts(

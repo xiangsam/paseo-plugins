@@ -7,7 +7,14 @@ import {
   buildQuestionSubmitResponse,
   parseQuestionFormQuestions,
 } from "../shared/question-form";
-import { collectSingleHostState } from "../server/bot-manager";
+import {
+  collectSingleHostState,
+  enrichHubWorkspacesWithLastReplies,
+  formatConversationPreview,
+} from "../server/bot-manager";
+import { buildPersonalBotSystemPrompt } from "../server/bot-tools";
+import { MultiHostBridge } from "../server/host-bridge";
+import { DEFAULT_PERSONAL_BOT_SETTINGS } from "../shared/contracts";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -158,5 +165,109 @@ describe("QuestionForm permission protocol & per-workspace Agent Tab listing", (
     assert.equal(ws.agents![0]!.isStale, false);
     assert.equal(ws.agents![1]!.agentId, "ag_old_tab");
     assert.equal(ws.agents![1]!.isStale, true);
+  });
+
+  it("formatConversationPreview preserves closing questions on long/truncated replies & enrichHubWorkspacesWithLastReplies enriches idle tabs", async () => {
+    const longPrefix = "已完成 SFT 数据集清洗与初步训练配置对比分析。".repeat(25);
+    const closingQuestion = "请问你是希望我直接用 LoRA rank=32 开跑全量 SFT，还是先用 1k 样本做一轮消融实验？";
+    const fullReply = `${longPrefix}\n\n${closingQuestion}`;
+
+    // Case 1: Truncated message carrying tailText (e.g. from inspect-worker)
+    const truncatedPreview = formatConversationPreview([
+      { type: "user_message", text: "/model" },
+      {
+        type: "assistant_message",
+        text: `${fullReply.slice(0, 400)}\n… [truncated, 500 chars omitted]`,
+        tailText: fullReply.slice(-280),
+        truncated: true,
+      },
+    ]);
+    assert.equal(truncatedPreview.observedMessages, 2);
+    assert.equal(truncatedPreview.lastMessageRole, "assistant");
+    assert.ok(truncatedPreview.lastMessagePreview?.includes("LoRA rank=32"));
+    assert.ok(truncatedPreview.lastMessagePreview?.includes("消融实验？"));
+
+    // Case 2: enrichHubWorkspacesWithLastReplies skips running tabs and enriches idle tabs
+    const inspectedIds: string[] = [];
+    const workspaces = [
+      {
+        hostId: "srv_remote",
+        hostLabel: "VM-8-247",
+        id: "wks_sft",
+        projectId: "prj_sft",
+        projectName: "sft",
+        title: "sft",
+        directory: "/data/sft",
+        status: "idle",
+        agentCount: 2,
+        runningCount: 1,
+        attentionCount: 0,
+        primaryAgentId: "c1e526d4",
+        lastActivityAt: "2026-12-07T09:00:00Z",
+        isStale: false,
+        agents: [
+          {
+            agentId: "ag_busy",
+            title: "Training run",
+            provider: "claude/sonnet",
+            status: "running" as const,
+            updatedAt: "2026-12-08T03:00:00Z",
+            isDispatched: true,
+            isStale: false,
+          },
+          {
+            agentId: "c1e526d4",
+            title: "/model",
+            provider: "pi/gemini-4-neon",
+            status: "idle" as const,
+            updatedAt: "2026-12-07T09:00:00Z",
+            isDispatched: false,
+            isStale: false,
+          },
+        ],
+      },
+    ];
+
+    const bridge = new MultiHostBridge();
+    try {
+      const enriched = await enrichHubWorkspacesWithLastReplies(
+        {} as unknown as PaseoApi,
+        bridge,
+        workspaces,
+        async (_paseo, _bridge, input) => {
+          inspectedIds.push(input.agentId);
+          return {
+            hostId: "srv_remote",
+            hostLabel: "VM-8-247",
+            agentId: input.agentId,
+            recentMessages: [
+              { type: "user_message", text: "/model" },
+              {
+                type: "assistant_message",
+                text: `${fullReply.slice(0, 400)}\n… [truncated, 500 chars omitted]`,
+                tailText: fullReply.slice(-280),
+                truncated: true,
+              },
+            ],
+          } as unknown as Awaited<ReturnType<typeof import("../server/bot-manager").inspectWorkerAcrossHosts>>;
+        },
+      );
+
+      assert.deepEqual(inspectedIds, ["c1e526d4"]);
+      const sftTab = enriched[0]!.agents![1]!;
+      assert.equal(sftTab.observedMessages, 2);
+      assert.equal(sftTab.lastMessageRole, "assistant");
+      assert.ok(sftTab.lastMessagePreview?.includes("消融实验？"));
+      // Running tab untouched
+      assert.equal(enriched[0]!.agents![0]!.lastMessagePreview, undefined);
+    } finally {
+      bridge.dispose();
+    }
+
+    // System prompt enforces evidence-based cleanup audit
+    const sysPrompt = buildPersonalBotSystemPrompt(DEFAULT_PERSONAL_BOT_SETTINGS);
+    assert.match(sysPrompt, /Cleanup Audit Rule/);
+    assert.match(sysPrompt, /includeLastReply: true/);
+    assert.match(sysPrompt, /DO NOT recommend closing/);
   });
 });
