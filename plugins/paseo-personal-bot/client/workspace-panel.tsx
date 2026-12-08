@@ -8,7 +8,6 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Pressable, Text, View } from "react-native";
 import {
   getHubStateRpc,
-  type HubStatePayload,
   PERSONAL_BOT_HUB_SCREEN_ID,
 } from "../shared/contracts";
 import type { ParsedFileUrlTarget } from "../shared/markdown-parser";
@@ -38,7 +37,7 @@ export function PersonalBotStatusPanel({
   const getHubState = useRpc(getHubStateRpc);
   const { setTitle } = tab;
 
-  const [hub, setHub] = useState<HubStatePayload | null>(null);
+  const [hub, setHub] = useState<Awaited<ReturnType<typeof getHubState>> | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [filePreviewTarget, setFilePreviewTarget] = useState<FilePreviewRequest | null>(null);
 
@@ -143,7 +142,7 @@ export function PersonalBotStatusPanel({
     setFilePreviewTarget(target);
   }, []);
 
-  const activeBotAgentId = hub?.botAgentId ?? null;
+  const activeBotAgentId = hub?.bot?.agentId ?? null;
 
   return (
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>

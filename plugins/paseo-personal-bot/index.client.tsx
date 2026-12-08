@@ -56,7 +56,7 @@ export default function contribute(client: PluginClientContext) {
         id: PERSONAL_BOT_STATUS_PANEL_ID,
         title: msg("panelTitle"),
         icon: "Sparkles",
-        locations: ["explorer", "main"],
+        locations: ["explorer", "workspace"],
         minWidth: 340,
         Component: PersonalBotStatusPanel,
       }),
@@ -122,7 +122,7 @@ export default function contribute(client: PluginClientContext) {
       onSelect(ctx) {
         ctx.workspaceLayout.open(
           { panelId: PERSONAL_BOT_STATUS_PANEL_ID },
-          { placement: "explorer" },
+          { placement: { type: "explorer" } },
         );
       },
     }),

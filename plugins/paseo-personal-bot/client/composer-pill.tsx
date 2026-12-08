@@ -104,7 +104,7 @@ function PersonalBotPillSheet({
     try {
       workspaceLayout.open(
         { panelId: PERSONAL_BOT_STATUS_PANEL_ID },
-        { placement: layout.compact ? "current" : "explorer" },
+        { placement: layout.compact ? { type: "focused" } : { type: "explorer" } },
       );
     } catch {
       openScreen({ screenId: PERSONAL_BOT_HUB_SCREEN_ID });
@@ -341,29 +341,27 @@ export function PersonalBotComposerPill({
   const { t } = useTranslation(messages);
   const currentAgent = useAgent(agentId);
 
-  const attentionRefs = useAgents(
-    useMemo(
-      () => ({
-        where: (a) =>
-          !a.background &&
-          a.labels[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER &&
-          (a.attentionReason === "permission" || a.status === "error"),
-      }),
-      [],
-    ),
+  const attentionQuery = useMemo(
+    () => ({
+      where: (a: NonNullable<typeof currentAgent>) =>
+        !a.background &&
+        a.labels[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER &&
+        (a.attentionReason === "permission" || a.status === "error"),
+    }),
+    [],
+  );
+  const runningQuery = useMemo(
+    () => ({
+      where: (a: NonNullable<typeof currentAgent>) =>
+        !a.background &&
+        a.labels[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER &&
+        (a.status === "running" || a.status === "initializing"),
+    }),
+    [],
   );
 
-  const runningRefs = useAgents(
-    useMemo(
-      () => ({
-        where: (a) =>
-          !a.background &&
-          a.labels[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER &&
-          (a.status === "running" || a.status === "initializing"),
-      }),
-      [],
-    ),
-  );
+  const attentionRefs = useAgents(attentionQuery);
+  const runningRefs = useAgents(runningQuery);
 
   if (currentAgent?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER) {
     return null;
