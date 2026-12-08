@@ -886,9 +886,8 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
     <View
       testID="assistant-message"
       style={{
-        alignSelf: "flex-start",
-        width: compact ? undefined : "100%",
-        maxWidth: compact ? "94%" : "100%",
+        alignSelf: "stretch",
+        width: "100%",
         paddingVertical: 2,
         gap: 4,
       }}
@@ -897,6 +896,7 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
         style={
           compact
             ? {
+                width: "100%",
                 borderRadius: 20,
                 borderTopLeftRadius: 6,
                 borderWidth: 1,
@@ -904,8 +904,9 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
                 backgroundColor: theme.colors.surface1,
                 paddingHorizontal: 15,
                 paddingVertical: 13,
+                overflow: "hidden",
               }
-            : undefined
+            : { width: "100%" }
         }
       >
         <MarkdownView
