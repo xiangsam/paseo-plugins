@@ -2272,7 +2272,7 @@ export function BotChatView({
           justifyContent: "center",
           alignItems: "center",
           paddingHorizontal: compact ? 16 : 32,
-          paddingTop: compact ? 54 : 0,
+          paddingTop: compact ? 54 : 60,
           paddingBottom: keyboardOverlap > 0 ? keyboardOverlap + 12 : compact ? 20 : 40,
         }}
       >
@@ -2433,7 +2433,7 @@ export function BotChatView({
         style={{ flex: 1 }}
         contentContainerStyle={{
           paddingHorizontal: compact ? 14 : 28,
-          paddingTop: compact ? 54 : 18,
+          paddingTop: compact ? 54 : 60,
           paddingBottom: 24,
           alignItems: "center",
         }}
