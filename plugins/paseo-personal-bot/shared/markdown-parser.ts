@@ -559,3 +559,98 @@ export function resolveAgentMentionDisplay(
     tooltip: tooltipParts.join(" · "),
   };
 }
+
+/**
+ * Strips raw Markdown syntax and collapses paseo://agent/... links into concise @mentions
+ * so quoted reply previews (in the composer bar, sent prompt, and user message bubble)
+ * never leak raw `**`/`-`/backticks or slice URLs in half.
+ */
+export function formatReplyQuotePreview(rawMarkdown: string, maxUnits = 96): string {
+  let text = rawMarkdown.replace(/\r\n/g, "\n").trim();
+  if (!text) return "";
+
+  // Collapse fenced code blocks into a compact placeholder
+  text = text.replace(/```[\w.+-]*\n?[\s\S]*?```/g, " [code] ");
+
+  // Replace complete Markdown links [label](url)
+  text = text.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_m, rawLabel: string, url: string) => {
+    const label = rawLabel.trim();
+    const agentMatch = url.match(/^paseo:\/\/agent\/[^/]+\/([^/?#]+)/i);
+    if (agentMatch) {
+      const display = resolveAgentMentionDisplay({
+        agentId: agentMatch[1]!,
+        fallbackText: label,
+      });
+      return `@${display.label}`;
+    }
+    return label;
+  });
+
+  // Repair legacy truncated Markdown links at the end of older quotes (e.g. `[title](paseo://agent/srv_...`)
+  text = text.replace(/\[([^\]]+)\]\((?:paseo:\/\/agent\/[^\s)]*)?$/i, (_m, rawLabel: string) => {
+    const cleaned = rawLabel.trim();
+    return cleaned ? `@${truncateVisual(cleaned, 20)}` : "";
+  });
+  text = text.replace(/\[([^\]]+)\]\([^\s)]*$/i, (_m, rawLabel: string) => rawLabel.trim());
+
+  // Strip per-line Markdown prefixes (blockquote, headings, bullet/ordered lists)
+  const cleanedLines = text
+    .split("\n")
+    .map((line) =>
+      line
+        .trim()
+        .replace(/^(?:>\s*)+/, "")
+        .replace(/^#{1,6}\s+/, "")
+        .replace(/^(?:[-*+]|\d+\.)\s+/, "")
+        .trim(),
+    )
+    .filter(Boolean);
+
+  let flat = cleanedLines.join(" · ");
+
+  // Strip inline emphasis, strikethrough, and code backticks
+  flat = flat
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/__([^_]+)__/g, "$1")
+    .replace(/~~([^~]+)~~/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/(^|\s)\*([^*\s][^*]*?)\*(?=\s|$|[.,;:!?，。；：！？])/g, "$1$2")
+    .replace(/\*\*/g, "")
+    .replace(/`/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+
+  return truncateVisual(flat, maxUnits);
+}
+
+export interface ParsedQuotedUserMessage {
+  quote: string;
+  body: string;
+}
+
+/**
+ * Extracts a leading `> ...` quoted-reply prefix from a user message so the bubble
+ * can render it as a native inset quote block above the user's actual reply text.
+ */
+export function parseQuotedUserMessage(text: string): ParsedQuotedUserMessage | null {
+  if (!text) return null;
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  let quoteEnd = 0;
+  while (quoteEnd < lines.length && /^>\s?/.test(lines[quoteEnd]!)) {
+    quoteEnd++;
+  }
+  if (quoteEnd === 0) return null;
+
+  const rawQuote = lines
+    .slice(0, quoteEnd)
+    .map((l) => l.replace(/^>\s?/, "").trim())
+    .filter(Boolean)
+    .join(" ");
+  const body = lines.slice(quoteEnd).join("\n").trim();
+  if (!rawQuote || !body) return null;
+
+  return {
+    quote: formatReplyQuotePreview(rawQuote, 110),
+    body,
+  };
+}

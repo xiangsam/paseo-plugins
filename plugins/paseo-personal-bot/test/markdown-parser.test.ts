@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   fileUrlToDisplayPath,
+  formatReplyQuotePreview,
   parseFileUrlTarget,
   parseMarkdownBlocks,
   parseMarkdownInline,
   parsePaseoDeepLink,
+  parseQuotedUserMessage,
   parseSystemWakeBanner,
   resolveAgentMentionDisplay,
   shouldFoldSystemWakeIntoDispatch,
@@ -275,5 +277,33 @@ describe("Markdown parser & auto-report readability", () => {
       parseSystemWakeBanner("[Session Handed Off by User · Takeover] SFT Training"),
       { kind: "sync", summary: "SFT Training" },
     );
+  });
+
+  it("formats reply quotes cleanly without raw markdown or broken paseo:// URLs and parses legacy quoted user bubbles", () => {
+    const assistantMsg = [
+      "- **已接管（`VM-8-247-tencentos` / `hot_graphv3`）**：[帮我审查01a17b80-7ab9-72ce-a7f8-7e8c878d87d6这个pi session的任务。我希望能](paseo://agent/srv_U6vcWvLIk8pd/c645564f-17ec-4b96-accc-e277824eb7bd) 已只读核查 Venus `6670263`。",
+      "- **需要你拍板**：**Option A（推荐）** 授权立即启动 Step 1。",
+    ].join("\n");
+
+    const preview = formatReplyQuotePreview(assistantMsg, 96);
+    assert.ok(!preview.includes("**"), "bold markers must be stripped");
+    assert.ok(!preview.includes("`"), "backticks must be stripped");
+    assert.ok(!preview.includes("paseo://"), "raw paseo:// URL must never leak into quote preview");
+    assert.ok(preview.includes("@帮我审查"), "agent link should collapse into compact @mention");
+    assert.ok(preview.includes("已接管（VM-8-247-tencentos / hot_graphv3）"));
+
+    // Legacy already-sent bubble with a truncated URL mid-link should still render cleanly
+    const legacyBroken =
+      "> - **已接管（`VM-8-247-tencentos` / `hot_graphv3`）**：[帮我审查01a17b80-7ab9-72ce-a7f8-7e8c878d87d6这个pi session的任务。我希望能](paseo://agent/srv_U6vcWvLIk8p\n\n可以，按OptionA吧";
+    const parsed = parseQuotedUserMessage(legacyBroken);
+    assert.ok(parsed);
+    assert.equal(parsed.body, "可以，按OptionA吧");
+    assert.ok(!parsed.quote.includes("paseo://"), "truncated legacy URL should be repaired cleanly");
+    assert.ok(!parsed.quote.includes("**"));
+    assert.ok(!parsed.quote.includes("`"));
+    assert.ok(parsed.quote.includes("@帮我审查"));
+
+    // Normal user messages without a quote prefix return null
+    assert.equal(parseQuotedUserMessage("直接回复，没有引用"), null);
   });
 });

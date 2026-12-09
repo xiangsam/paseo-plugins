@@ -25,7 +25,9 @@ import {
   summarizeActivitySteps,
 } from "../shared/activity-summary";
 import {
+  formatReplyQuotePreview,
   type ParsedFileUrlTarget,
+  parseQuotedUserMessage,
   parseSystemWakeBanner,
   stripLeadingRouteEchoLine,
 } from "../shared/markdown-parser";
@@ -918,6 +920,9 @@ const UserMessageBlock = memo(function UserMessageBlock({
     );
   }
 
+  const quotedMessage = parseQuotedUserMessage(text);
+  const displayBody = quotedMessage ? quotedMessage.body : text;
+
   return (
     <View
       testID="user-message"
@@ -963,6 +968,42 @@ const UserMessageBlock = memo(function UserMessageBlock({
                 handleMeasuredHeight(e.nativeEvent?.layout?.height ?? 0);
               }}
             >
+              {quotedMessage ? (
+                <View
+                  style={{
+                    flexDirection: "row",
+                    alignItems: "flex-start",
+                    gap: 6,
+                    marginBottom: 8,
+                    paddingHorizontal: 9,
+                    paddingVertical: 5,
+                    borderRadius: 8,
+                    borderLeftWidth: 2.5,
+                    borderLeftColor: theme.colors.accent,
+                    backgroundColor: theme.colors.surface1,
+                    opacity: 0.9,
+                  }}
+                >
+                  <View style={{ paddingTop: 2 }}>
+                    <Icon name="CornerUpLeft" size={11} color={theme.colors.accent} />
+                  </View>
+                  <Text
+                    numberOfLines={2}
+                    style={[
+                      {
+                        flex: 1,
+                        minWidth: 0,
+                        color: theme.colors.foregroundMuted,
+                        fontSize: Math.max(11.5, typography.content - 2),
+                        lineHeight: Math.max(16, typography.contentLineHeight - 4),
+                      },
+                      typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
+                    ]}
+                  >
+                    {quotedMessage.quote}
+                  </Text>
+                </View>
+              ) : null}
               <Text
                 selectable
                 style={[
@@ -974,7 +1015,7 @@ const UserMessageBlock = memo(function UserMessageBlock({
                   typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
                 ]}
               >
-                {text}
+                {displayBody}
               </Text>
             </View>
             {overflows && !expanded ? (
@@ -1110,7 +1151,7 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
             onPress={() =>
               onReply({
                 role: "assistant",
-                preview: displayText.replace(/\s+/g, " ").trim().slice(0, 140),
+                preview: formatReplyQuotePreview(displayText, 96),
               })
             }
             hitSlop={4}
