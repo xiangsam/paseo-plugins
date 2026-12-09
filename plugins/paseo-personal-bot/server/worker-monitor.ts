@@ -23,9 +23,30 @@ const DEFAULT_TRACKED_WORKERS_PATH = path.join(
   "tracked-workers.json",
 );
 const TRACK_EXPIRE_MS = 12 * 3_600_000;
+const DIRECT_ACTIVITY_EXPIRE_MS = 24 * 3_600_000;
+const MAX_DIRECT_ACTIVITY_ENTRIES = 16;
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_STARTUP_GRACE_MS = 45_000;
 const DEFAULT_RECONNECT_DELAY_MS = 650;
+
+export function normalizePromptPrefix(text: string | null | undefined): string | null {
+  if (typeof text !== "string") return null;
+  const collapsed = text.replace(/\s+/g, " ").trim();
+  if (!collapsed) return null;
+  return collapsed.slice(0, 120);
+}
+
+export interface RecentDirectActivity {
+  hostId: string;
+  hostLabel: string;
+  workspaceId: string;
+  workspaceName: string;
+  agentId: string;
+  taskTitle: string;
+  provider?: string;
+  finishedAt: string;
+  summary?: string;
+}
 
 export interface TrackedRemoteWorker {
   hostId: string;
@@ -49,6 +70,10 @@ export interface TrackedRemoteWorker {
   baselineUpdatedAt?: string | null;
   /** Pre-prompt latest assistant message prefix captured before sending a follow-up prompt. */
   baselineAssistantText?: string | null;
+  /** Pre-prompt latest user message prefix (used to distinguish a newly typed direct user message). */
+  baselineUserText?: string | null;
+  /** Normalized prefix of the prompt sent by Personal Bot in this round (for mid-round user takeover detection). */
+  dispatchedPromptPrefix?: string | null;
   /** Round ID for which terminal card & notification were already emitted (allows safe wake retries). */
   terminalCardSentForRound?: string | null;
   /** Pending needs_input eventKey awaiting wake retry after transient send failure. */
@@ -68,6 +93,8 @@ export interface TrackRemoteWorkerInput {
   observedRunning?: boolean;
   baselineUpdatedAt?: string | null;
   baselineAssistantText?: string | null;
+  baselineUserText?: string | null;
+  dispatchedPrompt?: string | null;
 }
 
 export interface ObservedRemoteWorker {
@@ -117,6 +144,8 @@ function basenameLike(p: string): string {
  */
 export class RemoteWorkerMonitor {
   private tracked = new Map<string, TrackedRemoteWorker>();
+  private recentDirectActivity = new Map<string, { item: RecentDirectActivity; recordedAt: number }>();
+  private activeLocalBotTurns = new Map<string, { botAgentId: string; startedAt: number }>();
   private livePaseo: PaseoApi | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private ambientTimer: ReturnType<typeof setInterval> | null = null;
@@ -167,6 +196,86 @@ export class RemoteWorkerMonitor {
     return [...this.tracked.values()];
   }
 
+  /**
+   * Marks an in-flight turn on a local worker as initiated by Personal Bot (via
+   * personal_bot_dispatch or personal_bot_message_worker) so local lifecycle hooks
+   * distinguish Bot-owned rounds from later direct user chat in the same session.
+   */
+  markLocalBotTurn(agentId: string, botAgentId: string): void {
+    if (this.disposed || !agentId || !botAgentId) return;
+    this.pruneExpiredLocalTurns();
+    this.activeLocalBotTurns.set(agentId, { botAgentId, startedAt: this.nowFn() });
+  }
+
+  clearLocalBotTurn(agentId: string): void {
+    this.activeLocalBotTurns.delete(agentId);
+  }
+
+  isLocalBotTurnActive(agentId: string): boolean {
+    this.pruneExpiredLocalTurns();
+    return this.activeLocalBotTurns.has(agentId);
+  }
+
+  consumeLocalBotTurn(agentId: string): { botAgentId: string; startedAt: number } | null {
+    this.pruneExpiredLocalTurns();
+    const entry = this.activeLocalBotTurns.get(agentId) ?? null;
+    if (entry) this.activeLocalBotTurns.delete(agentId);
+    return entry;
+  }
+
+  private pruneExpiredLocalTurns(): void {
+    const now = this.nowFn();
+    for (const [id, entry] of this.activeLocalBotTurns.entries()) {
+      if (now - entry.startedAt > TRACK_EXPIRE_MS) {
+        this.activeLocalBotTurns.delete(id);
+      }
+    }
+  }
+
+  /**
+   * Silently records the latest completed turn of a user-driven direct session (deduped to
+   * 1 entry per session) so Personal Bot stays aware of fresh direct progress without waking
+   * the Commander LLM or polluting the chat timeline with stale next-step prompts.
+   */
+  recordDirectActivity(item: RecentDirectActivity): void {
+    if (this.disposed || !item.agentId) return;
+    const now = this.nowFn();
+    const key = `${item.hostId || "local"}:${item.agentId}`;
+    this.recentDirectActivity.set(key, {
+      item: {
+        ...item,
+        summary: item.summary ? item.summary.trim().slice(0, 220) : undefined,
+      },
+      recordedAt: now,
+    });
+    for (const [k, v] of this.recentDirectActivity.entries()) {
+      if (now - v.recordedAt > DIRECT_ACTIVITY_EXPIRE_MS) {
+        this.recentDirectActivity.delete(k);
+      }
+    }
+    if (this.recentDirectActivity.size > MAX_DIRECT_ACTIVITY_ENTRIES) {
+      const oldest = [...this.recentDirectActivity.entries()]
+        .sort((a, b) => a[1].recordedAt - b[1].recordedAt)
+        .slice(0, this.recentDirectActivity.size - MAX_DIRECT_ACTIVITY_ENTRIES);
+      for (const [k] of oldest) {
+        this.recentDirectActivity.delete(k);
+      }
+    }
+  }
+
+  listRecentDirectActivity(limit = 10): RecentDirectActivity[] {
+    const now = this.nowFn();
+    for (const [k, v] of this.recentDirectActivity.entries()) {
+      if (now - v.recordedAt > DIRECT_ACTIVITY_EXPIRE_MS) {
+        this.recentDirectActivity.delete(k);
+      }
+    }
+    return [...this.recentDirectActivity.values()]
+      .sort((a, b) => b.recordedAt - a.recordedAt)
+      .slice(0, Math.max(1, limit))
+      .map((v) => v.item);
+  }
+
   private ensureLoaded(): Promise<void> {
     if (this.loadPromise) return this.loadPromise;
     this.loadPromise = (async () => {
@@ -193,6 +302,7 @@ export class RemoteWorkerMonitor {
               taskTitle: entry.taskTitle || `Task ${entry.agentId.slice(0, 7)}`,
               riskLevel: entry.riskLevel ?? "medium",
               provider: entry.provider || "",
+              source: entry.source === "external" ? "external" : "dispatched",
               lastStatus: entry.lastStatus || "running",
               lastPermissionCount: entry.lastPermissionCount ?? 0,
               startedAt: entry.startedAt || now,
@@ -202,6 +312,8 @@ export class RemoteWorkerMonitor {
                 typeof entry.observedRunning === "boolean" ? entry.observedRunning : true,
               baselineUpdatedAt: entry.baselineUpdatedAt ?? null,
               baselineAssistantText: entry.baselineAssistantText ?? null,
+              baselineUserText: entry.baselineUserText ?? null,
+              dispatchedPromptPrefix: entry.dispatchedPromptPrefix ?? null,
               terminalCardSentForRound: entry.terminalCardSentForRound ?? null,
               pendingNeedsInputWakeKey: entry.pendingNeedsInputWakeKey ?? null,
             });
@@ -333,6 +445,7 @@ export class RemoteWorkerMonitor {
       taskTitle: worker.taskTitle || prev?.taskTitle || `Task ${worker.agentId.slice(0, 7)}`,
       riskLevel: worker.riskLevel ?? prev?.riskLevel ?? "medium",
       provider: worker.provider || prev?.provider || "",
+      source: "dispatched",
       lastStatus: "running",
       lastPermissionCount: 0,
       startedAt: now,
@@ -342,6 +455,8 @@ export class RemoteWorkerMonitor {
       baselineAssistantText: worker.baselineAssistantText
         ? worker.baselineAssistantText.slice(0, 400)
         : null,
+      baselineUserText: normalizePromptPrefix(worker.baselineUserText),
+      dispatchedPromptPrefix: normalizePromptPrefix(worker.dispatchedPrompt),
       terminalCardSentForRound: null,
       pendingNeedsInputWakeKey: null,
     });
@@ -512,6 +627,26 @@ export class RemoteWorkerMonitor {
 
         const lastMessageType =
           recentMessages.length > 0 ? recentMessages[recentMessages.length - 1]?.type : undefined;
+        const latestUser = [...recentMessages]
+          .reverse()
+          .find(
+            (m) => m.type === "user_message" && typeof m.text === "string" && m.text.trim(),
+          )
+          ?.text?.trim();
+        const latestUserPrefix = normalizePromptPrefix(latestUser);
+        // Mid-round user takeover detection: if the user directly typed a new prompt inside a
+        // Bot-dispatched worker (different from both Bot's dispatched prompt and pre-prompt user
+        // text), gracefully yield ownership to the user so Bot stops interrupting with stale reports.
+        if (
+          entry.source !== "external" &&
+          entry.dispatchedPromptPrefix &&
+          latestUserPrefix &&
+          latestUserPrefix !== entry.dispatchedPromptPrefix &&
+          (!entry.baselineUserText || latestUserPrefix !== entry.baselineUserText)
+        ) {
+          entry.source = "external";
+          mutated = true;
+        }
         const latestAssistant = [...recentMessages]
           .reverse()
           .find(
@@ -591,6 +726,8 @@ export class RemoteWorkerMonitor {
 
         const eventKey = `${entry.roundId}:${remoteUpdatedAt ?? nextStatus}:${pendingPermissions}`;
 
+        const isExternal = entry.source === "external";
+
         if (nextStatus === "needs_input") {
           const statusChanged = nextStatus !== entry.lastStatus;
           const permChanged = pendingPermissions !== entry.lastPermissionCount;
@@ -602,6 +739,12 @@ export class RemoteWorkerMonitor {
             entry.lastStatus = nextStatus;
             entry.lastPermissionCount = pendingPermissions;
             mutated = true;
+
+            // User-driven direct sessions already surface Paseo's native approval prompt right in
+            // the session tab; stay quiet in Personal Bot to avoid interrupting live back-and-forth.
+            if (isExternal) {
+              continue;
+            }
 
             if (settings.autoReportWorkers) {
               await this.appendCardFn(this.livePaseo, entry.botAgentId, {
@@ -631,6 +774,10 @@ export class RemoteWorkerMonitor {
             }
           }
 
+          if (isExternal) {
+            continue;
+          }
+
           if (settings.autoWakeCommander) {
             const wakeResult = await this.waker.wake(this.livePaseo, settings, {
               botAgentId: entry.botAgentId,
@@ -658,6 +805,30 @@ export class RemoteWorkerMonitor {
         }
 
         // Terminal status: "completed" | "failed"
+        // For user-driven direct sessions (external / user-resumed), stay completely silent on
+        // clean completions (no DispatchCard, no Commander LLM wake, no stale "next step" noise,
+        // and preserve Paseo's native unread dot) while recording a compact deduped freshness note.
+        // Unexpected failures still surface to Personal Bot for autonomous triage.
+        if (isExternal && nextStatus === "completed") {
+          this.recordDirectActivity({
+            hostId: entry.hostId,
+            hostLabel: entry.hostLabel,
+            workspaceId: entry.workspaceId,
+            workspaceName: entry.workspaceName,
+            agentId: entry.agentId,
+            taskTitle: entry.taskTitle,
+            provider: entry.provider || undefined,
+            finishedAt: remoteUpdatedAt ?? new Date(now).toISOString(),
+            summary,
+          });
+          const latestEntry = this.tracked.get(key);
+          if (latestEntry && latestEntry.roundId === entry.roundId) {
+            this.tracked.delete(key);
+            mutated = true;
+          }
+          continue;
+        }
+
         const alreadyEmittedCard = entry.terminalCardSentForRound === entry.roundId;
         const statusChanged = nextStatus !== entry.lastStatus;
         if (!statusChanged && !alreadyEmittedCard) continue;
@@ -728,9 +899,9 @@ export class RemoteWorkerMonitor {
         }
 
         // Clear the worker's unread/attention dot once Personal Bot has ingested a clean
-        // completion so the user doesn't get duplicate red dots across workspaces.
-        // Keep attention intact on failures or permission waits that still need direct action.
-        if (nextStatus === "completed" && this.clearAttentionFn) {
+        // Bot-dispatched completion so the user doesn't get duplicate red dots across workspaces.
+        // Keep attention intact on failures, permission waits, or user-driven direct sessions.
+        if (nextStatus === "completed" && !isExternal && this.clearAttentionFn) {
           void this.clearAttentionFn({
             hostId: entry.hostId,
             hostLabel: entry.hostLabel,
@@ -778,6 +949,8 @@ export class RemoteWorkerMonitor {
       this.reconnectTimer = null;
     }
     this.tracked.clear();
+    this.recentDirectActivity.clear();
+    this.activeLocalBotTurns.clear();
     this.livePaseo = null;
   }
 }

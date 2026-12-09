@@ -1166,4 +1166,350 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("stays silent on completed/needs_input user-driven external sessions, records deduped direct activity, preserves unread dots, and alerts only on failure", async () => {
+    const { dir, file } = await makeTempStoragePath("external-quiet");
+    let nowMs = Date.parse("2026-12-09T03:10:00Z");
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const notices: Array<{ title: string; body: string }> = [];
+    const cards: Array<Record<string, unknown>> = [];
+    const clearedAgents: string[] = [];
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const paseo = makeMockPaseo({ sentPrompts });
+    const bridge = new MultiHostBridge();
+    const remoteHostId = "srv_U6vcWvLIk8pd";
+
+    bridge.updateAppHosts([
+      { serverId: remoteHostId, label: "VM-8-247-tencentos", status: "online" },
+    ]);
+
+    const states = new Map<string, MockRemoteWorkerState>([
+      [
+        "direct-chat",
+        {
+          agentId: "direct-chat",
+          workspaceId: "wks_easygraph",
+          cwd: "/cfs/hot_graphv3",
+          provider: "pi",
+          model: "opus-5.5",
+          title: "接续pi session",
+          labels: {},
+          archivedAt: null,
+          status: "running",
+          requiresAttention: true,
+          attentionReason: "permission",
+          pendingPermissions: 1,
+          updatedAt: "2026-12-09T03:10:05Z",
+          recentMessages: [
+            { type: "user_message", text: "跑一下 verify_hot_graph_cycle.py" },
+          ],
+        },
+      ],
+      [
+        "direct-crash",
+        {
+          agentId: "direct-crash",
+          workspaceId: "wks_train",
+          cwd: "/cfs/event_relation",
+          provider: "claude",
+          model: "sonnet-4",
+          title: "SFT Training",
+          labels: {},
+          archivedAt: null,
+          status: "error",
+          requiresAttention: true,
+          attentionReason: "error",
+          pendingPermissions: 0,
+          updatedAt: "2026-12-09T03:10:10Z",
+          recentMessages: [
+            { type: "assistant_message", text: "CUDA OOM on rank 0." },
+          ],
+        },
+      ],
+    ]);
+
+    const bridgeAc = attachBridgeHandler(bridge, (cmd) => {
+      const s = states.get(String(cmd.payload.agentId));
+      return s ? { ...s, recentMessages: [...s.recentMessages] } : null;
+    });
+
+    const waker = new CommanderWaker({ now: () => nowMs });
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications(notices),
+      waker,
+      {
+        storagePath: file,
+        pollIntervalMs: 60_000,
+        now: () => nowMs,
+        appendCard: async (_p, _b, c) => {
+          cards.push(c as unknown as Record<string, unknown>);
+        },
+        clearAttention: async ({ agentId }) => {
+          clearedAgents.push(agentId);
+          return true;
+        },
+      },
+    );
+
+    try {
+      monitor.attachPaseo(paseo);
+      monitor.adoptRunningWorkers([
+        {
+          hostId: remoteHostId,
+          hostLabel: "VM-8-247-tencentos",
+          workspaceId: "wks_easygraph",
+          workspaceName: "master流程接入easygraph",
+          agentId: "direct-chat",
+          botAgentId: "bot-main",
+          taskTitle: "接续pi session",
+          provider: "pi/opus-5.5",
+          status: "running",
+          source: "external",
+        },
+      ]);
+
+      // 1) needs_input on external session must NOT interrupt Personal Bot
+      await monitor.pollNow();
+      assert.equal(cards.length, 0);
+      assert.equal(sentPrompts.length, 0);
+      assert.equal(notices.length, 0);
+
+      // 2) Turn 1 completes -> still 0 cards, 0 wakes, 0 attention clears, but recorded in direct activity
+      nowMs += 20_000;
+      const direct = states.get("direct-chat")!;
+      direct.status = "idle";
+      direct.requiresAttention = true;
+      direct.attentionReason = "finished";
+      direct.pendingPermissions = 0;
+      direct.updatedAt = "2026-12-09T03:10:25Z";
+      direct.recentMessages.push({
+        type: "assistant_message",
+        text: "只读抽检遇到灰度拒连。",
+      });
+
+      await monitor.pollNow();
+      assert.equal(cards.length, 0, "external completion must not emit DispatchCard");
+      assert.equal(sentPrompts.length, 0, "external completion must not wake commander");
+      assert.equal(clearedAgents.length, 0, "external completion must preserve native unread dot");
+      assert.equal(monitor.listTracked().length, 0);
+      assert.equal(monitor.listRecentDirectActivity().length, 1);
+      assert.match(monitor.listRecentDirectActivity()[0]!.summary ?? "", /灰度拒连/);
+
+      // 3) Turn 2 in the same direct session completes -> overwrites (dedupes) direct activity to 1 entry
+      nowMs += 30_000;
+      monitor.adoptRunningWorkers([
+        {
+          hostId: remoteHostId,
+          hostLabel: "VM-8-247-tencentos",
+          workspaceId: "wks_easygraph",
+          workspaceName: "master流程接入easygraph",
+          agentId: "direct-chat",
+          botAgentId: "bot-main",
+          taskTitle: "接续pi session",
+          provider: "pi/opus-5.5",
+          status: "running",
+          source: "external",
+        },
+      ]);
+      direct.updatedAt = "2026-12-09T03:10:55Z";
+      direct.recentMessages.push(
+        { type: "user_message", text: "重跑抽检" },
+        { type: "assistant_message", text: "重跑抽检全部通过！" },
+      );
+
+      await monitor.pollNow();
+      assert.equal(cards.length, 0);
+      assert.equal(sentPrompts.length, 0);
+      assert.equal(monitor.listRecentDirectActivity().length, 1, "direct activity must dedupe per session");
+      assert.match(monitor.listRecentDirectActivity()[0]!.summary ?? "", /全部通过/);
+
+      // 4) Unexpected failure on an external session DOES alert Personal Bot
+      nowMs += 10_000;
+      monitor.adoptRunningWorkers([
+        {
+          hostId: remoteHostId,
+          hostLabel: "VM-8-247-tencentos",
+          workspaceId: "wks_train",
+          workspaceName: "sft",
+          agentId: "direct-crash",
+          botAgentId: "bot-main",
+          taskTitle: "SFT Training",
+          provider: "claude/sonnet-4",
+          status: "running",
+          source: "external",
+        },
+      ]);
+      await monitor.pollNow();
+      assert.equal(cards.length, 1);
+      assert.equal(sentPrompts.length, 1);
+      assert.match(sentPrompts[0]!.prompt, /CUDA OOM/);
+      assert.equal(clearedAgents.length, 0);
+    } finally {
+      bridgeAc.abort();
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("detects mid-round direct user takeover in a Bot-dispatched worker and suppresses stale auto-report", async () => {
+    const { dir, file } = await makeTempStoragePath("takeover");
+    let nowMs = Date.parse("2026-12-09T03:20:00Z");
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const notices: Array<{ title: string; body: string }> = [];
+    const cards: Array<Record<string, unknown>> = [];
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const paseo = makeMockPaseo({ sentPrompts });
+    const bridge = new MultiHostBridge();
+    const remoteHostId = "srv_U6vcWvLIk8pd";
+
+    bridge.updateAppHosts([
+      { serverId: remoteHostId, label: "VM-8-247-tencentos", status: "online" },
+    ]);
+
+    const workerState: MockRemoteWorkerState = {
+      agentId: "worker-takeover",
+      workspaceId: "wks_takeover",
+      cwd: "/cfs/hot_graphv3",
+      provider: "pi",
+      model: "opus-5.5",
+      title: "Takeover Test",
+      labels: {},
+      archivedAt: null,
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+      pendingPermissions: 0,
+      updatedAt: "2026-12-09T03:20:30Z",
+      recentMessages: [
+        { type: "user_message", text: "Bot sent initial check prompt" },
+        { type: "assistant_message", text: "Initial check done." },
+        // User jumped into the session directly and drove the next turn themselves
+        { type: "user_message", text: "我直接在这里改一下脚本再跑一遍" },
+        { type: "assistant_message", text: "已按你的直接指令改完并跑通。" },
+      ],
+    };
+
+    const bridgeAc = attachBridgeHandler(bridge, () => ({
+      ...workerState,
+      recentMessages: [...workerState.recentMessages],
+    }));
+
+    const waker = new CommanderWaker({ now: () => nowMs });
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications(notices),
+      waker,
+      {
+        storagePath: file,
+        pollIntervalMs: 60_000,
+        now: () => nowMs,
+        appendCard: async (_p, _b, c) => {
+          cards.push(c as unknown as Record<string, unknown>);
+        },
+      },
+    );
+
+    try {
+      monitor.attachPaseo(paseo);
+      monitor.track({
+        hostId: remoteHostId,
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: "wks_takeover",
+        workspaceName: "hot_graphv3",
+        agentId: "worker-takeover",
+        botAgentId: "bot-main",
+        taskTitle: "Takeover Test",
+        provider: "pi/opus-5.5",
+        observedRunning: true,
+        baselineUserText: "Previous old prompt",
+        dispatchedPrompt: "Bot sent initial check prompt",
+      });
+
+      await monitor.pollNow();
+      assert.equal(cards.length, 0, "user takeover must suppress stale DispatchCard");
+      assert.equal(sentPrompts.length, 0, "user takeover must suppress stale commander wake");
+      assert.equal(monitor.listTracked().length, 0);
+      assert.equal(monitor.listRecentDirectActivity().length, 1);
+      assert.match(monitor.listRecentDirectActivity()[0]!.summary ?? "", /已按你的直接指令改完/);
+    } finally {
+      bridgeAc.abort();
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("tracks local Bot-initiated turns per-round and preserves external source across restart", async () => {
+    const { dir, file } = await makeTempStoragePath("local-turn-and-persist");
+    const nowMs = Date.parse("2026-12-09T03:30:00Z");
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const bridge1 = new MultiHostBridge();
+    const waker1 = new CommanderWaker({ now: () => nowMs });
+    const monitor1 = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge1,
+      makeMockNotifications([]),
+      waker1,
+      { storagePath: file, pollIntervalMs: 60_000, now: () => nowMs },
+    );
+
+    try {
+      // Local turn tracking: Bot round 1 is active and consumed once; user round 2 is NOT marked
+      monitor1.markLocalBotTurn("local-worker-1", "bot-main");
+      assert.equal(monitor1.isLocalBotTurnActive("local-worker-1"), true);
+      const consumed = monitor1.consumeLocalBotTurn("local-worker-1");
+      assert.equal(consumed?.botAgentId, "bot-main");
+      assert.equal(monitor1.isLocalBotTurnActive("local-worker-1"), false);
+      assert.equal(monitor1.consumeLocalBotTurn("local-worker-1"), null);
+
+      // Persist an external adopted worker and reload into monitor2 -> source must stay "external"
+      monitor1.adoptRunningWorkers([
+        {
+          hostId: "srv_remote",
+          hostLabel: "remote",
+          workspaceId: "wks_ext",
+          workspaceName: "ext",
+          agentId: "ext-agent-1",
+          botAgentId: "bot-main",
+          taskTitle: "User Direct Session",
+          provider: "pi/opus-5.5",
+          status: "running",
+          source: "external",
+        },
+      ]);
+      await monitor1.flush();
+    } finally {
+      monitor1.dispose();
+      waker1.dispose();
+      bridge1.dispose();
+    }
+
+    const bridge2 = new MultiHostBridge();
+    const waker2 = new CommanderWaker({ now: () => nowMs });
+    const monitor2 = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge2,
+      makeMockNotifications([]),
+      waker2,
+      { storagePath: file, pollIntervalMs: 60_000, now: () => nowMs },
+    );
+
+    try {
+      await monitor2.flush();
+      const restored = monitor2.listTracked();
+      assert.equal(restored.length, 1);
+      assert.equal(restored[0]!.source, "external");
+    } finally {
+      monitor2.dispose();
+      waker2.dispose();
+      bridge2.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -20,13 +20,14 @@ import {
   writeMemory,
   writeProjects,
 } from "./memory-store";
-import type { RemoteWorkerMonitor } from "./worker-monitor";
+import type { RecentDirectActivity, RemoteWorkerMonitor } from "./worker-monitor";
 
 export function buildPersonalBotSystemPrompt(
   settings: PersonalBotSettings,
   memoryContent?: string,
   handoffContext?: string,
   projectsContent?: string,
+  recentDirectActivity?: readonly RecentDirectActivity[],
 ): string {
   const base = [
     `You are "${settings.botName || "Personal Bot"}", the user's single persistent personal engineering Chief of Staff & commander across ALL connected Paseo hosts.`,
@@ -57,6 +58,9 @@ export function buildPersonalBotSystemPrompt(
     "6. Chief-of-Staff Anti-Overload Communication (default Elevator Brief + Single-Turn Autonomous Closure):",
     "   - Default to concise Elevator Briefs (<= 5–8 lines for status updates, dispatches, and worker reports): (a) 1-line bottom-line conclusion naming host + workspace with clickable `[worker](paseo://agent/<hostId>/<agentId>)` or `[file](file:///...)` links, (b) only non-obvious delta/risk if any, (c) explicit Needs your call? line — either no action needed or 2 concrete choices Option A (Recommended) / Option B. Keep detailed logs/tables in files or expand only when asked.",
     "   - Single-Turn Autonomous Closure: when a worker hits a failure, cost spike, test regression, or ambiguous result, take ONE extra autonomous investigative step BEFORE interrupting the user (inspect logs/worker output via `personal_bot_inspect_worker`) so you bring root cause + concrete options A/B (with a clear recommendation) in ONE turn instead of bouncing symptoms back and forth for 4 turns.",
+    "7. Direct User-Session Respect & Anti-Context-Drift (CRITICAL):",
+    "   - The user frequently chats directly inside individual worker/CLI sessions. By design, Personal Bot stays QUIET on normal direct user turns so it never floods this thread with stale 'next step' prompts.",
+    "   - NEVER trust older replies in this thread or an older PROJECTS.md snapshot blindly when the user asks for status, next steps, or follow-up dispatches on an active track: ALWAYS check live state first via `personal_bot_overview` (pay attention to `recentDirectActivity` and workspace `updatedAt`) and/or `personal_bot_inspect_worker` on the relevant session, then silently sync any verified direct progress into `PROJECTS.md`.",
   ];
   const senseGuard = settings.senseGuard ?? "balanced";
   if (senseGuard !== "off") {
@@ -86,6 +90,17 @@ export function buildPersonalBotSystemPrompt(
       "--- Living Project & Track Map (PROJECTS.md) ---",
       projectsContent.trim(),
       "--- End of Projects ---",
+    );
+  }
+  if (recentDirectActivity && recentDirectActivity.length > 0) {
+    base.push(
+      "",
+      "--- Recent Direct Session Activity (user chatted directly; verify live via personal_bot_inspect_worker before assuming prior status) ---",
+      ...recentDirectActivity.map(
+        (a) =>
+          `- [${a.finishedAt}] ${a.hostLabel} / ${a.workspaceName} · ${a.taskTitle} (agentId: ${a.agentId})${a.summary ? `: ${a.summary.replace(/\s+/g, " ").slice(0, 160)}` : ""}`,
+      ),
+      "--- End of Recent Direct Session Activity ---",
     );
   }
   if (memoryContent?.trim()) {
@@ -138,12 +153,13 @@ export function createPersonalBotTools(
         workerMonitor?.adoptRunningWorkers(
           hub.dispatchedWorkers
             .filter((w) => !selfHostIds.has(w.hostId))
-            .map((w) => ({ ...w, botAgentId })),
+            .map((w) => ({ ...w, botAgentId, source: "external" as const })),
         );
       }
       const workspaces = input.includeLastReply
         ? await enrichHubWorkspacesWithLastReplies(paseo, bridge, hub.workspaces)
         : hub.workspaces;
+      const recentDirectActivity = workerMonitor?.listRecentDirectActivity(10) ?? [];
       return {
         text: JSON.stringify(
           {
@@ -152,6 +168,7 @@ export function createPersonalBotTools(
             projects: hub.projects,
             workspaces,
             dispatchedWorkers: hub.dispatchedWorkers,
+            ...(recentDirectActivity.length > 0 ? { recentDirectActivity } : {}),
           },
           null,
           2,
@@ -255,6 +272,9 @@ export function createPersonalBotTools(
         providerOverride: input.provider,
         modeIdOverride: input.modeId,
         onRemoteDispatched: (w) => workerMonitor?.track(w),
+        onLocalDispatched: ({ agentId: workerId, botAgentId }) =>
+          workerMonitor?.markLocalBotTurn(workerId, botAgentId),
+        onLocalDispatchFailed: (workerId) => workerMonitor?.clearLocalBotTurn(workerId),
       });
       return {
         text: JSON.stringify(
@@ -348,6 +368,9 @@ export function createPersonalBotTools(
         prompt,
         botAgentId: agent.id,
         onRemoteMessaged: (w) => workerMonitor?.track(w),
+        onLocalMessaged: ({ agentId: workerId, botAgentId }) =>
+          workerMonitor?.markLocalBotTurn(workerId, botAgentId),
+        onLocalMessageFailed: (workerId) => workerMonitor?.clearLocalBotTurn(workerId),
       });
       if (!res.ok) {
         return { isError: true, text: res.error ?? "Failed to message worker agent." };

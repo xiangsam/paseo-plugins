@@ -107,6 +107,7 @@ export default function contribute(server: PluginServerContext) {
         memory?.content,
         handoffContext,
         projects?.content,
+        workerMonitor.listRecentDirectActivity(8),
       );
       return {
         ...request,
@@ -135,15 +136,9 @@ export default function contribute(server: PluginServerContext) {
         return;
       }
       const dispatchedBy = snapshot?.labels?.[BOT_DISPATCHED_BY_LABEL];
-      const isExternalSession = !dispatchedBy;
-      // For local sessions the user is actively chatting in directly, only interrupt Personal Bot
-      // on failures (to avoid spamming on live back-and-forth chats); Bot-dispatched workers always report.
-      if (isExternalSession && outcome.kind !== "failed") {
-        return;
-      }
-      const botAgentId =
-        dispatchedBy || (await listCommanderAgents(paseo).catch(() => []))[0]?.id;
-      if (!botAgentId || botAgentId === agent.id) return;
+      const localBotTurn = workerMonitor.consumeLocalBotTurn(agent.id);
+      const isBotInitiatedTurn = Boolean(localBotTurn);
+      const isExternalSession = !isBotInitiatedTurn;
 
       const dir = await paseo.hosts.list().catch(() => null);
       const hostId = dir?.self.serverId;
@@ -155,6 +150,52 @@ export default function contribute(server: PluginServerContext) {
         `Task ${agent.id.slice(0, 7)}`;
       const workspaceId = agent.workspaceId ?? "";
       const workspaceName = path.basename(agent.cwd) || workspaceId;
+
+      // For local sessions the user is actively chatting in directly (including previously
+      // Bot-dispatched sessions that the user later resumed in their own tab), stay silent on
+      // normal completions (recording only a compact freshness note) and interrupt Personal Bot
+      // only on unexpected failures.
+      if (isExternalSession && outcome.kind !== "failed") {
+        if (outcome.kind === "completed") {
+          const tail = await paseo.agents
+            .ref(agent.id)
+            .timeline.refetch({ direction: "tail", limit: 4 })
+            .catch(() => null);
+          const lastMsg = [...(tail?.entries ?? [])]
+            .reverse()
+            .find(
+              (e) =>
+                e.item.type === "assistant_message" &&
+                "text" in e.item &&
+                typeof e.item.text === "string" &&
+                e.item.text.trim(),
+            );
+          const latestReply =
+            lastMsg && "text" in lastMsg.item && typeof lastMsg.item.text === "string"
+              ? lastMsg.item.text.trim().slice(0, 220)
+              : undefined;
+          workerMonitor.recordDirectActivity({
+            hostId: hostId ?? "local",
+            hostLabel: hostLabel ?? "local",
+            workspaceId,
+            workspaceName,
+            agentId: agent.id,
+            taskTitle,
+            provider: snapshot?.model
+              ? `${snapshot.provider}/${snapshot.model}`
+              : agent.provider,
+            finishedAt: snapshot?.updatedAt ?? new Date().toISOString(),
+            summary: latestReply,
+          });
+        }
+        return;
+      }
+
+      const botAgentId =
+        localBotTurn?.botAgentId ||
+        dispatchedBy ||
+        (await listCommanderAgents(paseo).catch(() => []))[0]?.id;
+      if (!botAgentId || botAgentId === agent.id) return;
 
       const status: DispatchCardStatus =
         outcome.kind === "failed"
@@ -288,7 +329,12 @@ export default function contribute(server: PluginServerContext) {
         return;
       }
       const dispatchedBy = snapshot?.labels?.[BOT_DISPATCHED_BY_LABEL];
-      const isExternalSession = !dispatchedBy;
+      // Only interrupt Personal Bot for permission prompts on turns initiated by Personal Bot;
+      // when the user is chatting directly in a local tab, Paseo already shows the approval UI.
+      if (!workerMonitor.isLocalBotTurnActive(agent.id)) {
+        return;
+      }
+      const isExternalSession = false;
       const botAgentId =
         dispatchedBy || (await listCommanderAgents(paseo).catch(() => []))[0]?.id;
       if (!botAgentId || botAgentId === agent.id) return;
@@ -378,7 +424,7 @@ export default function contribute(server: PluginServerContext) {
       workerMonitor.adoptRunningWorkers(
         hub.dispatchedWorkers
           .filter((w) => !selfHostIds.has(w.hostId))
-          .map((w) => ({ ...w, botAgentId: hub.bot!.agentId })),
+          .map((w) => ({ ...w, botAgentId: hub.bot!.agentId, source: "external" as const })),
       );
     }
     return hub;

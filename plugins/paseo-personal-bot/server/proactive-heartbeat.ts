@@ -162,7 +162,7 @@ export function buildProactiveHeartbeatPrompt(input: {
   lines.push(
     "",
     "Instructions (follow Tiered Autonomy strictly — ZERO nagging, ZERO unauthorized side effects):",
-    "1. Autonomous Read-Only Actions (DO IT NOW without asking): for any error session above or any item that only needs read-only verification (checking Bore/GPU job status, reading logs, checking issue/ticket updates, inspecting worker output via personal_bot_inspect_worker), investigate autonomously right now and update PROJECTS.md with the verified facts.",
+    "1. Autonomous Read-Only Actions (DO IT NOW without asking): for any error session above or any item that only needs read-only verification (checking Bore/GPU job status, reading logs, checking issue/ticket updates, inspecting worker output via personal_bot_inspect_worker), investigate autonomously right now and update PROJECTS.md with the verified facts. Always inspect the relevant live session(s) first — the user may have already resolved the item directly inside that session.",
     "2. High-Impact / Side-Effect Decisions (NEVER execute unilaterally): for production rollouts, full scaling, batch restarts, code pushes, or external messages, verify preconditions read-only if helpful, then present a crisp Elevator Brief (<= 6–8 lines in the user's language) with concrete Option A (Recommended) / Option B so the user can approve in one short reply.",
     "3. If everything turns out to be already resolved or needs zero user action after your read-only check, update PROJECTS.md silently and leave just a 1–2 line note.",
   );

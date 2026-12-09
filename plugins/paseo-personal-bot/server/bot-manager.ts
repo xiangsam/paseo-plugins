@@ -728,6 +728,8 @@ async function dispatchDirectOnApi(input: {
   branchName?: string;
   providerOverride?: string;
   modeIdOverride?: string;
+  onBeforeSend?: (agentId: string) => void;
+  onSendFailed?: (agentId: string) => void;
 }): Promise<{
   workspaceId: string;
   workspaceName: string;
@@ -754,6 +756,8 @@ async function dispatchDirectOnApi(input: {
     branchName,
     providerOverride,
     modeIdOverride,
+    onBeforeSend,
+    onSendFailed,
   } = input;
 
   let workspace: Awaited<ReturnType<PaseoApi["workspaces"]["open"]>>;
@@ -876,7 +880,13 @@ async function dispatchDirectOnApi(input: {
     },
   });
 
-  await worker.send(frameWorkerPrompt(prompt, settings, riskLevel, verificationCriteria));
+  onBeforeSend?.(worker.id);
+  try {
+    await worker.send(frameWorkerPrompt(prompt, settings, riskLevel, verificationCriteria));
+  } catch (error) {
+    onSendFailed?.(worker.id);
+    throw error;
+  }
 
   return {
     workspaceId: workspace.id,
@@ -918,7 +928,10 @@ export async function dispatchWorkerAcrossHosts(input: {
     taskTitle: string;
     riskLevel: TaskRiskLevel;
     provider: string;
+    dispatchedPrompt?: string;
   }) => void;
+  onLocalDispatched?: (worker: { agentId: string; botAgentId: string }) => void;
+  onLocalDispatchFailed?: (agentId: string) => void;
 }): Promise<{
   hostId: string;
   hostLabel: string;
@@ -1000,6 +1013,8 @@ export async function dispatchWorkerAcrossHosts(input: {
     modeId?: string;
   };
 
+  const framedPrompt = frameWorkerPrompt(prompt, settings, riskLevel, verificationCriteria);
+
   if (targetHost.transport === "self") {
     result = await dispatchDirectOnApi({
       api: paseo,
@@ -1017,6 +1032,8 @@ export async function dispatchWorkerAcrossHosts(input: {
       branchName,
       providerOverride,
       modeIdOverride,
+      onBeforeSend: (agentId) => input.onLocalDispatched?.({ agentId, botAgentId }),
+      onSendFailed: (agentId) => input.onLocalDispatchFailed?.(agentId),
     });
   } else if (targetHost.transport === "daemon") {
     const remoteApi = await paseo.hosts.client(targetHost.serverId);
@@ -1043,7 +1060,7 @@ export async function dispatchWorkerAcrossHosts(input: {
       ...(workspaceId?.trim() ? { workspaceId: workspaceId.trim() } : {}),
       ...(projectPathOrId?.trim() ? { projectPathOrId: projectPathOrId.trim() } : {}),
       taskTitle,
-      prompt: frameWorkerPrompt(prompt, settings, riskLevel, verificationCriteria),
+      prompt: framedPrompt,
       riskLevel,
       ...(isolation ? { isolation } : {}),
       ...(worktreeAction ? { worktreeAction } : {}),
@@ -1077,6 +1094,7 @@ export async function dispatchWorkerAcrossHosts(input: {
       taskTitle,
       riskLevel,
       provider: result.provider,
+      dispatchedPrompt: framedPrompt,
     });
   }
 
@@ -1568,6 +1586,11 @@ export async function discoverRunningRemoteWorkers(
   const seen = new Set<string>();
   for (const item of collected) {
     if (!item) continue;
+    // Any currently active Bot-initiated round is already explicitly tracked & persisted by
+    // RemoteWorkerMonitor.track() with source="dispatched". Ambiently discovered running
+    // sessions (including previously Bot-dispatched workers that the user later resumed
+    // directly in their own tab) are therefore classified as source="external" so Personal Bot
+    // stays quiet during direct back-and-forth chats and only interrupts on unexpected failures.
     for (const w of item.dispatchedWorkers) {
       if (w.status !== "running" && w.status !== "needs_input") continue;
       const key = `${w.hostId}:${w.agentId}`;
@@ -1583,12 +1606,9 @@ export async function discoverRunningRemoteWorkers(
         taskTitle: sanitizeWorkerDisplayTitle(w.taskTitle, w.workspaceName, w.agentId),
         provider: w.provider,
         status: w.status,
-        source: "dispatched",
+        source: "external",
       });
     }
-    // Unified ownership: also adopt ANY running or needs_input user-created / CLI-imported
-    // session on remote hosts so Personal Bot tracks it to completion, catches errors/approvals,
-    // and keeps PROJECTS.md up to date automatically.
     for (const ws of item.workspaces) {
       for (const ag of ws.agents ?? []) {
         if (ag.status !== "running" && ag.status !== "needs_input") continue;
@@ -1634,7 +1654,11 @@ export async function messageWorkerAcrossHosts(
       observedRunning?: boolean;
       baselineUpdatedAt?: string | null;
       baselineAssistantText?: string | null;
+      baselineUserText?: string | null;
+      dispatchedPrompt?: string | null;
     }) => void;
+    onLocalMessaged?: (worker: { agentId: string; botAgentId: string }) => void;
+    onLocalMessageFailed?: (agentId: string) => void;
   },
 ): Promise<{ ok: boolean; hostId?: string; hostLabel?: string; isSelf?: boolean; error?: string }> {
   const host = await bridge.resolveHost(paseo, input.hostQuery);
@@ -1654,8 +1678,13 @@ export async function messageWorkerAcrossHosts(
     }).catch(() => null)) as Record<string, unknown> | null;
   }
 
+  let markedLocalTurn = false;
   try {
     if (host.transport === "self") {
+      if (input.botAgentId && input.onLocalMessaged) {
+        input.onLocalMessaged({ agentId: input.agentId, botAgentId: input.botAgentId });
+        markedLocalTurn = true;
+      }
       await paseo.agents.ref(input.agentId).send(input.prompt);
     } else if (host.transport === "daemon") {
       const remoteApi = await paseo.hosts.client(host.serverId);
@@ -1682,6 +1711,11 @@ export async function messageWorkerAcrossHosts(
             (m) =>
               m.type === "assistant_message" && typeof m.text === "string" && m.text.trim(),
           )
+          ?.text?.trim() ?? null;
+      const baselineUserText =
+        [...recentMessages]
+          .reverse()
+          .find((m) => m.type === "user_message" && typeof m.text === "string" && m.text.trim())
           ?.text?.trim() ?? null;
       const baselineUpdatedAt =
         typeof preDetail?.updatedAt === "string" ? preDetail.updatedAt : null;
@@ -1720,11 +1754,16 @@ export async function messageWorkerAcrossHosts(
         observedRunning: false,
         baselineUpdatedAt,
         baselineAssistantText,
+        baselineUserText,
+        dispatchedPrompt: input.prompt,
       });
     }
 
     return { ok: true, hostId: host.serverId, hostLabel: host.label, isSelf: host.isSelf };
   } catch (error) {
+    if (markedLocalTurn) {
+      input.onLocalMessageFailed?.(input.agentId);
+    }
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
 }

@@ -122,7 +122,7 @@ export function buildWorkerWakePrompt(
     );
   } else if (event.source === "external") {
     instructions.push(
-      `1. This session was started directly by the user or imported from CLI. Keep it ultra-light: silently update PROJECTS.md via personal_bot_projects_update if it changed a track's progress/baseline/decision, and reply in <= 2–3 crisp lines in the user's language linking ${workerLink} (stating outcome + whether any decision is needed; skip boilerplate).`,
+      `1. This session is being driven directly by the user (or imported from CLI). Keep it ultra-light: inspect live state first if root cause is unclear (the user may already be handling it), silently update PROJECTS.md via personal_bot_projects_update only if a track's baseline/blocker changed, and reply in <= 2–3 crisp lines in the user's language linking ${workerLink} without proposing unsolicited multi-step next steps.`,
     );
   } else if (applyRigor) {
     instructions.push(
