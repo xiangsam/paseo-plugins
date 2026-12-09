@@ -11,6 +11,7 @@ import {
   BOT_ROLE_LABEL,
   BOT_TASK_TITLE_LABEL,
   getDelegatedParentAgentId,
+  hasPendingSubagentCallback,
   isDelegatedSubagent,
   PERSONAL_BOT_CARD_KIND,
   type BotChatThread,
@@ -381,16 +382,26 @@ export async function collectSingleHostState(
 ): Promise<SingleHostCollected> {
   const [wsResult, agentResult, projectResult] = await Promise.all([
     api.workspaces.list(),
-    api.agents.list({ scope: "active" }),
+    api.agents.list({ scope: "active", includeBackground: true } as Parameters<
+      typeof api.agents.list
+    >[0]),
     api.projects.list().catch(() => ({ projects: [] })),
   ]);
 
+  const nowMs = Date.now();
   const activeChildrenByParent = new Map<string, number>();
+  const latestChildUpdatedAtByParent = new Map<string, string>();
   for (const entry of agentResult.entries) {
     const a = entry.agent;
     if (a.archivedAt) continue;
     const parentId = getDelegatedParentAgentId(a);
     if (!parentId) continue;
+    if (a.updatedAt) {
+      const prev = latestChildUpdatedAtByParent.get(parentId);
+      if (!prev || Date.parse(a.updatedAt) > Date.parse(prev)) {
+        latestChildUpdatedAtByParent.set(parentId, a.updatedAt);
+      }
+    }
     const childBusy =
       a.status === "running" ||
       a.status === "initializing" ||
@@ -408,7 +419,9 @@ export async function collectSingleHostState(
     a.status === "running" ||
     a.status === "initializing" ||
     (a.status !== "error" &&
-      ((activeChildrenByParent.get(a.id) ?? 0) > 0 || (a.backgroundWork?.count ?? 0) > 0));
+      ((activeChildrenByParent.get(a.id) ?? 0) > 0 ||
+        (a.backgroundWork?.count ?? 0) > 0 ||
+        hasPendingSubagentCallback(a.updatedAt, latestChildUpdatedAtByParent.get(a.id), nowMs)));
 
   const effectiveStatus = (a: PaseoAgent): DispatchCardStatus => {
     const base = mapAgentStatusToCardStatus(a);
@@ -447,7 +460,6 @@ export async function collectSingleHostState(
     }
   }
 
-  const nowMs = Date.now();
   const staleThresholdMs = Math.max(1, staleWorkspaceHours) * 3_600_000;
   let stale = 0;
 
@@ -1237,12 +1249,24 @@ async function inspectDirectOnApi(
   );
 
   let activeSubagentCount = 0;
+  let latestSubagentUpdatedAt: string | null = null;
   try {
-    const activeList = await api.agents.list({ scope: "active" });
+    const activeList = await api.agents.list({
+      scope: "active",
+      includeBackground: true,
+    } as Parameters<typeof api.agents.list>[0]);
     for (const entry of activeList.entries) {
       const child = entry.agent;
       if (child.archivedAt || child.id === refreshed.agent.id) continue;
       if (getDelegatedParentAgentId(child) !== refreshed.agent.id) continue;
+      if (child.updatedAt) {
+        if (
+          !latestSubagentUpdatedAt ||
+          Date.parse(child.updatedAt) > Date.parse(latestSubagentUpdatedAt)
+        ) {
+          latestSubagentUpdatedAt = child.updatedAt;
+        }
+      }
       if (
         child.status === "running" ||
         child.status === "initializing" ||
@@ -1270,6 +1294,7 @@ async function inspectDirectOnApi(
     pendingPermissions: refreshed.agent.pendingPermissions?.length ?? 0,
     backgroundWorkCount: refreshed.agent.backgroundWork?.count ?? 0,
     activeSubagentCount,
+    latestSubagentUpdatedAt,
     updatedAt: refreshed.agent.updatedAt,
     lastUserMessageAt:
       (refreshed.agent as { lastUserMessageAt?: string | null }).lastUserMessageAt ?? null,

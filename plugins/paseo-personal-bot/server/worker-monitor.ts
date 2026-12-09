@@ -6,7 +6,9 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import {
   BOT_RISK_LEVEL_LABEL,
   BOT_TASK_TITLE_LABEL,
+  hasPendingSubagentCallback,
   isDelegatedSubagent,
+  SUBAGENT_CALLBACK_GRACE_MS,
   type DispatchCardStatus,
   type PersonalBotSettings,
   type TaskRiskLevel,
@@ -31,6 +33,7 @@ const MAX_DIRECT_ACTIVITY_ENTRIES = 16;
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_STARTUP_GRACE_MS = 45_000;
 const DEFAULT_RECONNECT_DELAY_MS = 650;
+const DEFAULT_SUBAGENT_SETTLE_GRACE_MS = 15_000;
 
 export function normalizePromptPrefix(text: string | null | undefined): string | null {
   if (typeof text !== "string") return null;
@@ -81,6 +84,10 @@ export interface TrackedRemoteWorker {
   terminalCardSentForRound?: string | null;
   /** Pending needs_input eventKey awaiting wake retry after transient send failure. */
   pendingNeedsInputWakeKey?: string | null;
+  /** Timestamp when active delegated subagent or background work was last observed in this round. */
+  lastDelegatedActivityAt?: number | null;
+  /** Parent worker's own updatedAt when delegated activity was last observed (avoids cross-host clock skew). */
+  lastDelegatedParentUpdatedAt?: string | null;
 }
 
 export interface TrackRemoteWorkerInput {
@@ -127,6 +134,8 @@ export interface RemoteWorkerMonitorOptions {
   ambientReconcileIntervalMs?: number;
   startupGraceMs?: number;
   reconnectDelayMs?: number;
+  subagentCallbackGraceMs?: number;
+  subagentSettleGraceMs?: number;
   now?: () => number;
   inspectWorker?: typeof inspectWorkerAcrossHosts;
   appendCard?: typeof appendDispatchCard;
@@ -181,6 +190,8 @@ export class RemoteWorkerMonitor {
   private readonly ambientReconcileIntervalMs: number;
   private readonly startupGraceMs: number;
   private readonly reconnectDelayMs: number;
+  private readonly subagentCallbackGraceMs: number;
+  private readonly subagentSettleGraceMs: number;
   private readonly nowFn: () => number;
   private readonly inspectWorkerFn: typeof inspectWorkerAcrossHosts;
   private readonly appendCardFn: typeof appendDispatchCard;
@@ -204,6 +215,10 @@ export class RemoteWorkerMonitor {
     this.ambientReconcileIntervalMs = options?.ambientReconcileIntervalMs ?? 0;
     this.startupGraceMs = options?.startupGraceMs ?? DEFAULT_STARTUP_GRACE_MS;
     this.reconnectDelayMs = options?.reconnectDelayMs ?? DEFAULT_RECONNECT_DELAY_MS;
+    this.subagentCallbackGraceMs =
+      options?.subagentCallbackGraceMs ?? SUBAGENT_CALLBACK_GRACE_MS;
+    this.subagentSettleGraceMs =
+      options?.subagentSettleGraceMs ?? DEFAULT_SUBAGENT_SETTLE_GRACE_MS;
     this.nowFn = options?.now ?? (() => Date.now());
     this.inspectWorkerFn = options?.inspectWorker ?? inspectWorkerAcrossHosts;
     this.appendCardFn = options?.appendCard ?? appendDispatchCard;
@@ -342,6 +357,22 @@ export class RemoteWorkerMonitor {
   isSessionReleased(hostId: string, agentId: string): boolean {
     if (!hostId || !agentId) return false;
     return this.releasedSessions.has(`${hostId}:${agentId}`);
+  }
+
+  /**
+   * Returns true when a session is persisted as Vesper-managed AND the observed user turn
+   * metadata does NOT indicate a newer direct user message (e.g. a local managed worker
+   * waking up from a delegated subagent callback after a plugin reload).
+   */
+  isManagedForAutonomousCompletion(
+    hostId: string | undefined,
+    agentId: string,
+    observed?: { latestUserMessage?: string | null; lastUserMessageAt?: string | null },
+  ): boolean {
+    if (!hostId || !agentId) return false;
+    const key = `${hostId}:${agentId}`;
+    if (!this.handedOffSessions.has(key) || this.releasedSessions.has(key)) return false;
+    return !this.isNewDirectUserTurn(key, observed ?? {});
   }
 
   async ensureReady(): Promise<void> {
@@ -689,6 +720,14 @@ export class RemoteWorkerMonitor {
               dispatchedPromptPrefix: entry.dispatchedPromptPrefix ?? null,
               terminalCardSentForRound: entry.terminalCardSentForRound ?? null,
               pendingNeedsInputWakeKey: entry.pendingNeedsInputWakeKey ?? null,
+              lastDelegatedActivityAt:
+                typeof entry.lastDelegatedActivityAt === "number"
+                  ? entry.lastDelegatedActivityAt
+                  : null,
+              lastDelegatedParentUpdatedAt:
+                typeof entry.lastDelegatedParentUpdatedAt === "string"
+                  ? entry.lastDelegatedParentUpdatedAt
+                  : null,
             });
           }
           // Ensure restored in-flight Bot-dispatched rounds stay in handedOffSessions so
@@ -887,6 +926,8 @@ export class RemoteWorkerMonitor {
       dispatchedPromptPrefix: normalizePromptPrefix(worker.dispatchedPrompt),
       terminalCardSentForRound: null,
       pendingNeedsInputWakeKey: null,
+      lastDelegatedActivityAt: null,
+      lastDelegatedParentUpdatedAt: null,
     });
     this.ensureTimer();
     void this.persist();
@@ -1078,10 +1119,35 @@ export class RemoteWorkerMonitor {
         const activeSubagentCount = Number(record.activeSubagentCount ?? 0);
         const backgroundWorkCount = Number(record.backgroundWorkCount ?? 0);
         const hasPendingDelegatedWork = activeSubagentCount > 0 || backgroundWorkCount > 0;
+        const latestSubagentUpdatedAt =
+          typeof record.latestSubagentUpdatedAt === "string" &&
+          record.latestSubagentUpdatedAt.trim()
+            ? record.latestSubagentUpdatedAt.trim()
+            : null;
         const remoteUpdatedAt =
           typeof record.updatedAt === "string" && record.updatedAt.trim()
             ? record.updatedAt.trim()
             : null;
+        if (hasPendingDelegatedWork) {
+          entry.lastDelegatedActivityAt = now;
+          entry.lastDelegatedParentUpdatedAt = remoteUpdatedAt;
+        }
+        const pendingSubagentCallback = hasPendingSubagentCallback(
+          remoteUpdatedAt,
+          latestSubagentUpdatedAt,
+          now,
+          this.subagentCallbackGraceMs,
+        );
+        const parentAdvancedSinceDelegated = Boolean(
+          remoteUpdatedAt &&
+            entry.lastDelegatedParentUpdatedAt &&
+            remoteUpdatedAt !== entry.lastDelegatedParentUpdatedAt &&
+            Date.parse(remoteUpdatedAt) > Date.parse(entry.lastDelegatedParentUpdatedAt),
+        );
+        const waitingPostSubagentSettle =
+          typeof entry.lastDelegatedActivityAt === "number" &&
+          now - entry.lastDelegatedActivityAt < this.subagentSettleGraceMs &&
+          !parentAdvancedSinceDelegated;
         const recentMessages = Array.isArray(record.recentMessages)
           ? (record.recentMessages as Array<{ type?: string; text?: string }>)
           : [];
@@ -1154,7 +1220,8 @@ export class RemoteWorkerMonitor {
         } else if (
           rawStatus === "running" ||
           rawStatus === "initializing" ||
-          (rawStatus !== "error" && hasPendingDelegatedWork)
+          (rawStatus !== "error" &&
+            (hasPendingDelegatedWork || pendingSubagentCallback || waitingPostSubagentSettle))
         ) {
           nextStatus = "running";
           if (!entry.observedRunning) {

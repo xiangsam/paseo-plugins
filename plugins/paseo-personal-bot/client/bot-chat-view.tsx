@@ -1962,6 +1962,8 @@ export function BotChatView({
   const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
   const isNearBottomRef = useRef(true);
   const isUserDraggingRef = useRef(false);
+  const lastContentHeightRef = useRef(0);
+  const [showScrollBottom, setShowScrollBottom] = useState(false);
   const keyboardOverlap = useNativeKeyboardOverlap(containerRef, () => {
     if (isNearBottomRef.current) {
       setTimeout(() => {
@@ -2065,8 +2067,16 @@ export function BotChatView({
     if (initialSnappedAgentRef.current !== activeBotAgentId) {
       initialSnappedAgentRef.current = null;
       isNearBottomRef.current = true;
+      lastContentHeightRef.current = 0;
+      setShowScrollBottom(false);
     }
   }, [activeBotAgentId]);
+
+  const scrollToBottom = useCallback((animated = false) => {
+    isNearBottomRef.current = true;
+    setShowScrollBottom(false);
+    scrollRef.current?.scrollToEnd?.({ animated });
+  }, []);
 
   const handleScroll = useCallback(
     (event: {
@@ -2078,25 +2088,81 @@ export function BotChatView({
     }) => {
       const ne = event.nativeEvent;
       if (!ne?.contentOffset || !ne.contentSize || !ne.layoutMeasurement) return;
-      const distFromBottom =
-        ne.contentSize.height - (ne.contentOffset.y + ne.layoutMeasurement.height);
-      isNearBottomRef.current = distFromBottom < 96;
+      const nextHeight = ne.contentSize.height;
+      const prevHeight = lastContentHeightRef.current;
+      lastContentHeightRef.current = nextHeight;
+      const distFromBottom = nextHeight - (ne.contentOffset.y + ne.layoutMeasurement.height);
+      // If content just grew while pinned to bottom (e.g. a new assistant reply arrived below
+      // a DispatchCard before scrollToEnd ran), do NOT let the transient offset flip us out of
+      // sticky-bottom mode!
+      if (isNearBottomRef.current && !isUserDraggingRef.current && nextHeight > prevHeight + 8) {
+        scrollRef.current?.scrollToEnd?.({ animated: false });
+        return;
+      }
+      const near = distFromBottom < 96;
+      isNearBottomRef.current = near;
+      setShowScrollBottom((prev) => (prev === !near ? prev : !near));
     },
     [],
   );
 
   // Instant non-animated snap to bottom on initial load & live streaming (zero top-to-bottom sweep!)
-  const handleContentSizeChange = useCallback(() => {
-    if (!hasMessages || isUserDraggingRef.current) return;
-    if (initialSnappedAgentRef.current !== activeBotAgentId) {
-      initialSnappedAgentRef.current = activeBotAgentId;
-      scrollRef.current?.scrollToEnd?.({ animated: false });
-      return;
+  const handleContentSizeChange = useCallback(
+    (_w?: number, h?: number) => {
+      if (typeof h === "number" && h > 0) {
+        lastContentHeightRef.current = h;
+      }
+      if (!hasMessages || isUserDraggingRef.current) return;
+      if (initialSnappedAgentRef.current !== activeBotAgentId) {
+        initialSnappedAgentRef.current = activeBotAgentId;
+        scrollRef.current?.scrollToEnd?.({ animated: false });
+        setShowScrollBottom(false);
+        return;
+      }
+      if (isNearBottomRef.current) {
+        scrollRef.current?.scrollToEnd?.({ animated: false });
+        setShowScrollBottom(false);
+      }
+    },
+    [activeBotAgentId, hasMessages],
+  );
+
+  // React Native Web's ScrollView.onContentSizeChange can miss async Markdown layout growth;
+  // also snap cleanly whenever the tail block changes while pinned to bottom.
+  const tailBlockSignature = useMemo(() => {
+    const last = blocks[blocks.length - 1];
+    if (!last) return "0";
+    if (last.kind === "assistant" || last.kind === "user") {
+      return `${blocks.length}:${last.key}:${last.text.length}`;
     }
-    if (isNearBottomRef.current) {
-      scrollRef.current?.scrollToEnd?.({ animated: false });
+    if (last.kind === "activity_group") {
+      return `${blocks.length}:${last.key}:${last.items.length}:${last.sealed ? 1 : 0}`;
     }
-  }, [activeBotAgentId, hasMessages]);
+    return `${blocks.length}:${last.key}:${last.data.status}`;
+  }, [blocks]);
+
+  useEffect(() => {
+    if (!hasMessages || isUserDraggingRef.current || !isNearBottomRef.current) return;
+    const raf =
+      typeof requestAnimationFrame === "function"
+        ? requestAnimationFrame(() => {
+            if (isNearBottomRef.current && !isUserDraggingRef.current) {
+              scrollRef.current?.scrollToEnd?.({ animated: false });
+            }
+          })
+        : null;
+    const timer = setTimeout(() => {
+      if (isNearBottomRef.current && !isUserDraggingRef.current) {
+        scrollRef.current?.scrollToEnd?.({ animated: false });
+      }
+    }, 60);
+    return () => {
+      if (raf !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(raf);
+      }
+      clearTimeout(timer);
+    };
+  }, [hasMessages, tailBlockSignature]);
 
   useEffect(() => {
     ensureWebChatPolishStyles();
@@ -2757,6 +2823,7 @@ export function BotChatView({
       {/* Pinned bottom composer */}
       <View
         style={{
+          position: "relative",
           paddingHorizontal: compact ? 14 : 28,
           paddingTop: 8,
           paddingBottom: keyboardOverlap > 0 ? 8 : compact ? 14 : 18,
@@ -2765,6 +2832,29 @@ export function BotChatView({
           overflow: "visible",
         }}
       >
+        {showScrollBottom ? (
+          <Pressable
+            onPress={() => scrollToBottom(true)}
+            accessibilityLabel="Scroll to latest message"
+            style={({ pressed }) => ({
+              position: "absolute",
+              top: -36,
+              alignSelf: "center",
+              width: 30,
+              height: 30,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+              alignItems: "center",
+              justifyContent: "center",
+              opacity: pressed ? 0.9 : 0.94,
+              zIndex: 40,
+            })}
+          >
+            <Icon name="ArrowDown" size={14} color={theme.colors.foreground} />
+          </Pressable>
+        ) : null}
         <View style={{ width: "100%", maxWidth: typography.contentMaxWidth }}>{composerElement}</View>
       </View>
     </View>

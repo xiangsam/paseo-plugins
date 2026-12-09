@@ -62,6 +62,31 @@ export function isDelegatedSubagent(
   return getDelegatedParentAgentId(agent) !== null;
 }
 
+export const SUBAGENT_CALLBACK_GRACE_MS = 45_000;
+
+/**
+ * Returns true when a delegated subagent finished/updated AFTER its parent worker's
+ * last turn (`latestSubagentUpdatedAt > parentUpdatedAt`) and within `graceMs`, indicating
+ * Paseo is still in the brief handoff window (~2-15s) before delivering the `agent_finished`
+ * callback and waking the parent back to `running`.
+ */
+export function hasPendingSubagentCallback(
+  parentUpdatedAt: string | null | undefined,
+  latestSubagentUpdatedAt: string | null | undefined,
+  nowMs = Date.now(),
+  graceMs = SUBAGENT_CALLBACK_GRACE_MS,
+): boolean {
+  if (!latestSubagentUpdatedAt || graceMs <= 0) return false;
+  const childMs = Date.parse(latestSubagentUpdatedAt);
+  if (!Number.isFinite(childMs)) return false;
+  const ageMs = nowMs - childMs;
+  if (ageMs > graceMs || ageMs < -10_000) return false;
+  if (!parentUpdatedAt) return true;
+  const parentMs = Date.parse(parentUpdatedAt);
+  if (!Number.isFinite(parentMs)) return true;
+  return childMs > parentMs;
+}
+
 export const WorkerPermissionPolicySchema = z.enum(["auto", "full", "default"]);
 export type WorkerPermissionPolicy = z.infer<typeof WorkerPermissionPolicySchema>;
 

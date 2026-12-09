@@ -1,5 +1,6 @@
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { AppState, Platform } from "react-native";
 
 type PaseoApi = ReturnType<typeof getPaseoClient>;
 type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
@@ -296,11 +297,45 @@ export function useBotChat(
 
     void fetchTail(warmEntries === undefined);
 
+    // Re-sync the timeline whenever the window/app regains focus or visibility so replies
+    // delivered while the app was backgrounded or reconnecting are never missed.
+    let removeFocusListeners: (() => void) | null = null;
+    if (Platform.OS === "web") {
+      const g = globalThis as {
+        addEventListener?: (type: string, fn: () => void) => void;
+        removeEventListener?: (type: string, fn: () => void) => void;
+        document?: {
+          visibilityState?: string;
+          addEventListener?: (type: string, fn: () => void) => void;
+          removeEventListener?: (type: string, fn: () => void) => void;
+        };
+      };
+      const onResume = () => {
+        if (disposed) return;
+        if (g.document?.visibilityState && g.document.visibilityState !== "visible") return;
+        void fetchTail(false);
+      };
+      g.addEventListener?.("focus", onResume);
+      g.document?.addEventListener?.("visibilitychange", onResume);
+      removeFocusListeners = () => {
+        g.removeEventListener?.("focus", onResume);
+        g.document?.removeEventListener?.("visibilitychange", onResume);
+      };
+    } else {
+      const sub = AppState.addEventListener("change", (nextState) => {
+        if (!disposed && nextState === "active") {
+          void fetchTail(false);
+        }
+      });
+      removeFocusListeners = () => sub.remove();
+    }
+
     return () => {
       disposed = true;
       if (throttleTimer) clearTimeout(throttleTimer);
       unsubTimeline?.();
       unsubAgent?.();
+      removeFocusListeners?.();
     };
   }, [agentId, fetchTail, hostId]);
 

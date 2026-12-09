@@ -18,6 +18,7 @@ import {
   getMemoryRpc,
   getDelegatedParentAgentId,
   handOffSessionRpc,
+  hasPendingSubagentCallback,
   hostBridgeReplyRpc,
   hostBridgeSub,
   isDelegatedSubagent,
@@ -153,39 +154,65 @@ export default function contribute(server: PluginServerContext) {
         return;
       }
       // If a parent worker finished an intermediate turn while its delegated subagents or
-      // background work are still running, wait for the final synthesis turn before reporting.
+      // background work are still running (or a subagent just finished and Paseo is about to
+      // deliver its callback), wait for the final synthesis turn before reporting.
       if (outcome.kind === "completed") {
         const bgCount = snapshot?.backgroundWork?.count ?? 0;
         let hasRunningSubagent = bgCount > 0;
+        let latestSubagentUpdatedAt: string | null = null;
         if (!hasRunningSubagent) {
           try {
-            const activeList = await paseo.agents.list({ scope: "active" });
-            hasRunningSubagent = activeList.entries.some((entry) => {
+            const activeList = await paseo.agents.list({
+              scope: "active",
+              includeBackground: true,
+            } as Parameters<typeof paseo.agents.list>[0]);
+            for (const entry of activeList.entries) {
               const child = entry.agent;
-              if (child.archivedAt || child.id === agent.id) return false;
-              if (getDelegatedParentAgentId(child) !== agent.id) return false;
-              return (
+              if (child.archivedAt || child.id === agent.id) continue;
+              if (getDelegatedParentAgentId(child) !== agent.id) continue;
+              if (child.updatedAt) {
+                if (
+                  !latestSubagentUpdatedAt ||
+                  Date.parse(child.updatedAt) > Date.parse(latestSubagentUpdatedAt)
+                ) {
+                  latestSubagentUpdatedAt = child.updatedAt;
+                }
+              }
+              if (
                 child.status === "running" ||
                 child.status === "initializing" ||
                 (child.pendingPermissions?.length ?? 0) > 0
-              );
-            });
+              ) {
+                hasRunningSubagent = true;
+              }
+            }
           } catch {
             // Best-effort
           }
         }
-        if (hasRunningSubagent) {
+        if (
+          hasRunningSubagent ||
+          hasPendingSubagentCallback(snapshot?.updatedAt, latestSubagentUpdatedAt)
+        ) {
           return;
         }
       }
-      const dispatchedBy = snapshot?.labels?.[BOT_DISPATCHED_BY_LABEL];
-      const localBotTurn = workerMonitor.consumeLocalBotTurn(agent.id);
-      const isBotInitiatedTurn = Boolean(localBotTurn);
-      const isExternalSession = !isBotInitiatedTurn;
-
+      await workerMonitor.ensureReady();
       const dir = await paseo.hosts.list().catch(() => null);
       const hostId = dir?.self.serverId;
       const hostLabel = dir?.self.label;
+
+      const dispatchedBy = snapshot?.labels?.[BOT_DISPATCHED_BY_LABEL];
+      const localBotTurn = workerMonitor.consumeLocalBotTurn(agent.id);
+      const managedAutonomousFallback =
+        !localBotTurn &&
+        workerMonitor.isManagedForAutonomousCompletion(hostId, agent.id, {
+          lastUserMessageAt:
+            (snapshot as { lastUserMessageAt?: string | null } | undefined)?.lastUserMessageAt ??
+            null,
+        });
+      const isBotInitiatedTurn = Boolean(localBotTurn || managedAutonomousFallback);
+      const isExternalSession = !isBotInitiatedTurn;
 
       const taskTitle =
         snapshot?.labels?.[BOT_TASK_TITLE_LABEL] ||
@@ -788,7 +815,13 @@ export default function contribute(server: PluginServerContext) {
         pendingPermissions > 0 ||
         (requiresAttention && attentionReason === "permission") ||
         Number(detail?.activeSubagentCount ?? 0) > 0 ||
-        Number(detail?.backgroundWorkCount ?? 0) > 0;
+        Number(detail?.backgroundWorkCount ?? 0) > 0 ||
+        hasPendingSubagentCallback(
+          typeof detail?.updatedAt === "string" ? detail.updatedAt : null,
+          typeof detail?.latestSubagentUpdatedAt === "string"
+            ? detail.latestSubagentUpdatedAt
+            : null,
+        );
 
       workerMonitor.markHandedOff(input.hostId, input.agentId, {
         promptPrefix: latestUser,

@@ -2201,4 +2201,135 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("defers premature completion during the subagent-finish to parent-wakeup callback gap and reports once on real completion", async () => {
+    const { dir, file } = await makeTempStoragePath("subagent-callback-gap");
+    let nowMs = Date.parse("2026-12-09T10:07:15.000Z");
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const cards: DispatchCardData[] = [];
+    const paseo = makeMockPaseo({ sentPrompts });
+    const bridge = new MultiHostBridge();
+    const waker = new CommanderWaker({
+      coalesceMs: 0,
+      now: () => nowMs,
+    });
+
+    const hostId = "srv_U6vcWvLIk8pd";
+    const parentId = "c645564f-17ec-4b96-accc-e277824eb7bd";
+    let inspectResult: { hostId: string; hostLabel: string } & Record<string, unknown> = {
+      hostId,
+      hostLabel: "VM-8-247-tencentos",
+      agentId: parentId,
+      workspaceId: "wks_d73fad04f9d375f9",
+      cwd: "/cfs/hot_graphv3",
+      provider: "pi",
+      model: "opus-5.5",
+      title: "Observe lock wait fix",
+      labels: {},
+      archivedAt: null,
+      status: "idle",
+      requiresAttention: false,
+      attentionReason: null,
+      pendingPermissions: 0,
+      activeSubagentCount: 1,
+      backgroundWorkCount: 0,
+      latestSubagentUpdatedAt: "2026-12-09T10:07:14.000Z",
+      updatedAt: "2026-12-09T10:07:10.378Z",
+      recentMessages: [
+        { type: "user_message", text: "Proceed with Option A" },
+        { type: "assistant_message", text: "Round-2 state review: PASS_WITH_NOTES" },
+      ],
+    };
+
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications([]),
+      waker,
+      {
+        storagePath: file,
+        pollIntervalMs: 60_000,
+        subagentCallbackGraceMs: 45_000,
+        subagentSettleGraceMs: 15_000,
+        now: () => nowMs,
+        inspectWorker: async () => inspectResult,
+        appendCard: async (_p, _b, card) => {
+          cards.push(card);
+        },
+      },
+    );
+
+    try {
+      monitor.attachPaseo(paseo);
+      monitor.track({
+        hostId,
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: "wks_d73fad04f9d375f9",
+        workspaceName: "hot_graphv3",
+        agentId: parentId,
+        botAgentId: "bot-main",
+        taskTitle: "Observe lock wait fix",
+        provider: "pi/opus-5.5",
+        observedRunning: true,
+        dispatchedPrompt: "Proceed with Option A",
+      });
+
+      // 1. Subagent is actively running -> parent stays running
+      await monitor.pollNow();
+      assert.equal(cards.length, 0);
+      assert.equal(sentPrompts.length, 0);
+
+      // 2. Subagent finishes at 10:07:18.760Z; 1s later at 10:07:19.760Z Paseo has NOT yet
+      //    woken parent (parent still idle, updatedAt 10:07:10.378Z, activeSubagentCount = 0).
+      //    MUST NOT fire a premature COMPLETED report with the stale Round-2 state review!
+      nowMs = Date.parse("2026-12-09T10:07:19.760Z");
+      inspectResult = {
+        ...inspectResult,
+        status: "idle",
+        activeSubagentCount: 0,
+        latestSubagentUpdatedAt: "2026-12-09T10:07:18.760Z",
+      };
+      await monitor.pollNow();
+      assert.equal(cards.length, 0, "must defer completion during subagent callback handoff gap");
+      assert.equal(sentPrompts.length, 0);
+      assert.equal(monitor.listTracked().length, 1);
+
+      // 3. Parent wakes up at 10:07:20.623Z and runs to real completion at 10:27:27.077Z
+      nowMs = Date.parse("2026-12-09T10:07:25.000Z");
+      inspectResult = {
+        ...inspectResult,
+        status: "running",
+        updatedAt: "2026-12-09T10:07:20.623Z",
+      };
+      await monitor.pollNow();
+      assert.equal(cards.length, 0);
+
+      // 4. Parent finishes final turn at 10:27:27.077Z (updatedAt > latestSubagentUpdatedAt) -> reports ONCE!
+      nowMs = Date.parse("2026-12-09T10:27:30.000Z");
+      inspectResult = {
+        ...inspectResult,
+        status: "idle",
+        activeSubagentCount: 0,
+        latestSubagentUpdatedAt: "2026-12-09T10:24:32.215Z",
+        updatedAt: "2026-12-09T10:27:27.077Z",
+        recentMessages: [
+          { type: "user_message", text: "Proceed with Option A" },
+          { type: "assistant_message", text: "Committed and pushed b735277 to origin and formal." },
+        ],
+      };
+      await monitor.pollNow();
+      assert.equal(cards.length, 1);
+      assert.equal(cards[0]?.status, "completed");
+      assert.match(cards[0]?.summary ?? "", /b735277/);
+      assert.equal(sentPrompts.length, 1);
+      assert.match(sentPrompts[0]!.prompt, /b735277/);
+      assert.equal(monitor.listTracked().length, 0);
+    } finally {
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });
