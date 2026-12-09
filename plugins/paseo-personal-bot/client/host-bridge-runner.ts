@@ -6,7 +6,9 @@ import {
   BOT_DISPATCHED_BY_LABEL,
   BOT_RISK_LEVEL_LABEL,
   BOT_TASK_TITLE_LABEL,
+  getDelegatedParentAgentId,
   hostBridgeReplyRpc,
+  isDelegatedSubagent,
   type BridgeCommand,
   type DispatchCardStatus,
   type HubProjectItem,
@@ -94,9 +96,36 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       api.projects.list().catch(() => ({ projects: [] })),
     ]);
 
+    const activeChildrenByParent = new Map<string, number>();
+    for (const entry of agentResult.entries) {
+      const a = entry.agent;
+      if (a.archivedAt) continue;
+      const parentId = getDelegatedParentAgentId(a);
+      if (!parentId) continue;
+      const childBusy =
+        a.status === "running" ||
+        a.status === "initializing" ||
+        (a.pendingPermissions?.length ?? 0) > 0;
+      if (childBusy) {
+        activeChildrenByParent.set(parentId, (activeChildrenByParent.get(parentId) ?? 0) + 1);
+      }
+    }
+
     const activeAgents = agentResult.entries
       .map((e) => e.agent)
-      .filter((a) => !a.archivedAt && !a.background);
+      .filter((a) => !a.archivedAt && !a.background && !isDelegatedSubagent(a));
+
+    const isAgentEffectivelyRunning = (a: (typeof activeAgents)[number]): boolean =>
+      a.status === "running" ||
+      a.status === "initializing" ||
+      (a.status !== "error" &&
+        ((activeChildrenByParent.get(a.id) ?? 0) > 0 || (a.backgroundWork?.count ?? 0) > 0));
+
+    const effectiveStatus = (a: (typeof activeAgents)[number]): DispatchCardStatus => {
+      const base = mapStatus(a);
+      if (base === "needs_input" || base === "failed" || base === "archived") return base;
+      return isAgentEffectivelyRunning(a) ? "running" : base;
+    };
 
     const wsNameById = new Map<string, string>();
     for (const ws of wsResult.entries) {
@@ -117,7 +146,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
         list.push(agent);
         agentsByWorkspace.set(agent.workspaceId, list);
       }
-      if (agent.status === "running" || agent.status === "initializing") running++;
+      if (isAgentEffectivelyRunning(agent)) running++;
       else if (agent.requiresAttention) attention++;
       else idle++;
     }
@@ -130,9 +159,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       const wsAgents = (agentsByWorkspace.get(ws.id) ?? []).sort(
         (a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt),
       );
-      const runningCount = wsAgents.filter(
-        (a) => a.status === "running" || a.status === "initializing",
-      ).length;
+      const runningCount = wsAgents.filter((a) => isAgentEffectivelyRunning(a)).length;
       const attentionCount = wsAgents.filter((a) => Boolean(a.requiresAttention)).length;
       const lastActivityAt = wsAgents[0]?.updatedAt ?? null;
       const ageMs = lastActivityAt ? nowMs - Date.parse(lastActivityAt) : staleThresholdMs + 1;
@@ -155,13 +182,13 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
         lastActivityAt,
         isStale,
         agents: wsAgents.map((a) => {
-          const isRunning = a.status === "running" || a.status === "initializing";
+          const isRunning = isAgentEffectivelyRunning(a);
           const aAgeMs = a.updatedAt ? nowMs - Date.parse(a.updatedAt) : staleThresholdMs + 1;
           return {
             agentId: a.id,
             title: a.labels?.[BOT_TASK_TITLE_LABEL] || a.title || `Agent ${a.id.slice(0, 7)}`,
             provider: a.model ? `${a.provider}/${a.model}` : a.provider,
-            status: mapStatus(a),
+            status: effectiveStatus(a),
             updatedAt: a.updatedAt,
             isDispatched: Boolean(a.labels?.[BOT_DISPATCHED_BY_LABEL]),
             isStale: !isRunning && !a.requiresAttention && aAgeMs >= staleThresholdMs,
@@ -180,7 +207,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
         workspaceName: wsNameById.get(a.workspaceId!) ?? basenameLike(a.cwd),
         taskTitle: a.labels?.[BOT_TASK_TITLE_LABEL] || a.title || `Task ${a.id.slice(0, 7)}`,
         provider: a.model ? `${a.provider}/${a.model}` : a.provider,
-        status: mapStatus(a),
+        status: effectiveStatus(a),
         updatedAt: a.updatedAt,
       }));
 
@@ -409,6 +436,25 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       })
       .reverse();
 
+    let activeSubagentCount = 0;
+    try {
+      const activeList = await api.agents.list({ scope: "active" });
+      for (const entry of activeList.entries) {
+        const child = entry.agent;
+        if (child.archivedAt || child.id === refreshed.agent.id) continue;
+        if (getDelegatedParentAgentId(child) !== refreshed.agent.id) continue;
+        if (
+          child.status === "running" ||
+          child.status === "initializing" ||
+          (child.pendingPermissions?.length ?? 0) > 0
+        ) {
+          activeSubagentCount++;
+        }
+      }
+    } catch {
+      // Best-effort subagent activity count
+    }
+
     return {
       agentId: refreshed.agent.id,
       workspaceId: refreshed.agent.workspaceId ?? null,
@@ -422,6 +468,8 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       requiresAttention: refreshed.agent.requiresAttention,
       attentionReason: refreshed.agent.attentionReason,
       pendingPermissions: refreshed.agent.pendingPermissions?.length ?? 0,
+      backgroundWorkCount: refreshed.agent.backgroundWork?.count ?? 0,
+      activeSubagentCount,
       updatedAt: refreshed.agent.updatedAt,
       recentMessages,
     };

@@ -16,9 +16,11 @@ import {
   getHubStateRpc,
   getManagedSessionsRpc,
   getMemoryRpc,
+  getDelegatedParentAgentId,
   handOffSessionRpc,
   hostBridgeReplyRpc,
   hostBridgeSub,
+  isDelegatedSubagent,
   listRoutinesRpc,
   newBotChatRpc,
   personalBotSettings,
@@ -143,8 +145,38 @@ export default function contribute(server: PluginServerContext) {
 
       const refreshed = await paseo.agents.ref(agent.id).refresh().catch(() => null);
       const snapshot = refreshed?.agent;
-      if (snapshot?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER || snapshot?.archivedAt) {
+      if (
+        snapshot?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER ||
+        snapshot?.archivedAt ||
+        isDelegatedSubagent(snapshot)
+      ) {
         return;
+      }
+      // If a parent worker finished an intermediate turn while its delegated subagents or
+      // background work are still running, wait for the final synthesis turn before reporting.
+      if (outcome.kind === "completed") {
+        const bgCount = snapshot?.backgroundWork?.count ?? 0;
+        let hasRunningSubagent = bgCount > 0;
+        if (!hasRunningSubagent) {
+          try {
+            const activeList = await paseo.agents.list({ scope: "active" });
+            hasRunningSubagent = activeList.entries.some((entry) => {
+              const child = entry.agent;
+              if (child.archivedAt || child.id === agent.id) return false;
+              if (getDelegatedParentAgentId(child) !== agent.id) return false;
+              return (
+                child.status === "running" ||
+                child.status === "initializing" ||
+                (child.pendingPermissions?.length ?? 0) > 0
+              );
+            });
+          } catch {
+            // Best-effort
+          }
+        }
+        if (hasRunningSubagent) {
+          return;
+        }
       }
       const dispatchedBy = snapshot?.labels?.[BOT_DISPATCHED_BY_LABEL];
       const localBotTurn = workerMonitor.consumeLocalBotTurn(agent.id);
@@ -336,7 +368,11 @@ export default function contribute(server: PluginServerContext) {
 
       const refreshed = await paseo.agents.ref(agent.id).refresh().catch(() => null);
       const snapshot = refreshed?.agent;
-      if (snapshot?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER || snapshot?.archivedAt) {
+      if (
+        snapshot?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER ||
+        snapshot?.archivedAt ||
+        isDelegatedSubagent(snapshot)
+      ) {
         return;
       }
       const dispatchedBy = snapshot?.labels?.[BOT_DISPATCHED_BY_LABEL];

@@ -13,6 +13,7 @@ import {
   BOT_ROLE_COMMANDER,
   BOT_ROLE_LABEL,
   getHubStateRpc,
+  isDelegatedSubagent,
   PERSONAL_BOT_HUB_SCREEN_ID,
   personalBotSettings,
   registerAppHostsRpc,
@@ -86,6 +87,7 @@ function classifyAgentSnapshot(
     labels?: Record<string, string>;
   };
   if (typeof a.id !== "string" || !a.id) return null;
+  if (isDelegatedSubagent(a)) return null;
 
   const labels = a.labels ?? {};
   const isCommander = labels[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER;

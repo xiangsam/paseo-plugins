@@ -7,8 +7,60 @@ export const BOT_DISPATCHED_BY_LABEL = "paseo-personal-bot.dispatched-by";
 export const BOT_TASK_TITLE_LABEL = "paseo-personal-bot.task-title";
 export const BOT_RISK_LEVEL_LABEL = "paseo-personal-bot.risk-level";
 export const BOT_HANDOFF_ID_LABEL = "paseo-personal-bot.handoff-id";
+export const PASEO_PARENT_AGENT_LABEL = "paseo.parent-agent-id";
 export const PERSONAL_BOT_CARD_KIND = "personal-bot-dispatch-card";
 export const PERSONAL_BOT_HUB_SCREEN_ID = "personal-bot-hub";
+
+/**
+ * Returns the parent agent ID when an agent is a delegated subagent spawned by another worker
+ * (e.g. Pi/Paseo subagents carrying `paseo.parent-agent-id` or `parentAgentId`), or null
+ * for top-level user / Vesper worker sessions.
+ */
+export function getDelegatedParentAgentId(
+  agent:
+    | {
+        labels?: Record<string, unknown> | null;
+        parentAgentId?: unknown;
+      }
+    | null
+    | undefined,
+): string | null {
+  if (!agent) return null;
+  const labels = agent.labels;
+  const dispatchedBy =
+    labels && typeof labels === "object" ? labels[BOT_DISPATCHED_BY_LABEL] : undefined;
+  const isVesperDispatched = typeof dispatchedBy === "string" && dispatchedBy.trim().length > 0;
+  if (typeof agent.parentAgentId === "string" && agent.parentAgentId.trim().length > 0) {
+    return isVesperDispatched ? null : agent.parentAgentId.trim();
+  }
+  if (labels && typeof labels === "object") {
+    const parentId = labels[PASEO_PARENT_AGENT_LABEL];
+    if (typeof parentId === "string" && parentId.trim().length > 0 && !isVesperDispatched) {
+      return parentId.trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * Returns true if an agent is a delegated/internal subagent spawned by another worker
+ * (e.g. Pi/Paseo subagents carrying `paseo.parent-agent-id`, `parentAgentId`, or `internal: true`),
+ * rather than a top-level user or Vesper worker session.
+ */
+export function isDelegatedSubagent(
+  agent:
+    | {
+        labels?: Record<string, unknown> | null;
+        parentAgentId?: unknown;
+        internal?: unknown;
+      }
+    | null
+    | undefined,
+): boolean {
+  if (!agent) return false;
+  if (agent.internal === true) return true;
+  return getDelegatedParentAgentId(agent) !== null;
+}
 
 export const WorkerPermissionPolicySchema = z.enum(["auto", "full", "default"]);
 export type WorkerPermissionPolicy = z.infer<typeof WorkerPermissionPolicySchema>;

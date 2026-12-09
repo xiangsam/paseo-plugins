@@ -5,9 +5,12 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  BOT_DISPATCHED_BY_LABEL,
   BOT_RISK_LEVEL_LABEL,
   BOT_TASK_TITLE_LABEL,
   DEFAULT_PERSONAL_BOT_SETTINGS,
+  isDelegatedSubagent,
+  PASEO_PARENT_AGENT_LABEL,
   type DispatchCardData,
   type PersonalBotSettings,
 } from "../shared/contracts";
@@ -1922,6 +1925,175 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
       monitor3?.dispose();
       waker2.dispose();
       waker3.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("identifies delegated subagents and prunes them from active worker tracking", async () => {
+    assert.equal(
+      isDelegatedSubagent({
+        labels: { [PASEO_PARENT_AGENT_LABEL]: "c645564f-17ec-4b96-accc-e277824eb7bd" },
+      }),
+      true,
+    );
+    assert.equal(isDelegatedSubagent({ parentAgentId: "parent-1" }), true);
+    assert.equal(isDelegatedSubagent({ internal: true }), true);
+    assert.equal(
+      isDelegatedSubagent({
+        labels: { [BOT_DISPATCHED_BY_LABEL]: "bot-main" },
+      }),
+      false,
+    );
+    assert.equal(isDelegatedSubagent({ labels: {} }), false);
+
+    const { dir, file } = await makeTempStoragePath("prune-subagent");
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const paseo = makeMockPaseo({ sentPrompts: [] });
+    const bridge = new MultiHostBridge();
+    const remoteHostId = "srv_U6vcWvLIk8pd";
+    bridge.updateAppHosts([
+      { serverId: remoteHostId, label: "VM-8-247-tencentos", status: "online" },
+    ]);
+
+    const bridgeAc = attachBridgeHandler(bridge, () => ({
+      agentId: "ag_sub",
+      workspaceId: "wks_1",
+      cwd: "/data/repo",
+      provider: "pi",
+      model: "opus-5.5",
+      title: "obs fix review: state",
+      labels: { [PASEO_PARENT_AGENT_LABEL]: "c645564f-17ec-4b96-accc-e277824eb7bd" },
+      archivedAt: null,
+      status: "running",
+      requiresAttention: false,
+      attentionReason: null,
+      pendingPermissions: 0,
+      updatedAt: "2026-12-09T08:50:00Z",
+      recentMessages: [],
+    }));
+
+    const waker = new CommanderWaker({ coalesceMs: 0 });
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications([]),
+      waker,
+      { storagePath: file, pollIntervalMs: 60_000 },
+    );
+
+    try {
+      monitor.attachPaseo(paseo);
+      monitor.adoptRunningWorkers([
+        {
+          hostId: remoteHostId,
+          hostLabel: "VM-8-247-tencentos",
+          workspaceId: "wks_1",
+          workspaceName: "repo",
+          agentId: "ag_sub",
+          botAgentId: "bot-main",
+          taskTitle: "obs fix review: state",
+          provider: "pi/opus-5.5",
+          status: "running",
+          source: "external",
+        },
+      ]);
+      assert.equal(monitor.listTracked().length, 1);
+
+      await monitor.pollNow();
+      await monitor.flush();
+      assert.equal(monitor.listTracked().length, 0);
+    } finally {
+      bridgeAc.abort();
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("defers parent worker completion report while delegated subagents are still running", async () => {
+    const { dir, file } = await makeTempStoragePath("defer-parent-subagents");
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const cards: DispatchCardData[] = [];
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const paseo = makeMockPaseo({ sentPrompts });
+    const bridge = new MultiHostBridge();
+    const remoteHostId = "srv_U6vcWvLIk8pd";
+    bridge.updateAppHosts([
+      { serverId: remoteHostId, label: "VM-8-247-tencentos", status: "online" },
+    ]);
+
+    let activeSubagentCount = 2;
+    let updatedAt = "2026-12-09T08:52:02Z";
+    let assistantText = "State review passed; waiting for algorithm and concurrency reviewers.";
+
+    const bridgeAc = attachBridgeHandler(bridge, () => ({
+      agentId: "ag_parent",
+      workspaceId: "wks_1",
+      cwd: "/data/hot_graphv3",
+      provider: "pi",
+      model: "opus-5.5",
+      title: "Observe lock wait fix",
+      labels: {},
+      archivedAt: null,
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "finished",
+      pendingPermissions: 0,
+      activeSubagentCount,
+      backgroundWorkCount: 0,
+      updatedAt,
+      recentMessages: [{ type: "assistant_message", text: assistantText }],
+    }));
+
+    const waker = new CommanderWaker({ coalesceMs: 0 });
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications([]),
+      waker,
+      {
+        storagePath: file,
+        pollIntervalMs: 60_000,
+        appendCard: async (_p, _b, data) => {
+          cards.push(data);
+        },
+      },
+    );
+
+    try {
+      monitor.attachPaseo(paseo);
+      monitor.track({
+        hostId: remoteHostId,
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: "wks_1",
+        workspaceName: "hot_graphv3",
+        agentId: "ag_parent",
+        botAgentId: "bot-main",
+        taskTitle: "Observe lock wait fix",
+        observedRunning: true,
+      });
+
+      // Poll #1: parent is idle between subagent callbacks, 2 subagents still running -> NO report
+      await monitor.pollNow();
+      assert.equal(cards.length, 0);
+      assert.equal(sentPrompts.length, 0);
+      assert.equal(monitor.listTracked().length, 1);
+
+      // Poll #2: all subagents finished and parent synthesized final answer -> report ONCE
+      activeSubagentCount = 0;
+      updatedAt = "2026-12-09T08:58:10Z";
+      assistantText = "All 3 reviews passed and full test suite is green.";
+      await monitor.pollNow();
+      assert.equal(cards.length, 1);
+      assert.equal(cards[0]!.status, "completed");
+      assert.equal(sentPrompts.length, 1);
+      assert.equal(monitor.listTracked().length, 0);
+    } finally {
+      bridgeAc.abort();
+      monitor.dispose();
+      waker.dispose();
       bridge.dispose();
       await fs.rm(dir, { recursive: true, force: true });
     }

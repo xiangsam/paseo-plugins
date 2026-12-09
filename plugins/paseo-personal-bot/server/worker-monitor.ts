@@ -6,6 +6,7 @@ import type { PluginHandlerContext, PluginServerContext } from "@getpaseo/plugin
 import {
   BOT_RISK_LEVEL_LABEL,
   BOT_TASK_TITLE_LABEL,
+  isDelegatedSubagent,
   type DispatchCardStatus,
   type PersonalBotSettings,
   type TaskRiskLevel,
@@ -881,7 +882,7 @@ export class RemoteWorkerMonitor {
         if (!current || current.roundId !== entry.roundId) continue;
 
         const record = detail as Record<string, unknown>;
-        if (record.archivedAt) {
+        if (record.archivedAt || isDelegatedSubagent(record)) {
           this.tracked.delete(key);
           this.handedOffSessions.delete(key);
           this.mutatedManagedKeys.add(key);
@@ -941,6 +942,9 @@ export class RemoteWorkerMonitor {
         const requiresAttention = Boolean(record.requiresAttention);
         const attentionReason = String(record.attentionReason ?? "");
         const pendingPermissions = Number(record.pendingPermissions ?? 0);
+        const activeSubagentCount = Number(record.activeSubagentCount ?? 0);
+        const backgroundWorkCount = Number(record.backgroundWorkCount ?? 0);
+        const hasPendingDelegatedWork = activeSubagentCount > 0 || backgroundWorkCount > 0;
         const remoteUpdatedAt =
           typeof record.updatedAt === "string" && record.updatedAt.trim()
             ? record.updatedAt.trim()
@@ -992,7 +996,11 @@ export class RemoteWorkerMonitor {
             entry.observedRunning = true;
             mutated = true;
           }
-        } else if (rawStatus === "running" || rawStatus === "initializing") {
+        } else if (
+          rawStatus === "running" ||
+          rawStatus === "initializing" ||
+          (rawStatus !== "error" && hasPendingDelegatedWork)
+        ) {
           nextStatus = "running";
           if (!entry.observedRunning) {
             entry.observedRunning = true;
