@@ -838,16 +838,33 @@ const UserMessageBlock = memo(function UserMessageBlock({
 }) {
   const [expanded, setExpanded] = useState(false);
   const [overflows, setOverflows] = useState(false);
+  const isCollapsed = overflows && !expanded;
+  const isCollapsedRef = useRef(isCollapsed);
+  isCollapsedRef.current = isCollapsed;
+  const prevTextRef = useRef(text);
   const bodyRef = useRef<{ getBoundingClientRect?: () => { height: number } } | null>(null);
 
-  const handleMeasuredHeight = useCallback((height: number) => {
-    if (height > 0) {
-      setOverflows(height > USER_MESSAGE_PREVIEW_MAX_HEIGHT + 4);
+  useEffect(() => {
+    if (prevTextRef.current !== text) {
+      prevTextRef.current = text;
+      setOverflows(false);
+      setExpanded(false);
     }
+  }, [text]);
+
+  const handleMeasuredHeight = useCallback((height: number) => {
+    if (height <= 0) return;
+    // While collapsed, native iOS/Android Yoga clamps the child's measured height
+    // to maxHeight under overflow:"hidden". Never downgrade `overflows` while
+    // clamped or onLayout will ping-pong every frame and lock ScrollView.
+    if (isCollapsedRef.current) return;
+    const next = height > USER_MESSAGE_PREVIEW_MAX_HEIGHT + 4;
+    setOverflows((prev) => (prev === next ? prev : next));
   }, []);
 
   useLayoutEffect(() => {
     if (Platform.OS !== "web") return;
+    if (isCollapsedRef.current) return;
     const h = bodyRef.current?.getBoundingClientRect?.().height ?? 0;
     handleMeasuredHeight(h);
   }, [handleMeasuredHeight, text]);
@@ -1894,6 +1911,7 @@ export function BotChatView({
   const containerRef = useRef<View | null>(null);
   const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
   const isNearBottomRef = useRef(true);
+  const isUserDraggingRef = useRef(false);
   const keyboardOverlap = useNativeKeyboardOverlap(containerRef, () => {
     if (isNearBottomRef.current) {
       setTimeout(() => {
@@ -1987,7 +2005,7 @@ export function BotChatView({
 
   // Instant non-animated snap to bottom on initial load & live streaming (zero top-to-bottom sweep!)
   const handleContentSizeChange = useCallback(() => {
-    if (!hasMessages) return;
+    if (!hasMessages || isUserDraggingRef.current) return;
     if (initialSnappedAgentRef.current !== activeBotAgentId) {
       initialSnappedAgentRef.current = activeBotAgentId;
       scrollRef.current?.scrollToEnd?.({ animated: false });
@@ -2507,6 +2525,15 @@ export function BotChatView({
         keyboardShouldPersistTaps="handled"
         scrollEventThrottle={120}
         onScroll={handleScroll as never}
+        onScrollBeginDrag={() => {
+          isUserDraggingRef.current = true;
+        }}
+        onScrollEndDrag={() => {
+          isUserDraggingRef.current = false;
+        }}
+        onMomentumScrollEnd={() => {
+          isUserDraggingRef.current = false;
+        }}
         onContentSizeChange={handleContentSizeChange}
         style={{ flex: 1 }}
         contentContainerStyle={{
