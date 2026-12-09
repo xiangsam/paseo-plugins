@@ -925,61 +925,70 @@ const UserMessageBlock = memo(function UserMessageBlock({
 
   return (
     <View
-      testID="user-message"
       style={{
         width: "100%",
-        flexDirection: "row",
-        justifyContent: "flex-end",
+        alignItems: "flex-end",
         opacity: pending ? 0.85 : 1,
       }}
     >
-      <View style={{ alignItems: "flex-end", maxWidth: compact ? "86%" : "85%" }}>
-        {quotedMessage ? (
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 5,
-              marginBottom: 5,
-              paddingHorizontal: 4,
-              maxWidth: "100%",
-              opacity: 0.72,
-            }}
-          >
-            <Icon name="CornerUpLeft" size={11} color={theme.colors.foregroundMuted} />
-            <Text
-              numberOfLines={1}
-              style={[
-                {
-                  flexShrink: 1,
-                  minWidth: 0,
-                  color: theme.colors.foregroundMuted,
-                  fontSize: 11.5,
-                  lineHeight: 16,
-                },
-                typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
-              ]}
-            >
-              {quotedMessage.quote}
-            </Text>
-          </View>
-        ) : null}
+      {quotedMessage ? (
         <View
           {...(Platform.OS === "web"
-            ? ({ dataSet: { pbUserBubble: "1" } } as Record<string, unknown>)
+            ? ({ dataSet: { pbReplyQuote: "1" } } as Record<string, unknown>)
             : {})}
           style={{
-            backgroundColor: theme.colors.surface2,
-            borderRadius: compact ? 20 : 16,
-            borderTopRightRadius: 6,
-            paddingHorizontal: compact ? 15 : 16,
-            paddingVertical: compact ? 10 : 12,
-            minWidth: 0,
-            maxWidth: "100%",
-            flexShrink: 1,
-            overflow: "hidden",
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 5,
+            marginBottom: 4,
+            paddingHorizontal: 4,
+            maxWidth: compact ? 240 : 320,
+            opacity: 0.58,
           }}
         >
+          <Icon name="CornerUpLeft" size={11} color={theme.colors.foregroundMuted} />
+          <Text
+            numberOfLines={1}
+            style={[
+              {
+                flexShrink: 1,
+                minWidth: 0,
+                color: theme.colors.foregroundMuted,
+                fontSize: 12,
+                lineHeight: 16,
+              },
+              typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
+            ]}
+          >
+            {quotedMessage.quote}
+          </Text>
+        </View>
+      ) : null}
+      <View
+        testID="user-message"
+        style={{
+          width: "100%",
+          flexDirection: "row",
+          justifyContent: "flex-end",
+        }}
+      >
+        <View style={{ alignItems: "flex-end", maxWidth: compact ? "86%" : "85%" }}>
+          <View
+            {...(Platform.OS === "web"
+              ? ({ dataSet: { pbUserBubble: "1" } } as Record<string, unknown>)
+              : {})}
+            style={{
+              backgroundColor: theme.colors.surface2,
+              borderRadius: compact ? 20 : 16,
+              borderTopRightRadius: 6,
+              paddingHorizontal: compact ? 15 : 16,
+              paddingVertical: compact ? 10 : 12,
+              minWidth: 0,
+              maxWidth: "100%",
+              flexShrink: 1,
+              overflow: "hidden",
+            }}
+          >
           <View
             style={
               overflows && !expanded
@@ -1060,6 +1069,7 @@ const UserMessageBlock = memo(function UserMessageBlock({
               </Text>
             </Pressable>
           ) : null}
+          </View>
         </View>
       </View>
     </View>
@@ -2359,11 +2369,9 @@ export function BotChatView({
           style={{
             marginBottom: 6,
             borderRadius: 10,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
             backgroundColor: theme.colors.surface1,
             paddingHorizontal: 10,
-            paddingVertical: 6,
+            paddingVertical: 5,
             flexDirection: "row",
             alignItems: "center",
             justifyContent: "space-between",
