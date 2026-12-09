@@ -2136,7 +2136,8 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
         { managed: true, changed: false },
       );
 
-      // 2. Ambient discovery sees parent running with unchanged lastUserMessageAt -> adopts as "dispatched", NOT "external"!
+      // 2. Ambient discovery sees parent running with null/omitted lastUserMessageAt
+      //    (matching PluginAgentSnapshot from api.agents.list()) -> adopts as "dispatched", NOT "external"!
       monitor.adoptRunningWorkers([
         {
           hostId,
@@ -2149,7 +2150,7 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
           provider: "pi/opus-5.5",
           status: "running",
           source: "external",
-          lastUserMessageAt: "2026-12-09T07:48:32.080Z",
+          lastUserMessageAt: null,
         },
       ]);
       assert.equal(monitor.listTracked()[0]?.source, "dispatched");

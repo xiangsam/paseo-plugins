@@ -287,8 +287,13 @@ export class RemoteWorkerMonitor {
   ): boolean {
     const meta = this.managedMeta.get(key);
     const latestPrefix = normalizePromptPrefix(observed.latestUserMessage);
-    if (latestPrefix && meta?.promptPrefix) {
-      return latestPrefix !== meta.promptPrefix;
+    if (latestPrefix) {
+      if (meta?.promptPrefix) {
+        return latestPrefix !== meta.promptPrefix;
+      }
+      // If we observed a concrete user message text and had no stored prompt baseline,
+      // treat it conservatively as a direct user turn.
+      return true;
     }
     if (observed.lastUserMessageAt) {
       const observedMs = Date.parse(observed.lastUserMessageAt);
@@ -305,9 +310,11 @@ export class RemoteWorkerMonitor {
         return observedMs > meta.managedAt + 2_000;
       }
     }
-    // If we have a prompt message and no stored baseline promptPrefix, assume user sent it.
-    // If neither latestUserMessage nor lastUserMessageAt is provided, default to user takeover.
-    return true;
+    // Neither a new user message text nor a newer lastUserMessageAt was observed
+    // (e.g. api.agents.list() snapshots omit lastUserMessageAt, or a subagent/background
+    // callback woke the parent without a new user message). Preserve managed ownership here;
+    // pollNow() will verify the real timeline user_message on the next inspect.
+    return false;
   }
 
   markHandedOff(
@@ -1105,16 +1112,22 @@ export class RemoteWorkerMonitor {
           const observedUserAt =
             typeof record.lastUserMessageAt === "string" ? record.lastUserMessageAt : null;
           const prevMeta = this.managedMeta.get(key);
+          const nextPromptPrefix =
+            prevMeta?.promptPrefix ?? entry.dispatchedPromptPrefix ?? latestUserPrefix ?? null;
+          const nextUserAt = observedUserAt ?? prevMeta?.lastUserMessageAt ?? null;
           if (
-            observedUserAt &&
-            (!prevMeta || prevMeta.lastUserMessageAt !== observedUserAt)
+            !prevMeta ||
+            prevMeta.promptPrefix !== nextPromptPrefix ||
+            prevMeta.lastUserMessageAt !== nextUserAt
           ) {
             this.managedMeta.set(key, {
               managedAt: prevMeta?.managedAt ?? entry.startedAt,
-              promptPrefix:
-                prevMeta?.promptPrefix ?? entry.dispatchedPromptPrefix ?? latestUserPrefix ?? null,
-              lastUserMessageAt: observedUserAt,
+              promptPrefix: nextPromptPrefix,
+              lastUserMessageAt: nextUserAt,
             });
+            if (!entry.dispatchedPromptPrefix && nextPromptPrefix) {
+              entry.dispatchedPromptPrefix = nextPromptPrefix;
+            }
             mutated = true;
           }
         }
