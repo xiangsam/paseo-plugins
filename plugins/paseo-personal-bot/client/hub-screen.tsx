@@ -257,6 +257,7 @@ export function PersonalBotHubScreen({
   const [lastReadAtByThread, setLastReadAtByThread] = useState<Record<string, number>>(() =>
     loadPersistedThreadReadAt(),
   );
+  const hasHydratedHubRef = useRef(false);
   const canFloatThreadsRight = !layout.compact && windowWidth >= 1120;
   const [selectedHostId, setSelectedHostId] = useState<string>("all");
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
@@ -308,28 +309,25 @@ export function PersonalBotHubScreen({
       hubStateCache.set(host.id, nextHub);
       setData(nextHub);
       // Seed read baseline for threads observed on first load so historical or empty
-      // 0-message threads never falsely show unread dots, while newly populated threads DO!
+      // 0-message threads NEVER falsely show unread dots, while truly newly-created
+      // message-bearing threads arriving AFTER initial hydration DO light up!
+      const isInitialHubLoad = !hasHydratedHubRef.current;
+      hasHydratedHubRef.current = true;
       setLastReadAtByThread((prev) => {
         let changed = false;
         const next = { ...prev };
-        const isFirstHydration = Object.keys(prev).length === 0;
         const now = Date.now();
         for (const th of res.botChats) {
           if (next[th.agentId] === undefined) {
             const rawTs = th.lastMessageAt || th.updatedAt;
             const updatedMs = Date.parse(rawTs);
-            if (th.hasMessages === false) {
+            if (th.hasMessages === false || isInitialHubLoad) {
               next[th.agentId] =
                 Math.max(now, Number.isFinite(updatedMs) ? updatedMs : now) + 10_000;
             } else {
-              const baseline = isFirstHydration
-                ? Number.isFinite(updatedMs)
-                  ? updatedMs + 1_000
-                  : now
-                : Number.isFinite(updatedMs)
-                  ? Math.max(0, updatedMs - 2_000)
-                  : 1;
-              next[th.agentId] = baseline;
+              next[th.agentId] = Number.isFinite(updatedMs)
+                ? Math.max(0, updatedMs - 2_000)
+                : 1;
             }
             changed = true;
           }
@@ -391,21 +389,48 @@ export function PersonalBotHubScreen({
     isUnifiedInbox && tab === "chat",
   );
 
-  // Mark active thread as read whenever selected or receiving new messages while open
+  // Mark active thread as read whenever selected or receiving new messages while open.
+  // When viewing Unified Inbox, also mark sibling threads currently displayed in Inbox as read
+  // so messages the user is already reading in Inbox never keep stale blue dots!
+  const unifiedFeedCountSig = useMemo(
+    () => unifiedFeeds.feeds.map((f) => `${f.thread.agentId}:${f.entries.length}`).join("|"),
+    [unifiedFeeds.feeds],
+  );
   useEffect(() => {
     if (!activeBotAgentId || tab !== "chat") return;
     const now = Date.now();
-    const rawTs = activeThread?.lastMessageAt || activeThread?.updatedAt;
-    const threadUpdatedMs = rawTs ? Date.parse(rawTs) : now;
-    const targetMs =
-      Math.max(now, Number.isFinite(threadUpdatedMs) ? threadUpdatedMs : now) + 2_000;
+    const toMark: Array<{ id: string; rawTs?: string | null }> = [
+      { id: activeBotAgentId, rawTs: activeThread?.lastMessageAt || activeThread?.updatedAt },
+    ];
+    if (isUnifiedInbox) {
+      for (const th of siblingThreads) {
+        toMark.push({ id: th.agentId, rawTs: th.lastMessageAt || th.updatedAt });
+      }
+    }
     setLastReadAtByThread((prev) => {
-      if ((prev[activeBotAgentId] ?? 0) >= targetMs - 1_500) return prev;
-      const next = { ...prev, [activeBotAgentId]: targetMs };
-      savePersistedThreadReadAt(next);
-      return next;
+      let changed = false;
+      const next = { ...prev };
+      for (const item of toMark) {
+        const threadUpdatedMs = item.rawTs ? Date.parse(item.rawTs) : now;
+        const targetMs =
+          Math.max(now, Number.isFinite(threadUpdatedMs) ? threadUpdatedMs : now) + 2_000;
+        if ((next[item.id] ?? 0) < targetMs - 1_500) {
+          next[item.id] = targetMs;
+          changed = true;
+        }
+      }
+      if (changed) savePersistedThreadReadAt(next);
+      return changed ? next : prev;
     });
-  }, [activeBotAgentId, activeThread, chat.entries.length, tab]);
+  }, [
+    activeBotAgentId,
+    activeThread,
+    chat.entries.length,
+    isUnifiedInbox,
+    siblingThreads,
+    tab,
+    unifiedFeedCountSig,
+  ]);
 
   const threadMetricsMap = useMemo(
     () =>

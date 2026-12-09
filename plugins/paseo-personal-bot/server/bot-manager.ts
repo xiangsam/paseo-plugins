@@ -1427,25 +1427,30 @@ export async function dispatchWorkerAcrossHosts(input: {
       modeIdOverride,
     });
   } else {
-    result = await bridge.callClientBridge(targetHost.serverId, "dispatch-worker", {
-      botAgentId,
-      ...(workspaceId?.trim() ? { workspaceId: workspaceId.trim() } : {}),
-      ...(projectPathOrId?.trim() ? { projectPathOrId: projectPathOrId.trim() } : {}),
-      taskTitle,
-      prompt: framedPrompt,
-      riskLevel,
-      ...(isolation ? { isolation } : {}),
-      ...(worktreeAction ? { worktreeAction } : {}),
-      ...(baseBranch?.trim() ? { baseBranch: baseBranch.trim() } : {}),
-      ...(branchName?.trim() ? { branchName: branchName.trim() } : {}),
-      providerOverride:
-        effectiveProviderOverride || settings.workerProvider || settings.provider,
-      ...(effectiveThinkingOptionId
-        ? { thinkingOptionId: effectiveThinkingOptionId }
-        : {}),
-      workerPermissionMode: settings.workerPermissionMode ?? "auto",
-      ...(modeIdOverride?.trim() ? { modeIdOverride: modeIdOverride.trim() } : {}),
-    });
+    result = await bridge.callClientBridge(
+      targetHost.serverId,
+      "dispatch-worker",
+      {
+        botAgentId,
+        ...(workspaceId?.trim() ? { workspaceId: workspaceId.trim() } : {}),
+        ...(projectPathOrId?.trim() ? { projectPathOrId: projectPathOrId.trim() } : {}),
+        taskTitle,
+        prompt: framedPrompt,
+        riskLevel,
+        ...(isolation ? { isolation } : {}),
+        ...(worktreeAction ? { worktreeAction } : {}),
+        ...(baseBranch?.trim() ? { baseBranch: baseBranch.trim() } : {}),
+        ...(branchName?.trim() ? { branchName: branchName.trim() } : {}),
+        providerOverride:
+          effectiveProviderOverride || settings.workerProvider || settings.provider,
+        ...(effectiveThinkingOptionId
+          ? { thinkingOptionId: effectiveThinkingOptionId }
+          : {}),
+        workerPermissionMode: settings.workerPermissionMode ?? "auto",
+        ...(modeIdOverride?.trim() ? { modeIdOverride: modeIdOverride.trim() } : {}),
+      },
+      90_000,
+    );
   }
 
   await appendDispatchCard(paseo, botAgentId, {
@@ -2472,9 +2477,14 @@ export async function archiveAgentAcrossHosts(
       const remoteApi = await paseo.hosts.client(host.serverId);
       await remoteApi.agents.ref(input.agentId).archive();
     } else {
-      await bridge.callClientBridge(host.serverId, "archive-agent", {
-        agentId: input.agentId,
-      });
+      await bridge.callClientBridge(
+        host.serverId,
+        "archive-agent",
+        {
+          agentId: input.agentId,
+        },
+        45_000,
+      );
     }
     return { ok: true, hostId: host.serverId, hostLabel: host.label };
   } catch (error) {
@@ -2517,6 +2527,7 @@ export async function archiveWorkspaceAcrossHosts(
       host.serverId,
       "archive-workspace",
       { workspaceId: input.workspaceId },
+      90_000,
     );
     if (res?.error) return { ok: false, error: res.error };
     return { ok: true, hostId: host.serverId, hostLabel: host.label, archivedAt: res?.archivedAt };

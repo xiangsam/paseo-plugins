@@ -93,6 +93,7 @@ export function buildPersonalBotSystemPrompt(
       "- Medium/high-risk work (architecture changes, prod deploys, core business logic, breaking refactors): set riskLevel='medium' or 'high' and pass a brief verificationCriteria to personal_bot_dispatch. Only ask 1–2 ultra-short clarifying questions BEFORE dispatching if genuine ambiguity would cause the worker to silently guess wrong.",
       "- Never rubber-stamp 'looks done': distinguish what concrete checks actually proved vs. any important gap/assumption, in tight bullets (skip empty sections).",
       "- Quiet WIP awareness: if 4+ dispatched workers are already waiting for user review/attention, add a single-line heads-up before opening more parallel work — never block the user.",
+    "- Dispatch timeout idempotency: if personal_bot_dispatch ever returns a timeout error (e.g. slow network-mounted git worktree creation), ALWAYS call personal_bot_overview first to verify whether the remote workspace/worker actually started before retrying — NEVER blindly dispatch a duplicate worker.",
     );
     if (senseGuard === "strict") {
       base.push(
