@@ -934,6 +934,36 @@ const UserMessageBlock = memo(function UserMessageBlock({
       }}
     >
       <View style={{ alignItems: "flex-end", maxWidth: compact ? "86%" : "85%" }}>
+        {quotedMessage ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 5,
+              marginBottom: 5,
+              paddingHorizontal: 4,
+              maxWidth: "100%",
+              opacity: 0.72,
+            }}
+          >
+            <Icon name="CornerUpLeft" size={11} color={theme.colors.foregroundMuted} />
+            <Text
+              numberOfLines={1}
+              style={[
+                {
+                  flexShrink: 1,
+                  minWidth: 0,
+                  color: theme.colors.foregroundMuted,
+                  fontSize: 11.5,
+                  lineHeight: 16,
+                },
+                typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
+              ]}
+            >
+              {quotedMessage.quote}
+            </Text>
+          </View>
+        ) : null}
         <View
           {...(Platform.OS === "web"
             ? ({ dataSet: { pbUserBubble: "1" } } as Record<string, unknown>)
@@ -968,42 +998,6 @@ const UserMessageBlock = memo(function UserMessageBlock({
                 handleMeasuredHeight(e.nativeEvent?.layout?.height ?? 0);
               }}
             >
-              {quotedMessage ? (
-                <View
-                  style={{
-                    flexDirection: "row",
-                    alignItems: "flex-start",
-                    gap: 6,
-                    marginBottom: 8,
-                    paddingHorizontal: 9,
-                    paddingVertical: 5,
-                    borderRadius: 8,
-                    borderLeftWidth: 2.5,
-                    borderLeftColor: theme.colors.accent,
-                    backgroundColor: theme.colors.surface1,
-                    opacity: 0.9,
-                  }}
-                >
-                  <View style={{ paddingTop: 2 }}>
-                    <Icon name="CornerUpLeft" size={11} color={theme.colors.accent} />
-                  </View>
-                  <Text
-                    numberOfLines={2}
-                    style={[
-                      {
-                        flex: 1,
-                        minWidth: 0,
-                        color: theme.colors.foregroundMuted,
-                        fontSize: Math.max(11.5, typography.content - 2),
-                        lineHeight: Math.max(16, typography.contentLineHeight - 4),
-                      },
-                      typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
-                    ]}
-                  >
-                    {quotedMessage.quote}
-                  </Text>
-                </View>
-              ) : null}
               <Text
                 selectable
                 style={[
@@ -2363,10 +2357,8 @@ export function BotChatView({
       {replyQuote ? (
         <View
           style={{
-            marginBottom: 8,
+            marginBottom: 6,
             borderRadius: 10,
-            borderLeftWidth: 3,
-            borderLeftColor: theme.colors.accent,
             borderWidth: 1,
             borderColor: theme.colors.border,
             backgroundColor: theme.colors.surface1,
@@ -2378,13 +2370,11 @@ export function BotChatView({
             gap: 8,
           }}
         >
-          <View style={{ flex: 1, minWidth: 0, gap: 1 }}>
-            <Text style={{ color: theme.colors.accent, fontSize: 11, fontWeight: "600" }}>
-              {t("replyingToLabel")}
-            </Text>
+          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <Icon name="CornerUpLeft" size={12} color={theme.colors.foregroundMuted} />
             <Text
               numberOfLines={1}
-              style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+              style={{ flex: 1, minWidth: 0, color: theme.colors.foregroundMuted, fontSize: 12 }}
             >
               {replyQuote.preview}
             </Text>
