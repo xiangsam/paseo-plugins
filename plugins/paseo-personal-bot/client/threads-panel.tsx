@@ -7,6 +7,7 @@ import {
   type BotChatThread,
   type HubProjectItem,
   type HubWorkerItem,
+  type HubWorkspaceItem,
 } from "../shared/contracts";
 
 type PluginTheme = PluginScreenProps["theme"];
@@ -127,7 +128,15 @@ function ThreadStatusGlyph({
 
   if (isBusy) {
     return (
-      <View style={{ width: 14, height: 14, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+      <View
+        style={{
+          width: 14,
+          height: 14,
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}
+      >
         {Platform.OS === "web" ? (
           <View
             testID="pb-live-spinner"
@@ -135,7 +144,7 @@ function ThreadStatusGlyph({
               width: 11,
               height: 11,
               borderRadius: 999,
-              borderWidth: 1.6,
+              borderWidth: 1.5,
               borderColor: withColorAlpha(theme.colors.accent, 0.22),
               borderTopColor: theme.colors.accent,
               borderRightColor: withColorAlpha(theme.colors.accent, 0.62),
@@ -150,11 +159,19 @@ function ThreadStatusGlyph({
 
   if (metrics.needsInputWorkers > 0) {
     return (
-      <View style={{ width: 14, height: 14, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+      <View
+        style={{
+          width: 14,
+          height: 14,
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}
+      >
         <View
           style={{
-            width: 6.5,
-            height: 6.5,
+            width: 6,
+            height: 6,
             borderRadius: 999,
             backgroundColor: theme.colors.statusWarning,
           }}
@@ -165,11 +182,19 @@ function ThreadStatusGlyph({
 
   if (metrics.failedWorkers > 0) {
     return (
-      <View style={{ width: 14, height: 14, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+      <View
+        style={{
+          width: 14,
+          height: 14,
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}
+      >
         <View
           style={{
-            width: 6.5,
-            height: 6.5,
+            width: 6,
+            height: 6,
             borderRadius: 999,
             backgroundColor: theme.colors.statusDanger,
           }}
@@ -180,11 +205,19 @@ function ThreadStatusGlyph({
 
   if (metrics.hasUnread && !isActive) {
     return (
-      <View style={{ width: 14, height: 14, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+      <View
+        style={{
+          width: 14,
+          height: 14,
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}
+      >
         <View
           style={{
-            width: 6.5,
-            height: 6.5,
+            width: 6,
+            height: 6,
             borderRadius: 999,
             backgroundColor: theme.colors.accent,
           }}
@@ -201,7 +234,16 @@ function ThreadStatusGlyph({
         : "MessageSquare";
 
   return (
-    <View style={{ width: 14, height: 14, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+    <View
+      style={{
+        width: 14,
+        height: 14,
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+        opacity: isActive ? 0.9 : 0.62,
+      }}
+    >
       <Icon
         name={iconName}
         size={12.5}
@@ -217,6 +259,7 @@ export interface ThreadsPanelProps {
   threads: readonly BotChatThread[];
   activeThreadId: string | null;
   workers: readonly HubWorkerItem[];
+  workspaces: readonly HubWorkspaceItem[];
   projects: readonly HubProjectItem[];
   lastReadAtByThread: Readonly<Record<string, number>>;
   busy: boolean;
@@ -232,6 +275,7 @@ export const ThreadsCardContent = memo(function ThreadsCardContent({
   threads,
   activeThreadId,
   workers,
+  workspaces,
   projects,
   lastReadAtByThread,
   busy,
@@ -264,220 +308,104 @@ export const ThreadsCardContent = memo(function ThreadsCardContent({
     return set;
   }, [threads]);
 
-  // Deduplicated known projects across all hosts that don't yet have a thread
+  // Rank suggested projects by live workspace recency so active projects (e.g. hot_graphv3,
+  // anime_director) surface first instead of dormant local folders.
   const suggestedProjects = useMemo(() => {
-    const seen = new Set<string>();
-    const out: string[] = [];
+    const activityByKey = new Map<string, { name: string; score: number }>();
+    for (const ws of workspaces) {
+      const name = ws.projectName?.trim();
+      const key = normalizeProjectThreadKey(name);
+      if (!name || !key || existingProjectKeys.has(key)) continue;
+      const ts = ws.lastActivityAt ? Date.parse(ws.lastActivityAt) : 0;
+      const boost = ws.runningCount > 0 ? 1e15 : ws.attentionCount > 0 ? 5e14 : 0;
+      const score = boost + (Number.isFinite(ts) ? ts : 0);
+      const prev = activityByKey.get(key);
+      if (!prev || score > prev.score) {
+        activityByKey.set(key, { name, score });
+      }
+    }
     for (const p of projects) {
       const name = p.displayName?.trim();
       const key = normalizeProjectThreadKey(name);
-      if (!name || !key || existingProjectKeys.has(key) || seen.has(key)) continue;
-      seen.add(key);
-      out.push(name);
+      if (!name || !key || existingProjectKeys.has(key) || activityByKey.has(key)) continue;
+      activityByKey.set(key, { name, score: 0 });
     }
-    return out.slice(0, 6);
-  }, [existingProjectKeys, projects]);
-
-  const totalRunningWorkers = useMemo(
-    () => workers.filter((w) => w.status === "running").length,
-    [workers],
-  );
-  const totalUnreadThreads = useMemo(() => {
-    let count = 0;
-    for (const m of metricsMap.values()) {
-      if (m.hasUnread) count += 1;
-    }
-    return count;
-  }, [metricsMap]);
+    const query = draftName.trim().toLowerCase();
+    return [...activityByKey.values()]
+      .filter((item) => !query || item.name.toLowerCase().includes(query))
+      .sort((a, b) => b.score - a.score)
+      .map((item) => item.name)
+      .slice(0, 5);
+  }, [draftName, existingProjectKeys, projects, workspaces]);
 
   const handleSubmitCreate = async () => {
     const name = draftName.trim();
     if (!name || busy) return;
-    const matchedProj = projects.find(
-      (p) => normalizeProjectThreadKey(p.displayName) === normalizeProjectThreadKey(name),
-    );
+    const matchedProj =
+      projects.find(
+        (p) => normalizeProjectThreadKey(p.displayName) === normalizeProjectThreadKey(name),
+      )?.displayName ??
+      workspaces.find(
+        (ws) => normalizeProjectThreadKey(ws.projectName) === normalizeProjectThreadKey(name),
+      )?.projectName;
     setDraftName("");
     setCreating(false);
     await onCreateThread({
-      title: matchedProj?.displayName || name,
-      ...(matchedProj ? { projectName: matchedProj.displayName } : {}),
+      title: matchedProj || name,
+      ...(matchedProj ? { projectName: matchedProj } : {}),
     });
   };
 
-  const hairlineColor = withColorAlpha(theme.colors.border, 0.58);
+  const hairline = withColorAlpha(theme.colors.border, 0.42);
+  const activeBg = withColorAlpha(theme.colors.foreground, 0.065);
+  const hoverBg = withColorAlpha(theme.colors.foreground, 0.04);
 
   return (
-    <View style={{ width: "100%" }}>
-      {/* Header */}
+    <View style={{ width: "100%", paddingVertical: 6 }}>
+      {/* Quiet top caption row */}
       <View
         style={{
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
           paddingHorizontal: 12,
-          paddingTop: 10,
-          paddingBottom: 8,
-          gap: 6,
+          paddingTop: 4,
+          paddingBottom: 6,
         }}
       >
         <Text
           style={{
             color: theme.colors.foregroundMuted,
-            fontSize: 11.5,
-            fontWeight: "600",
-            letterSpacing: 0.2,
+            fontSize: 11,
+            fontWeight: "500",
+            opacity: 0.72,
           }}
         >
           {t("threadsPanelTitle" as never)}
         </Text>
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 4 }}>
+        {onCollapse ? (
           <Pressable
-            disabled={busy}
-            onPress={() => setCreating((v) => !v)}
-            accessibilityLabel="New thread"
+            onPress={onCollapse}
+            accessibilityLabel="Hide threads panel"
             style={({ pressed }) => ({
-              width: 24,
-              height: 24,
+              width: 22,
+              height: 22,
               borderRadius: 6,
               alignItems: "center",
               justifyContent: "center",
-              backgroundColor:
-                creating || pressed ? withColorAlpha(theme.colors.surface2, 0.85) : "transparent",
+              opacity: pressed ? 0.95 : 0.55,
+              backgroundColor: pressed ? hoverBg : "transparent",
             })}
           >
-            <Icon
-              name={creating ? "X" : "Plus"}
-              size={13}
-              color={creating ? theme.colors.foreground : theme.colors.foregroundMuted}
-            />
+            <Icon name="PanelRightClose" size={12.5} color={theme.colors.foregroundMuted} />
           </Pressable>
-          {onCollapse ? (
-            <Pressable
-              onPress={onCollapse}
-              accessibilityLabel="Hide threads panel"
-              style={({ pressed }) => ({
-                width: 24,
-                height: 24,
-                borderRadius: 6,
-                alignItems: "center",
-                justifyContent: "center",
-                backgroundColor: pressed
-                  ? withColorAlpha(theme.colors.surface2, 0.85)
-                  : "transparent",
-              })}
-            >
-              <Icon name="PanelRightClose" size={13} color={theme.colors.foregroundMuted} />
-            </Pressable>
-          ) : null}
-        </View>
+        ) : null}
       </View>
-
-      {/* Optional inline create bar */}
-      {creating ? (
-        <View
-          style={{
-            paddingHorizontal: 10,
-            paddingBottom: 9,
-            gap: 6,
-            borderBottomWidth: 1,
-            borderBottomColor: hairlineColor,
-          }}
-        >
-          <View
-            style={{
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 6,
-              borderRadius: 8,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface0,
-              paddingHorizontal: 8,
-              paddingVertical: 4,
-            }}
-          >
-            <TextInput
-              value={draftName}
-              onChangeText={setDraftName}
-              placeholder={t("threadNewPlaceholder" as never)}
-              placeholderTextColor={theme.colors.foregroundMuted}
-              autoFocus
-              returnKeyType="done"
-              onSubmitEditing={() => void handleSubmitCreate()}
-              style={{
-                flex: 1,
-                minWidth: 0,
-                color: theme.colors.foreground,
-                fontSize: 12,
-                paddingVertical: 2,
-              }}
-            />
-            <Pressable
-              disabled={!draftName.trim() || busy}
-              onPress={() => void handleSubmitCreate()}
-              style={({ pressed }) => ({
-                paddingHorizontal: 7,
-                paddingVertical: 3,
-                borderRadius: 6,
-                backgroundColor: draftName.trim()
-                  ? pressed
-                    ? withColorAlpha(theme.colors.accent, 0.8)
-                    : theme.colors.accent
-                  : theme.colors.surface2,
-              })}
-            >
-              <Icon
-                name="CornerDownLeft"
-                size={11}
-                color={
-                  draftName.trim() ? theme.colors.accentForeground : theme.colors.foregroundMuted
-                }
-              />
-            </Pressable>
-          </View>
-          {suggestedProjects.length > 0 ? (
-            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 4 }}>
-              {suggestedProjects.map((projName) => (
-                <Pressable
-                  key={projName}
-                  disabled={busy}
-                  onPress={() => {
-                    setCreating(false);
-                    setDraftName("");
-                    void onCreateThread({ title: projName, projectName: projName });
-                  }}
-                  style={({ pressed }) => ({
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 3,
-                    paddingHorizontal: 7,
-                    paddingVertical: 3,
-                    borderRadius: 999,
-                    borderWidth: 1,
-                    borderColor: hairlineColor,
-                    backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
-                  })}
-                >
-                  <Icon name="Hash" size={10} color={theme.colors.foregroundMuted} />
-                  <Text
-                    numberOfLines={1}
-                    style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
-                  >
-                    {projName}
-                  </Text>
-                </Pressable>
-              ))}
-            </View>
-          ) : null}
-        </View>
-      ) : (
-        <View style={{ height: 1, backgroundColor: hairlineColor }} />
-      )}
 
       {/* Thread rows */}
       <ScrollView
-        style={{ maxHeight: 300 }}
-        contentContainerStyle={{ padding: 6, gap: 2 }}
+        style={{ maxHeight: 280 }}
+        contentContainerStyle={{ paddingHorizontal: 6, gap: 1 }}
         showsVerticalScrollIndicator={false}
       >
         {threads.map((thread) => {
@@ -500,13 +428,11 @@ export const ThreadsCardContent = memo(function ThreadsCardContent({
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                borderRadius: 8,
-                backgroundColor: isActive
-                  ? withColorAlpha(theme.colors.surface2, 0.92)
-                  : "transparent",
-                height: 31,
+                borderRadius: 7,
+                backgroundColor: isActive ? activeBg : "transparent",
+                height: 30,
                 paddingLeft: 8,
-                paddingRight: 6,
+                paddingRight: 7,
                 gap: 7,
               }}
             >
@@ -518,7 +444,7 @@ export const ThreadsCardContent = memo(function ThreadsCardContent({
                   height: "100%",
                   flexDirection: "row",
                   alignItems: "center",
-                  gap: 7,
+                  gap: 8,
                 }}
               >
                 <ThreadStatusGlyph
@@ -538,7 +464,7 @@ export const ThreadsCardContent = memo(function ThreadsCardContent({
                         ? theme.colors.foreground
                         : theme.colors.foregroundMuted,
                     fontSize: 12.5,
-                    fontWeight: isActive || metrics.hasUnread ? "600" : "400",
+                    fontWeight: isActive || metrics.hasUnread ? "500" : "400",
                   }}
                 >
                   {displayTitle}
@@ -548,7 +474,8 @@ export const ThreadsCardContent = memo(function ThreadsCardContent({
                     style={{
                       color: theme.colors.accent,
                       fontSize: 11,
-                      fontWeight: "600",
+                      fontWeight: "500",
+                      opacity: 0.9,
                       flexShrink: 0,
                     }}
                   >
@@ -558,8 +485,8 @@ export const ThreadsCardContent = memo(function ThreadsCardContent({
                   <Text
                     style={{
                       color: theme.colors.foregroundMuted,
-                      fontSize: 10.5,
-                      opacity: 0.72,
+                      fontSize: 11,
+                      opacity: 0.55,
                       flexShrink: 0,
                     }}
                   >
@@ -586,10 +513,11 @@ export const ThreadsCardContent = memo(function ThreadsCardContent({
                     borderRadius: 5,
                     alignItems: "center",
                     justifyContent: "center",
+                    opacity: confirming || pressed ? 1 : 0.55,
                     backgroundColor: confirming
-                      ? withColorAlpha(theme.colors.statusWarning, 0.2)
+                      ? withColorAlpha(theme.colors.statusWarning, 0.16)
                       : pressed
-                        ? theme.colors.surface0
+                        ? hoverBg
                         : "transparent",
                   })}
                 >
@@ -607,46 +535,143 @@ export const ThreadsCardContent = memo(function ThreadsCardContent({
         })}
       </ScrollView>
 
-      {/* Quiet footer summary (understated right-rail vibe) */}
+      {/* Hairline + calm "+ New thread" inline trigger (modeled after "+ Add project script") */}
       <View
         style={{
+          marginTop: 6,
+          paddingTop: 6,
           borderTopWidth: 1,
-          borderTopColor: hairlineColor,
-          paddingHorizontal: 12,
-          paddingVertical: 8,
-          gap: 4,
+          borderTopColor: hairline,
+          paddingHorizontal: 6,
         }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-            {t("threadActiveWorkersLabel" as never)}
-          </Text>
-          <Text
-            style={{
-              color: totalRunningWorkers > 0 ? theme.colors.accent : theme.colors.foregroundMuted,
-              fontSize: 11,
-              fontWeight: totalRunningWorkers > 0 ? "600" : "400",
-            }}
+        {!creating ? (
+          <Pressable
+            disabled={busy}
+            onPress={() => setCreating(true)}
+            style={({ pressed }) => ({
+              height: 29,
+              borderRadius: 7,
+              paddingHorizontal: 8,
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 8,
+              backgroundColor: pressed ? hoverBg : "transparent",
+              opacity: busy ? 0.45 : 0.78,
+            })}
           >
-            {totalRunningWorkers > 0 ? String(totalRunningWorkers) : t("threadAllQuietLabel" as never)}
-          </Text>
-        </View>
-        {totalUnreadThreads > 0 ? (
-          <View style={{ flexDirection: "row", alignItems: "center", justifyContent: "space-between" }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {t("threadUnreadLabel" as never)}
+            <Icon name="Plus" size={12.5} color={theme.colors.foregroundMuted} />
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
+              {t("threadNewAction" as never)}
             </Text>
-            <Text
+          </Pressable>
+        ) : (
+          <View style={{ gap: 2 }}>
+            {/* Single borderless input row (zero nested boxes, zero browser focus ring) */}
+            <View
               style={{
-                color: theme.colors.accent,
-                fontSize: 11,
-                fontWeight: "600",
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                height: 30,
+                paddingHorizontal: 8,
+                borderBottomWidth: 1,
+                borderBottomColor: withColorAlpha(theme.colors.accent, 0.55),
               }}
             >
-              {totalUnreadThreads}
-            </Text>
+              <Icon name="Hash" size={11.5} color={theme.colors.foregroundMuted} />
+              <TextInput
+                testID="pb-thread-input"
+                value={draftName}
+                onChangeText={setDraftName}
+                placeholder={t("threadNewPlaceholder" as never)}
+                placeholderTextColor={withColorAlpha(theme.colors.foregroundMuted, 0.65)}
+                autoFocus
+                returnKeyType="done"
+                onSubmitEditing={() => void handleSubmitCreate()}
+                style={[
+                  {
+                    flex: 1,
+                    minWidth: 0,
+                    color: theme.colors.foreground,
+                    fontSize: 12.5,
+                    paddingVertical: 0,
+                    paddingHorizontal: 0,
+                    borderWidth: 0,
+                    backgroundColor: "transparent",
+                  },
+                  Platform.OS === "web"
+                    ? ({
+                        outlineStyle: "none",
+                        outlineWidth: 0,
+                        boxShadow: "none",
+                      } as never)
+                    : null,
+                ]}
+              />
+              <Pressable
+                onPress={() => {
+                  setCreating(false);
+                  setDraftName("");
+                }}
+                accessibilityLabel="Cancel new thread"
+                style={({ pressed }) => ({
+                  width: 20,
+                  height: 20,
+                  borderRadius: 5,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  opacity: pressed ? 0.95 : 0.55,
+                })}
+              >
+                <Icon name="X" size={11.5} color={theme.colors.foregroundMuted} />
+              </Pressable>
+            </View>
+
+            {/* Clean borderless project quick-pick rows (ranked by live activity) */}
+            {suggestedProjects.length > 0 ? (
+              <View style={{ paddingTop: 4, gap: 1 }}>
+                {suggestedProjects.map((projName) => (
+                  <Pressable
+                    key={projName}
+                    disabled={busy}
+                    onPress={() => {
+                      setCreating(false);
+                      setDraftName("");
+                      void onCreateThread({ title: projName, projectName: projName });
+                    }}
+                    style={({ pressed }) => ({
+                      height: 28,
+                      borderRadius: 7,
+                      paddingHorizontal: 8,
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 8,
+                      backgroundColor: pressed ? hoverBg : "transparent",
+                    })}
+                  >
+                    <Icon
+                      name="Hash"
+                      size={11.5}
+                      color={withColorAlpha(theme.colors.foregroundMuted, 0.58)}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      ellipsizeMode="tail"
+                      style={{
+                        flex: 1,
+                        color: theme.colors.foregroundMuted,
+                        fontSize: 12,
+                      }}
+                    >
+                      {projName}
+                    </Text>
+                  </Pressable>
+                ))}
+              </View>
+            ) : null}
           </View>
-        ) : null}
+        )}
       </View>
     </View>
   );

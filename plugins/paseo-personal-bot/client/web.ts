@@ -261,6 +261,13 @@ export function ensureWebButterflyStyles(): void {
     animation: pb-radar-pulse 1.85s cubic-bezier(0.22, 1, 0.36, 1) infinite;
   }
 }
+[data-testid="pb-thread-input"],
+[data-testid="pb-thread-input"]:focus,
+[data-testid="pb-thread-input"]:focus-visible {
+  outline: none !important;
+  box-shadow: none !important;
+  border-color: transparent !important;
+}
 `;
   style.textContent = css;
   doc.head.appendChild(style);

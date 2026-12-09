@@ -979,24 +979,20 @@ export function PersonalBotHubScreen({
               style={[
                 {
                   position: "absolute",
-                  top: 56,
-                  right: 20,
-                  width: 232,
+                  top: 60,
+                  right: 22,
+                  width: 224,
                   zIndex: 20,
                   borderRadius: 12,
                   borderWidth: 1,
-                  borderColor: withColorAlpha(theme.colors.border, 0.78),
-                  backgroundColor: withColorAlpha(theme.colors.surface1, 0.84),
-                  shadowColor: "#000",
-                  shadowOpacity: 0.24,
-                  shadowRadius: 16,
-                  shadowOffset: { width: 0, height: 6 },
+                  borderColor: withColorAlpha(theme.colors.border, 0.45),
+                  backgroundColor: withColorAlpha(theme.colors.surface1, 0.72),
                   overflow: "hidden",
                 },
                 Platform.OS === "web"
                   ? ({
-                      backdropFilter: "blur(18px) saturate(140%)",
-                      WebkitBackdropFilter: "blur(18px) saturate(140%)",
+                      backdropFilter: "blur(16px) saturate(130%)",
+                      WebkitBackdropFilter: "blur(16px) saturate(130%)",
                     } as never)
                   : null,
               ]}
@@ -1007,6 +1003,7 @@ export function PersonalBotHubScreen({
                 threads={botThreads}
                 activeThreadId={activeBotAgentId}
                 workers={data?.dispatchedWorkers ?? []}
+                workspaces={data?.workspaces ?? []}
                 projects={data?.projects ?? []}
                 lastReadAtByThread={lastReadAtByThread}
                 busy={busy}
@@ -1840,6 +1837,7 @@ export function PersonalBotHubScreen({
         threads={botThreads}
         activeThreadId={activeBotAgentId}
         workers={data?.dispatchedWorkers ?? []}
+        workspaces={data?.workspaces ?? []}
         projects={data?.projects ?? []}
         lastReadAtByThread={lastReadAtByThread}
         busy={busy}
