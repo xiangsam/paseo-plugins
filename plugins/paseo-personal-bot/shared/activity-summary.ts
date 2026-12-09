@@ -339,14 +339,32 @@ export function extractToolDetailText(detail: unknown, error: unknown): string {
 }
 
 export type ChatFeedBlock =
-  | { kind: "user"; key: string; text: string }
-  | { kind: "assistant"; key: string; text: string }
-  | { kind: "activity_group"; key: string; items: ActivityStepItem[]; sealed: boolean }
-  | { kind: "dispatch"; key: string; data: DispatchCardData; wakeKind?: "worker" | "sync" };
+  | { kind: "user"; key: string; text: string; timestampMs?: number }
+  | { kind: "assistant"; key: string; text: string; timestampMs?: number }
+  | { kind: "activity_group"; key: string; items: ActivityStepItem[]; sealed: boolean; timestampMs?: number }
+  | { kind: "dispatch"; key: string; data: DispatchCardData; wakeKind?: "worker" | "sync"; timestampMs?: number };
 
 export interface TimelineEntryLike {
   seqStart: number;
+  timestamp?: string;
   item: Record<string, unknown>;
+}
+
+export interface ThreadFeedSourceMeta {
+  agentId: string;
+  title: string;
+  threadKind: "general" | "project" | "custom";
+  projectName?: string | null;
+}
+
+export type MergedChatFeedBlock = ChatFeedBlock & {
+  sourceThread?: ThreadFeedSourceMeta;
+};
+
+function parseEntryTimestampMs(ts: string | undefined): number | undefined {
+  if (!ts) return undefined;
+  const ms = Date.parse(ts);
+  return Number.isFinite(ms) ? ms : undefined;
 }
 
 /**
@@ -362,6 +380,7 @@ export function buildChatFeedBlocks(
   const blocks: ChatFeedBlock[] = [];
   let pendingActivity: ActivityStepItem[] = [];
   let pendingActivityKey = "";
+  let pendingActivityTs: number | undefined;
 
   const flushPendingActivity = (sealed: boolean) => {
     if (pendingActivity.length === 0) return;
@@ -370,20 +389,26 @@ export function buildChatFeedBlocks(
       key: pendingActivityKey,
       items: pendingActivity,
       sealed,
+      ...(pendingActivityTs !== undefined ? { timestampMs: pendingActivityTs } : {}),
     });
     pendingActivity = [];
     pendingActivityKey = "";
+    pendingActivityTs = undefined;
   };
 
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
     const item = entry.item;
     const type = typeof item.type === "string" ? item.type : "";
+    const entryTs = parseEntryTimestampMs(entry.timestamp);
 
     if (type === "reasoning") {
       const text = typeof item.text === "string" ? item.text.trim() : "";
       if (text) {
-        if (!pendingActivityKey) pendingActivityKey = `ag-${entry.seqStart}`;
+        if (!pendingActivityKey) {
+          pendingActivityKey = `ag-${entry.seqStart}`;
+          pendingActivityTs = entryTs;
+        }
         pendingActivity.push({
           kind: "reasoning",
           key: `r-${entry.seqStart}-${i}`,
@@ -396,7 +421,10 @@ export function buildChatFeedBlocks(
     if (type === "tool_call") {
       const name = typeof item.name === "string" ? item.name : "tool";
       const status = typeof item.status === "string" ? item.status : "completed";
-      if (!pendingActivityKey) pendingActivityKey = `ag-${entry.seqStart}`;
+      if (!pendingActivityKey) {
+        pendingActivityKey = `ag-${entry.seqStart}`;
+        pendingActivityTs = entryTs;
+      }
       pendingActivity.push({
         kind: "tool_call",
         key: `tc-${entry.seqStart}-${i}`,
@@ -426,14 +454,24 @@ export function buildChatFeedBlocks(
         }
         continue;
       }
-      blocks.push({ kind: "user", key: `u-${entry.seqStart}`, text });
+      blocks.push({
+        kind: "user",
+        key: `u-${entry.seqStart}`,
+        text,
+        ...(entryTs !== undefined ? { timestampMs: entryTs } : {}),
+      });
       continue;
     }
 
     if (type === "assistant_message") {
       const text = typeof item.text === "string" ? item.text : "";
       if (text.trim()) {
-        blocks.push({ kind: "assistant", key: `a-${entry.seqStart}`, text });
+        blocks.push({
+          kind: "assistant",
+          key: `a-${entry.seqStart}`,
+          text,
+          ...(entryTs !== undefined ? { timestampMs: entryTs } : {}),
+        });
       }
       continue;
     }
@@ -445,6 +483,7 @@ export function buildChatFeedBlocks(
           kind: "dispatch",
           key: `p-${entry.seqStart}`,
           data: parsed.data,
+          ...(entryTs !== undefined ? { timestampMs: entryTs } : {}),
         });
       }
     }
@@ -452,4 +491,55 @@ export function buildChatFeedBlocks(
 
   flushPendingActivity(false);
   return blocks;
+}
+
+/**
+ * Merges multiple commander thread timelines into one chronological Unified Inbox feed
+ * while keeping each thread's internal turn sequence intact and tagging every block
+ * with its originating thread metadata.
+ */
+export function mergeThreadFeedBlocks(
+  sources: ReadonlyArray<{
+    thread: ThreadFeedSourceMeta;
+    entries: readonly TimelineEntryLike[];
+  }>,
+): MergedChatFeedBlock[] {
+  const collected: Array<{
+    block: MergedChatFeedBlock;
+    sortTs: number;
+    threadIdx: number;
+    blockIdx: number;
+  }> = [];
+
+  for (let threadIdx = 0; threadIdx < sources.length; threadIdx++) {
+    const src = sources[threadIdx]!;
+    const rawBlocks = buildChatFeedBlocks(src.entries);
+    let lastTs = 0;
+    for (let blockIdx = 0; blockIdx < rawBlocks.length; blockIdx++) {
+      const b = rawBlocks[blockIdx]!;
+      const sortTs =
+        typeof b.timestampMs === "number" && Number.isFinite(b.timestampMs)
+          ? Math.max(lastTs, b.timestampMs)
+          : lastTs;
+      lastTs = sortTs;
+      collected.push({
+        block: {
+          ...b,
+          key: `${src.thread.agentId}:${b.key}`,
+          sourceThread: src.thread,
+        },
+        sortTs,
+        threadIdx,
+        blockIdx,
+      });
+    }
+  }
+
+  collected.sort((a, b) => {
+    if (a.sortTs !== b.sortTs) return a.sortTs - b.sortTs;
+    if (a.threadIdx !== b.threadIdx) return a.threadIdx - b.threadIdx;
+    return a.blockIdx - b.blockIdx;
+  });
+
+  return collected.map((item) => item.block);
 }

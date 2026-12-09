@@ -71,10 +71,16 @@ export function computeThreadMetrics(
   let generalId: string | null = null;
 
   for (const thread of threads) {
-    const updatedMs = Date.parse(thread.updatedAt);
+    // Empty threads with 0 real messages can NEVER show a false unread dot.
+    const effectiveIso =
+      thread.hasMessages === false
+        ? null
+        : thread.lastMessageAt || thread.updatedAt;
+    const updatedMs = effectiveIso ? Date.parse(effectiveIso) : Number.NaN;
     const lastReadMs = lastReadAtByThread[thread.agentId] ?? 0;
     const hasUnread =
       thread.agentId !== activeThreadId &&
+      thread.hasMessages !== false &&
       Number.isFinite(updatedMs) &&
       lastReadMs > 0 &&
       updatedMs > lastReadMs + 1_000;
@@ -483,7 +489,9 @@ export const ThreadsCardContent = memo(function ThreadsCardContent({
                   >
                     {metrics.runningWorkers}
                   </Text>
-                ) : !isActive || isGeneral ? (
+                ) : (!isActive || isGeneral) &&
+                  (thread.hasMessages !== false &&
+                    Boolean(thread.lastMessageAt || thread.updatedAt)) ? (
                   <Text
                     style={{
                       color: theme.colors.foregroundMuted,
@@ -492,7 +500,7 @@ export const ThreadsCardContent = memo(function ThreadsCardContent({
                       flexShrink: 0,
                     }}
                   >
-                    {formatCompactAge(thread.updatedAt)}
+                    {formatCompactAge(thread.lastMessageAt || thread.updatedAt)}
                   </Text>
                 ) : null}
               </Pressable>

@@ -12,6 +12,7 @@ import { Animated, Easing, Platform, Pressable, Text, View } from "react-native"
 import {
   BOT_ROLE_COMMANDER,
   BOT_ROLE_LABEL,
+  getDelegatedParentAgentId,
   getHubStateRpc,
   isDelegatedSubagent,
   PERSONAL_BOT_HUB_SCREEN_ID,
@@ -58,6 +59,9 @@ interface TrackedAgentMeta {
   id: string;
   isCommander: boolean;
   isDispatchedWorker: boolean;
+  isDelegatedChild: boolean;
+  delegatedParentId: string | null;
+  hasBackgroundWork: boolean;
   status: BotLiveStatus;
   updatedAtMs: number;
   archived: boolean;
@@ -83,17 +87,24 @@ function classifyAgentSnapshot(
     requiresAttention?: unknown;
     attentionReason?: unknown;
     pendingPermissions?: readonly unknown[];
+    backgroundWork?: { count?: unknown } | null;
     updatedAt?: unknown;
     labels?: Record<string, string>;
+    parentAgentId?: unknown;
+    internal?: unknown;
   };
   if (typeof a.id !== "string" || !a.id) return null;
-  if (isDelegatedSubagent(a)) return null;
+  const isDelegatedChild = isDelegatedSubagent(a);
+  const delegatedParentId = isDelegatedChild ? getDelegatedParentAgentId(a) : null;
 
   const labels = a.labels ?? {};
-  const isCommander = labels[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER;
-  // Unified ownership: count ALL active non-commander sessions (Bot-dispatched, user-created,
-  // or CLI-imported) when running or waiting for approval so the sidebar reflects full reality.
-  const isDispatchedWorker = !isCommander;
+  const isCommander = !isDelegatedChild && labels[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER;
+  // Unified ownership: count ALL active non-commander, non-subagent sessions when running
+  // or waiting for approval so the sidebar reflects full reality across all hosts.
+  const isDispatchedWorker = !isCommander && !isDelegatedChild;
+  const bgCount =
+    a.backgroundWork && typeof a.backgroundWork.count === "number" ? a.backgroundWork.count : 0;
+  const hasBackgroundWork = bgCount > 0;
 
   const archived = Boolean(a.archivedAt);
   const pendingCount = Array.isArray(a.pendingPermissions) ? a.pendingPermissions.length : 0;
@@ -111,6 +122,9 @@ function classifyAgentSnapshot(
     id: a.id,
     isCommander,
     isDispatchedWorker,
+    isDelegatedChild,
+    delegatedParentId,
+    hasBackgroundWork,
     status,
     updatedAtMs,
     archived,
@@ -329,27 +343,52 @@ export function PersonalBotSidebarItem({
     const recompute = () => {
       if (disposed) return;
 
-      let bestCommander: TrackedAgentMeta | null = null;
+      let anyCommanderRunning = false;
+      let anyCommanderNeedsInput = false;
+      let anyCommanderFailed = false;
+      let latestCommanderUpdatedAtMs = 0;
       let runningWorkers = 0;
       let attentionWorkers = 0;
 
       for (const [serverId, map] of byHost.entries()) {
+        // Track parents that currently have active delegated subagents on the same host
+        const parentsWithRunningChild = new Set<string>();
+        for (const item of map.values()) {
+          if (item.archived) continue;
+          if (item.isDelegatedChild && item.delegatedParentId && item.status === "running") {
+            parentsWithRunningChild.add(item.delegatedParentId);
+          }
+        }
+
         for (const item of map.values()) {
           if (item.archived) continue;
           if (item.isCommander && serverId === host?.id) {
-            if (!bestCommander || item.updatedAtMs > bestCommander.updatedAtMs) {
-              bestCommander = item;
+            if (item.status === "running") anyCommanderRunning = true;
+            else if (item.status === "needs_input") anyCommanderNeedsInput = true;
+            else if (item.status === "failed") anyCommanderFailed = true;
+            if (item.updatedAtMs > latestCommanderUpdatedAtMs) {
+              latestCommanderUpdatedAtMs = item.updatedAtMs;
             }
           }
           if (item.isDispatchedWorker) {
+            const effectivelyRunning =
+              item.status === "running" ||
+              (item.status !== "failed" &&
+                (item.hasBackgroundWork || parentsWithRunningChild.has(item.id)));
             if (item.status === "needs_input") attentionWorkers += 1;
-            else if (item.status === "running") runningWorkers += 1;
+            else if (effectivelyRunning) runningWorkers += 1;
           }
         }
       }
 
-      const nextStatus: BotLiveStatus = bestCommander?.status ?? "idle";
-      const nextUpdatedAtMs = bestCommander?.updatedAtMs ?? 0;
+      const nextStatus: BotLiveStatus = anyCommanderRunning
+        ? "running"
+        : anyCommanderNeedsInput
+          ? "needs_input"
+          : anyCommanderFailed
+            ? "failed"
+            : "idle";
+      const nextUpdatedAtMs = latestCommanderUpdatedAtMs;
 
       if (seenUpdatedAtRef.current === null && nextUpdatedAtMs > 0) {
         // Initialize baseline on first hydration so cold launch does not show a stale unread dot
@@ -426,7 +465,7 @@ export function PersonalBotSidebarItem({
         void api.agents
           .list({
             scope: "active",
-            ...(isBotHost ? { includeBackground: true } : {}),
+            includeBackground: true,
             subscribe: {},
           })
           .then((res) => {

@@ -57,6 +57,8 @@ export const BUILTIN_ROUTINES: RoutineItem[] = [
 /**
  * Reconciles saved routines with current canonical built-ins:
  * - Drops deprecated, untouched (disabled & never-run) built-ins so unused legacy sweeps don't clutter the UI.
+ * - Upgrades outdated canonical built-in prompts (e.g. legacy MEMORY-only upkeep -> PROJECTS + MEMORY tidy)
+ *   while strictly preserving the user's enabled state, schedule, notifyOnRun, and run history.
  * - Preserves any routine the user enabled, ran, or created manually.
  * - Ensures all current canonical built-ins exist.
  */
@@ -66,6 +68,7 @@ export function reconcileLoadedRoutines(items: RoutineItem[]): {
 } {
   let changed = false;
   const kept: RoutineItem[] = [];
+  const canonicalById = new Map(BUILTIN_ROUTINES.map((b) => [b.id, b]));
 
   for (const r of items) {
     if (
@@ -74,6 +77,21 @@ export function reconcileLoadedRoutines(items: RoutineItem[]): {
       !r.enabled &&
       r.lastRunAt === null
     ) {
+      changed = true;
+      continue;
+    }
+    const canonical = r.builtIn ? canonicalById.get(r.id) : undefined;
+    if (
+      canonical &&
+      (r.id === BUILTIN_MEMORY_UPKEEP_ID &&
+        !r.prompt.includes("personal_bot_projects_read"))
+    ) {
+      kept.push({
+        ...r,
+        title: canonical.title,
+        description: canonical.description,
+        prompt: canonical.prompt,
+      });
       changed = true;
       continue;
     }
@@ -285,10 +303,11 @@ export class RoutineScheduler {
       await this.persist();
 
       if (routine.notifyOnRun) {
+        const botTitle = settings.botName?.trim() || "Vesper";
         await this.notifications
           .send({
-            title: `${settings.botName || "Personal Bot"} · ${routine.title}`,
-            body: "Scheduled routine started in Personal Bot.",
+            title: `${botTitle} · ${routine.title}`,
+            body: `Scheduled routine started in ${botTitle}.`,
             key: `pb-routine-${routine.id}-${now.getTime()}`,
             open: { type: "screen", screenId: PERSONAL_BOT_HUB_SCREEN_ID },
           })

@@ -337,6 +337,8 @@ export const BotChatThreadSchema = z.object({
   status: z.string(),
   provider: z.string(),
   updatedAt: z.string(),
+  hasMessages: z.boolean().optional(),
+  lastMessageAt: z.string().nullable().optional(),
   threadKind: BotThreadKindSchema.default("general"),
   projectKey: z.string().nullable().optional(),
   projectName: z.string().nullable().optional(),

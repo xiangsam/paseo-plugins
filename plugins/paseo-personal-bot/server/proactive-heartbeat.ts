@@ -7,7 +7,11 @@ import type {
   HubWorkspaceItem,
   PersonalBotSettings,
 } from "../shared/contracts";
-import { buildMultiHostHubState, ensureCommanderBot } from "./bot-manager";
+import {
+  buildMultiHostHubState,
+  ensureCommanderBot,
+  resolveCommanderThreadForProject,
+} from "./bot-manager";
 import type { MultiHostBridge } from "./host-bridge";
 import { readProjects } from "./memory-store";
 
@@ -55,6 +59,7 @@ export interface FailedWorkerSignal {
   hostLabel: string;
   workspaceId: string;
   workspaceName: string;
+  projectName?: string | null;
   agentId: string;
   title: string;
   updatedAt: string;
@@ -86,6 +91,12 @@ export interface ProactiveHeartbeatOptions {
     botAgentId: string,
     prompt: string,
   ) => Promise<void>;
+  resolveProjectBotAgentId?: (
+    paseo: PaseoApi,
+    settings: PersonalBotSettings,
+    projectName: string,
+    fallbackBotAgentId: string,
+  ) => Promise<string | null>;
 }
 
 const PLACEHOLDER_RE =
@@ -202,6 +213,12 @@ export class ProactiveHeartbeat {
     botAgentId: string,
     prompt: string,
   ) => Promise<void>;
+  private readonly resolveProjectBotAgentIdFn: (
+    paseo: PaseoApi,
+    settings: PersonalBotSettings,
+    projectName: string,
+    fallbackBotAgentId: string,
+  ) => Promise<string | null>;
 
   constructor(
     private readonly readSettings: () => Promise<PersonalBotSettings>,
@@ -220,7 +237,25 @@ export class ProactiveHeartbeat {
       (async (paseo, settings) => {
         const hub = await buildMultiHostHubState(paseo, this.bridge, settings);
         let botUpdatedAtMs: number | null = null;
-        if (hub.bot?.agentId) {
+        let anyThreadRunning = false;
+        const threadIds = hub.botChats.length > 0
+          ? hub.botChats
+          : hub.bot
+            ? [{ agentId: hub.bot.agentId, status: hub.bot.status, updatedAt: "", lastMessageAt: null }]
+            : [];
+        for (const th of threadIds) {
+          if (th.status === "running" || th.status === "initializing") {
+            anyThreadRunning = true;
+          }
+          const rawTs = th.lastMessageAt || th.updatedAt;
+          if (typeof rawTs === "string" && rawTs) {
+            const parsed = Date.parse(rawTs);
+            if (!Number.isNaN(parsed)) {
+              botUpdatedAtMs = botUpdatedAtMs === null ? parsed : Math.max(botUpdatedAtMs, parsed);
+            }
+          }
+        }
+        if (botUpdatedAtMs === null && hub.bot?.agentId) {
           const snap = await paseo.agents.ref(hub.bot.agentId).refresh().catch(() => null);
           const rawTs = snap?.agent?.updatedAt;
           if (typeof rawTs === "string") {
@@ -229,7 +264,12 @@ export class ProactiveHeartbeat {
           }
         }
         return {
-          bot: hub.bot ? { agentId: hub.bot.agentId, status: hub.bot.status } : null,
+          bot: hub.bot
+            ? {
+                agentId: hub.bot.agentId,
+                status: anyThreadRunning ? "running" : hub.bot.status,
+              }
+            : null,
           botUpdatedAtMs,
           workspaces: hub.workspaces,
         };
@@ -244,6 +284,17 @@ export class ProactiveHeartbeat {
           targetId = ensured.agentId;
         }
         await paseo.agents.ref(targetId).send(prompt);
+      });
+    this.resolveProjectBotAgentIdFn =
+      options?.resolveProjectBotAgentId ??
+      (async (paseo, settings, projectName, fallbackBotAgentId) => {
+        const routed = await resolveCommanderThreadForProject(
+          paseo,
+          settings,
+          projectName,
+          fallbackBotAgentId,
+        ).catch(() => null);
+        return routed?.agentId ?? null;
       });
   }
 
@@ -379,6 +430,7 @@ export class ProactiveHeartbeat {
               hostLabel: ws.hostLabel,
               workspaceId: ws.id,
               workspaceName: ws.title,
+              projectName: ws.projectName || null,
               agentId: ag.agentId,
               title: ag.title || ws.title,
               updatedAt: ag.updatedAt,
@@ -404,46 +456,92 @@ export class ProactiveHeartbeat {
         return { triggered: false, staleDecisions: [], failedWorkers: [] };
       }
 
-      const prompt = buildProactiveHeartbeatPrompt({
-        staleDecisions,
-        failedWorkers,
-        idleMinutes: Math.max(1, Math.round(this.idleThresholdMs / 60_000)),
-      });
+      const idleMinutes = Math.max(1, Math.round(this.idleThresholdMs / 60_000));
+      // Route failed workers to their matching project threads while keeping global
+      // Needs Your Call reminders in the Inbox (general) thread.
+      const deliveries = new Map<
+        string,
+        { staleDecisions: ParsedDecisionItem[]; failedWorkers: FailedWorkerSignal[] }
+      >();
+      const pushDelivery = (
+        targetAgentId: string,
+        patch: { decision?: ParsedDecisionItem; failedWorker?: FailedWorkerSignal },
+      ) => {
+        let bucket = deliveries.get(targetAgentId);
+        if (!bucket) {
+          bucket = { staleDecisions: [], failedWorkers: [] };
+          deliveries.set(targetAgentId, bucket);
+        }
+        if (patch.decision) bucket.staleDecisions.push(patch.decision);
+        if (patch.failedWorker) bucket.failedWorkers.push(patch.failedWorker);
+      };
 
-      try {
-        await this.sendWakePromptFn(this.livePaseo, settings, hub.bot.agentId, prompt);
-      } catch {
-        // Persist firstSeenAt tracking even if wake fails, but do NOT mark reminded/investigated
+      for (const d of staleDecisions) {
+        pushDelivery(hub.bot.agentId, { decision: d });
+      }
+      for (const fw of failedWorkers) {
+        let targetId = hub.bot.agentId;
+        if (fw.projectName) {
+          const routedId = await this.resolveProjectBotAgentIdFn(
+            this.livePaseo,
+            settings,
+            fw.projectName,
+            hub.bot.agentId,
+          ).catch(() => null);
+          if (routedId) targetId = routedId;
+        }
+        pushDelivery(targetId, { failedWorker: fw });
+      }
+
+      const deliveredDecisions: ParsedDecisionItem[] = [];
+      const deliveredWorkers: FailedWorkerSignal[] = [];
+
+      for (const [targetAgentId, bucket] of deliveries.entries()) {
+        const prompt = buildProactiveHeartbeatPrompt({
+          staleDecisions: bucket.staleDecisions,
+          failedWorkers: bucket.failedWorkers,
+          idleMinutes,
+        });
+        try {
+          await this.sendWakePromptFn(this.livePaseo, settings, targetAgentId, prompt);
+          deliveredDecisions.push(...bucket.staleDecisions);
+          deliveredWorkers.push(...bucket.failedWorkers);
+        } catch {
+          // Keep failed delivery un-marked so next heartbeat retries cleanly
+        }
+      }
+
+      if (deliveredDecisions.length === 0 && deliveredWorkers.length === 0) {
         if (stateMutated) {
           await this.saveState(state);
         }
         return { triggered: false, staleDecisions: [], failedWorkers: [] };
       }
 
-      for (const item of staleDecisions) {
+      for (const item of deliveredDecisions) {
         const tracked = state.decisions[item.key];
         if (tracked) {
           tracked.lastRemindedAt = now;
           tracked.remindedCount += 1;
         }
       }
-      for (const fw of failedWorkers) {
+      for (const fw of deliveredWorkers) {
         state.investigatedErrors[fw.signature] = now;
       }
       await this.saveState(state);
 
       const reason =
-        staleDecisions.length > 0 && failedWorkers.length > 0
+        deliveredDecisions.length > 0 && deliveredWorkers.length > 0
           ? "combined"
-          : staleDecisions.length > 0
+          : deliveredDecisions.length > 0
             ? "stale_decisions"
             : "failed_workers";
 
       return {
         triggered: true,
         reason,
-        staleDecisions,
-        failedWorkers,
+        staleDecisions: deliveredDecisions,
+        failedWorkers: deliveredWorkers,
       };
     } finally {
       this.running = false;

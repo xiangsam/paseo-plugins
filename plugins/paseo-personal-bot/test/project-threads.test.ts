@@ -21,8 +21,14 @@ import {
   listCommanderAgents,
   resolveCommanderThreadForProject,
 } from "../server/bot-manager";
+import { mergeThreadFeedBlocks } from "../shared/activity-summary";
 import { CommanderWaker } from "../server/commander-wake";
 import { MultiHostBridge } from "../server/host-bridge";
+import { ProactiveHeartbeat } from "../server/proactive-heartbeat";
+import {
+  BUILTIN_MEMORY_UPKEEP_ID,
+  reconcileLoadedRoutines,
+} from "../server/routine-scheduler";
 import { RemoteWorkerMonitor } from "../server/worker-monitor";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -314,6 +320,171 @@ describe("Project Threads & Auto-Routing", () => {
     } finally {
       monitor.dispose();
       waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("merges Inbox and sibling project thread feeds chronologically while tagging source threads", () => {
+    const merged = mergeThreadFeedBlocks([
+      {
+        thread: { agentId: "bot-general", title: "Vesper", threadKind: "general", projectName: null },
+        entries: [
+          {
+            seqStart: 1,
+            timestamp: "2026-12-09T10:00:00Z",
+            item: { type: "user_message", text: "Check all projects" },
+          },
+          {
+            seqStart: 2,
+            timestamp: "2026-12-09T10:00:05Z",
+            item: { type: "assistant_message", text: "Everything is running." },
+          },
+        ],
+      },
+      {
+        thread: {
+          agentId: "bot-anime",
+          title: "anime_director",
+          threadKind: "project",
+          projectName: "anime_director",
+        },
+        entries: [
+          {
+            seqStart: 1,
+            timestamp: "2026-12-09T10:00:03Z",
+            item: { type: "assistant_message", text: "Anime VLM finished." },
+          },
+          {
+            seqStart: 2,
+            timestamp: "2026-12-09T10:01:00Z",
+            item: { type: "user_message", text: "Pick option A" },
+          },
+        ],
+      },
+    ]);
+
+    assert.equal(merged.length, 4);
+    assert.deepEqual(
+      merged.map((b) => `${b.sourceThread?.agentId}:${b.kind}`),
+      [
+        "bot-general:user",
+        "bot-anime:assistant",
+        "bot-general:assistant",
+        "bot-anime:user",
+      ],
+    );
+    assert.equal(merged[1]!.sourceThread?.projectName, "anime_director");
+    assert.ok(merged[1]!.key.startsWith("bot-anime:"));
+  });
+
+  it("upgrades legacy MEMORY-only built-in routine prompt to PROJECTS + MEMORY while keeping user schedule", () => {
+    const { routines, changed } = reconcileLoadedRoutines([
+      {
+        id: BUILTIN_MEMORY_UPKEEP_ID,
+        title: "Nightly Memory Upkeep / 记忆定期整理",
+        description: "Old desc",
+        prompt: "Call personal_bot_memory_read to review MEMORY.md.",
+        schedule: { kind: "daily", hour: 4, minute: 15 },
+        enabled: true,
+        builtIn: true,
+        notifyOnRun: false,
+        lastRunAt: "2026-12-08T19:54:16.381Z",
+        nextRunAt: "2026-12-09T20:15:00.000Z",
+        lastStatus: "ok",
+      },
+    ]);
+
+    assert.equal(changed, true);
+    const upkeep = routines.find((r) => r.id === BUILTIN_MEMORY_UPKEEP_ID);
+    assert.ok(upkeep);
+    assert.equal(upkeep.enabled, true);
+    assert.deepEqual(upkeep.schedule, { kind: "daily", hour: 4, minute: 15 });
+    assert.equal(upkeep.lastRunAt, "2026-12-08T19:54:16.381Z");
+    assert.match(upkeep.prompt, /personal_bot_projects_read/);
+  });
+
+  it("routes ProactiveHeartbeat failed workers to project threads while keeping Needs Your Call in Inbox", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pb-hb-threads-"));
+    const projectsPath = path.join(dir, "PROJECTS.md");
+    await fs.writeFile(
+      projectsPath,
+      "# Active Projects\n\n## Needs Your Call\n- Approve step 3 shadow run?\n",
+      "utf8",
+    );
+
+    const bridge = new MultiHostBridge();
+    const wakes: Array<{ botAgentId: string; prompt: string }> = [];
+    let nowMs = Date.parse("2026-12-09T10:00:00Z");
+
+    const hb = new ProactiveHeartbeat(
+      async () => ({ ...DEFAULT_PERSONAL_BOT_SETTINGS, autoWakeCommander: true }),
+      bridge,
+      {
+        statePath: path.join(dir, "heartbeat-state.json"),
+        projectsBaseDir: dir,
+        checkIntervalMs: 0,
+        idleThresholdMs: 60 * 60 * 1000,
+        now: () => nowMs,
+        readHub: async () => ({
+          bot: { agentId: "bot-general", status: "idle" },
+          botUpdatedAtMs: Date.parse("2026-12-09T09:00:00Z"),
+          workspaces: [
+            {
+              hostId: "srv_dev",
+              hostLabel: "dev",
+              id: "wks_hot",
+              projectId: "proj_hot",
+              projectName: "hot_graphv3",
+              title: "hot_graphv3",
+              directory: "/data/hot_graphv3",
+              status: "active",
+              agentCount: 1,
+              runningCount: 0,
+              attentionCount: 0,
+              primaryAgentId: "worker-err-1",
+              lastActivityAt: "2026-12-09T09:50:00Z",
+              isStale: false,
+              agents: [
+                {
+                  agentId: "worker-err-1",
+                  title: "MySQL stress run",
+                  provider: "pi/opus-5.5",
+                  status: "failed",
+                  updatedAt: "2026-12-09T09:50:00Z",
+                  isDispatched: true,
+                  isStale: false,
+                },
+              ],
+            },
+          ],
+        }),
+        resolveProjectBotAgentId: async (_p, _s, projectName) =>
+          projectName === "hot_graphv3" ? "bot-hot-thread" : null,
+        sendWakePrompt: async (_p, _s, botAgentId, prompt) => {
+          wakes.push({ botAgentId, prompt });
+        },
+      },
+    );
+
+    try {
+      hb.attachPaseo({} as PaseoApi);
+      // First tick: immediately triages failed worker into bot-hot-thread; decision not yet 1h old
+      const r1 = await hb.tick();
+      assert.equal(r1.triggered, true);
+      assert.equal(wakes.length, 1);
+      assert.equal(wakes[0]!.botAgentId, "bot-hot-thread");
+      assert.match(wakes[0]!.prompt, /worker-err-1/);
+
+      // Advance 61 minutes: Needs Your Call reminder goes to Inbox (bot-general)
+      nowMs += 61 * 60 * 1000;
+      const r2 = await hb.tick();
+      assert.equal(r2.triggered, true);
+      assert.equal(wakes.length, 2);
+      assert.equal(wakes[1]!.botAgentId, "bot-general");
+      assert.match(wakes[1]!.prompt, /Approve step 3 shadow run/);
+    } finally {
+      hb.dispose();
       bridge.dispose();
       await fs.rm(dir, { recursive: true, force: true });
     }

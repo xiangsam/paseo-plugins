@@ -12,7 +12,7 @@ export const MAX_MEMORY_CHARS = 24_000;
 const MAX_HISTORY_SNAPSHOTS = 20;
 
 export const DEFAULT_MEMORY_TEMPLATE = [
-  "# Personal Bot Memory",
+  "# Vesper Memory",
   "",
   "## Hosts & Environment",
   "- (Static host aliases, repo paths, GPU pools, and stable infra facts.)",
@@ -23,13 +23,13 @@ export const DEFAULT_MEMORY_TEMPLATE = [
 ].join("\n");
 
 export const DEFAULT_PROJECTS_TEMPLATE = [
-  "# Active Projects & Tracks (Auto-maintained by Personal Bot)",
+  "# Active Projects & Tracks (Auto-maintained by Vesper)",
   "",
   "## Needs Your Call",
   "- (None right now — open decisions with recommended options appear here.)",
   "",
   "## Active Projects",
-  "- (Personal Bot keeps living project tracks, ongoing streams, external waits, and active worker links up to date here so progress never stays trapped inside a single long session.)",
+  "- (Vesper keeps living project tracks, ongoing streams, external waits, and active worker links up to date here so progress never stays trapped inside a single long session.)",
   "",
 ].join("\n");
 

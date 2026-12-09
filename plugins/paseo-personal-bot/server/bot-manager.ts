@@ -893,23 +893,57 @@ export async function buildMultiHostHubState(
 
   dispatchedWorkers.sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
 
-  const botChats: BotChatThread[] = commanderAgents
+  const visibleCommanders = commanderAgents
     .filter((a) => Boolean(a.workspaceId))
-    .slice(0, 30)
-    .map((a) => {
-      const meta = getCommanderThreadMeta(a);
-      return {
-        agentId: a.id,
-        workspaceId: a.workspaceId!,
-        title: a.title || (meta.threadKind === "general" ? settings.botName || "Vesper" : meta.projectName || "Thread"),
-        status: a.status,
-        provider: a.model ? `${a.provider}/${a.model}` : a.provider,
-        updatedAt: a.updatedAt,
-        threadKind: meta.threadKind,
-        projectKey: meta.projectKey,
-        projectName: meta.projectName,
-      };
-    });
+    .slice(0, 30);
+
+  const threadTailMeta = await Promise.all(
+    visibleCommanders.map(async (a) => {
+      try {
+        const tail = await paseo.agents
+          .ref(a.id)
+          .timeline.refetch({ direction: "tail", projection: "projected", limit: 1 });
+        const entries = tail.entries ?? [];
+        const lastEntry = entries[entries.length - 1];
+        return {
+          hasMessages: entries.length > 0,
+          lastMessageAt:
+            typeof lastEntry?.timestamp === "string" && lastEntry.timestamp
+              ? lastEntry.timestamp
+              : entries.length > 0
+                ? a.updatedAt
+                : null,
+        };
+      } catch {
+        return {
+          hasMessages: undefined as boolean | undefined,
+          lastMessageAt: null as string | null,
+        };
+      }
+    }),
+  );
+
+  const botChats: BotChatThread[] = visibleCommanders.map((a, idx) => {
+    const meta = getCommanderThreadMeta(a);
+    const tail = threadTailMeta[idx];
+    return {
+      agentId: a.id,
+      workspaceId: a.workspaceId!,
+      title:
+        a.title ||
+        (meta.threadKind === "general"
+          ? settings.botName || "Vesper"
+          : meta.projectName || "Thread"),
+      status: a.status,
+      provider: a.model ? `${a.provider}/${a.model}` : a.provider,
+      updatedAt: a.updatedAt,
+      ...(tail?.hasMessages !== undefined ? { hasMessages: tail.hasMessages } : {}),
+      lastMessageAt: tail?.lastMessageAt ?? null,
+      threadKind: meta.threadKind,
+      projectKey: meta.projectKey,
+      projectName: meta.projectName,
+    };
+  });
 
   return {
     bot:

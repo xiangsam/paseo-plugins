@@ -43,7 +43,11 @@ import {
 } from "./threads-panel";
 import { messages } from "./translations";
 import { usePaseoTypography } from "./typography";
-import { seedEmptyBotChatCache, useBotChat } from "./use-bot-chat";
+import {
+  seedEmptyBotChatCache,
+  useBotChat,
+  useUnifiedThreadFeeds,
+} from "./use-bot-chat";
 
 type HubTab = "chat" | "today" | "routines" | "memory";
 
@@ -303,23 +307,30 @@ export function PersonalBotHubScreen({
       };
       hubStateCache.set(host.id, nextHub);
       setData(nextHub);
-      // Seed read baseline for threads observed on first load so historical threads don't
-      // falsely show unread dots, while newly created/updated threads DO light up!
+      // Seed read baseline for threads observed on first load so historical or empty
+      // 0-message threads never falsely show unread dots, while newly populated threads DO!
       setLastReadAtByThread((prev) => {
         let changed = false;
         const next = { ...prev };
+        const isFirstHydration = Object.keys(prev).length === 0;
+        const now = Date.now();
         for (const th of res.botChats) {
           if (next[th.agentId] === undefined) {
-            const updatedMs = Date.parse(th.updatedAt);
-            const baseline =
-              Object.keys(prev).length === 0
+            const rawTs = th.lastMessageAt || th.updatedAt;
+            const updatedMs = Date.parse(rawTs);
+            if (th.hasMessages === false) {
+              next[th.agentId] =
+                Math.max(now, Number.isFinite(updatedMs) ? updatedMs : now) + 10_000;
+            } else {
+              const baseline = isFirstHydration
                 ? Number.isFinite(updatedMs)
-                  ? updatedMs
-                  : Date.now()
+                  ? updatedMs + 1_000
+                  : now
                 : Number.isFinite(updatedMs)
                   ? Math.max(0, updatedMs - 2_000)
                   : 1;
-            next[th.agentId] = baseline;
+              next[th.agentId] = baseline;
+            }
             changed = true;
           }
         }
@@ -354,20 +365,42 @@ export function PersonalBotHubScreen({
 
   const activeBotAgentId = selectedBotAgentId ?? data?.bot?.agentId ?? null;
   const botThreads = data?.botChats ?? [];
+  const generalBotAgentId = useMemo(
+    () =>
+      botThreads.find((th) => th.threadKind === "general")?.agentId ??
+      data?.bot?.agentId ??
+      null,
+    [botThreads, data?.bot?.agentId],
+  );
   const activeThread = useMemo(
     () => botThreads.find((th) => th.agentId === activeBotAgentId) ?? botThreads[0] ?? null,
     [activeBotAgentId, botThreads],
   );
+  const isUnifiedInbox = !activeThread || activeThread.threadKind === "general";
+  const siblingThreads = useMemo(
+    () =>
+      isUnifiedInbox && activeBotAgentId
+        ? botThreads.filter((th) => th.agentId !== activeBotAgentId)
+        : [],
+    [activeBotAgentId, botThreads, isUnifiedInbox],
+  );
   const chat = useBotChat(host.id, activeBotAgentId);
+  const unifiedFeeds = useUnifiedThreadFeeds(
+    host.id,
+    siblingThreads,
+    isUnifiedInbox && tab === "chat",
+  );
 
   // Mark active thread as read whenever selected or receiving new messages while open
   useEffect(() => {
     if (!activeBotAgentId || tab !== "chat") return;
     const now = Date.now();
-    const threadUpdatedMs = activeThread ? Date.parse(activeThread.updatedAt) : now;
-    const targetMs = Math.max(now, Number.isFinite(threadUpdatedMs) ? threadUpdatedMs : now);
+    const rawTs = activeThread?.lastMessageAt || activeThread?.updatedAt;
+    const threadUpdatedMs = rawTs ? Date.parse(rawTs) : now;
+    const targetMs =
+      Math.max(now, Number.isFinite(threadUpdatedMs) ? threadUpdatedMs : now) + 2_000;
     setLastReadAtByThread((prev) => {
-      if ((prev[activeBotAgentId] ?? 0) >= targetMs - 500) return prev;
+      if ((prev[activeBotAgentId] ?? 0) >= targetMs - 1_500) return prev;
       const next = { ...prev, [activeBotAgentId]: targetMs };
       savePersistedThreadReadAt(next);
       return next;
@@ -422,17 +455,25 @@ export function PersonalBotHubScreen({
     }
   }, [chat.agent?.status, loadHub]);
 
-  // Clear optimistic pending bubble once real timeline entries arrive
+  // Clear optimistic pending bubble once real timeline entries arrive (in active thread or sibling feed)
   useEffect(() => {
     if (!pendingUserText) return;
-    const arrived = chat.entries.some(
+    const arrivedInPrimary = chat.entries.some(
       (e) =>
         e.item.type === "user_message" &&
         "text" in e.item &&
         e.item.text === pendingUserText,
     );
-    if (arrived) setPendingUserText(null);
-  }, [chat.entries, pendingUserText]);
+    const arrivedInSibling = unifiedFeeds.feeds.some((f) =>
+      f.entries.some(
+        (e) =>
+          e.item.type === "user_message" &&
+          "text" in e.item &&
+          e.item.text === pendingUserText,
+      ),
+    );
+    if (arrivedInPrimary || arrivedInSibling) setPendingUserText(null);
+  }, [chat.entries, pendingUserText, unifiedFeeds.feeds]);
 
   const hosts = data?.hosts ?? [];
   const multiHost = hosts.length > 1;
@@ -584,13 +625,17 @@ export function PersonalBotHubScreen({
       selectedBotCache.set(host.id, agentId);
       setSelectedBotAgentId(agentId);
       setTab("chat");
+      const target = botThreads.find((th) => th.agentId === agentId);
+      const rawTs = target?.lastMessageAt || target?.updatedAt;
+      const tsMs = rawTs ? Date.parse(rawTs) : Date.now();
+      const markMs = Math.max(Date.now(), Number.isFinite(tsMs) ? tsMs : Date.now()) + 2_000;
       setLastReadAtByThread((prev) => {
-        const next = { ...prev, [agentId]: Date.now() };
+        const next = { ...prev, [agentId]: markMs };
         savePersistedThreadReadAt(next);
         return next;
       });
     },
-    [host.id],
+    [botThreads, host.id],
   );
 
   const handleCreateProjectThread = useCallback(
@@ -616,7 +661,7 @@ export function PersonalBotHubScreen({
         setPendingUserText(null);
         setTab("chat");
         setLastReadAtByThread((prev) => {
-          const next = { ...prev, [res.agentId!]: Date.now() };
+          const next = { ...prev, [res.agentId!]: Date.now() + 10_000 };
           savePersistedThreadReadAt(next);
           return next;
         });
@@ -844,9 +889,18 @@ export function PersonalBotHubScreen({
   );
 
   const handleSendPrompt = useCallback(
-    async (rawText: string): Promise<boolean> => {
+    async (
+      rawText: string,
+      explicitTargetAgentId?: string | null,
+      options?: { switchToTarget?: boolean },
+    ): Promise<boolean> => {
       const text = rawText.trim();
       if (!text) return false;
+      const targetId = explicitTargetAgentId || activeBotAgentId;
+      const isCrossThreadReplyFromInbox =
+        Boolean(explicitTargetAgentId) &&
+        explicitTargetAgentId !== activeBotAgentId &&
+        !options?.switchToTarget;
       setConfirmReset(false);
       setFailedSend(null);
       setBusy(true);
@@ -855,7 +909,7 @@ export function PersonalBotHubScreen({
       try {
         const res = await sendToBot({
           prompt: text,
-          ...(activeBotAgentId ? { agentId: activeBotAgentId } : {}),
+          ...(targetId ? { agentId: targetId } : {}),
         });
         if (!res.ok || !res.agentId) {
           const errMsg = res.error ?? "Failed to send prompt";
@@ -863,6 +917,16 @@ export function PersonalBotHubScreen({
           setFailedSend({ text, error: errMsg });
           toast.error(errMsg);
           return false;
+        }
+        if (isCrossThreadReplyFromInbox) {
+          setLastReadAtByThread((prev) => {
+            const next = { ...prev, [res.agentId!]: Date.now() + 2_000 };
+            savePersistedThreadReadAt(next);
+            return next;
+          });
+          await unifiedFeeds.refreshAgent(res.agentId);
+          await loadHub();
+          return true;
         }
         selectedBotCache.set(host.id, res.agentId);
         setSelectedBotAgentId(res.agentId);
@@ -879,7 +943,7 @@ export function PersonalBotHubScreen({
         setBusy(false);
       }
     },
-    [activeBotAgentId, chat, host.id, loadHub, sendToBot, toast],
+    [activeBotAgentId, chat, host.id, loadHub, sendToBot, toast, unifiedFeeds],
   );
 
   const handleArchiveWorkspace = useCallback(
@@ -946,6 +1010,8 @@ export function PersonalBotHubScreen({
             botName={botName}
             botHostId={host.id}
             activeBotAgentId={activeBotAgentId}
+            activeThread={activeThread}
+            unifiedSiblingFeeds={isUnifiedInbox ? unifiedFeeds.feeds : undefined}
             configuredProvider={
               settingsState.status === "ready" ? settingsState.values.provider : ""
             }
@@ -958,6 +1024,9 @@ export function PersonalBotHubScreen({
             chat={chat}
             busy={busy}
             onSend={handleSendPrompt}
+            onSelectThread={handleSelectThread}
+            onRespondPermissionForAgent={unifiedFeeds.respondPermissionForAgent}
+            onStopAgent={unifiedFeeds.stopAgent}
             entityIndex={markdownEntityIndex}
             insertRequest={composerInsert}
             failedSend={failedSend}
@@ -1152,7 +1221,11 @@ export function PersonalBotHubScreen({
 
               <Pressable
                 disabled={busy}
-                onPress={() => void handleSendPrompt(dailyBriefPrompt)}
+                onPress={() =>
+                  void handleSendPrompt(dailyBriefPrompt, generalBotAgentId, {
+                    switchToTarget: true,
+                  })
+                }
                 style={({ pressed }) => ({
                   flexDirection: "row",
                   alignItems: "center",
@@ -1299,6 +1372,32 @@ export function PersonalBotHubScreen({
                         </Pressable>
 
                         <View style={{ flexDirection: "row", gap: 6 }}>
+                          {normalizeProjectThreadKey(ws.projectName) ? (
+                            <Pressable
+                              disabled={busy}
+                              onPress={() =>
+                                void handleCreateProjectThread({
+                                  title: ws.projectName,
+                                  projectName: ws.projectName,
+                                })
+                              }
+                              style={({ pressed }) => ({
+                                flexDirection: "row",
+                                alignItems: "center",
+                                gap: 4,
+                                paddingHorizontal: 9,
+                                paddingVertical: 5,
+                                borderRadius: 8,
+                                backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                                opacity: busy ? 0.5 : 1,
+                              })}
+                            >
+                              <Icon name="Hash" size={11.5} color={theme.colors.accent} />
+                              <Text style={{ color: theme.colors.accent, fontSize: 12 }}>
+                                {t("openProjectThreadAction" as never)}
+                              </Text>
+                            </Pressable>
+                          ) : null}
                           <Pressable
                             onPress={() =>
                               ws.primaryAgentId
@@ -1494,7 +1593,7 @@ export function PersonalBotHubScreen({
           <View style={{ width: "100%", maxWidth: typography.contentMaxWidth }}>
             <RoutinesTab
               theme={theme}
-              activeBotAgentId={activeBotAgentId}
+              activeBotAgentId={generalBotAgentId}
               onRoutineStarted={(agentId) => {
                 selectedBotCache.set(host.id, agentId);
                 setSelectedBotAgentId(agentId);
@@ -1521,7 +1620,7 @@ export function PersonalBotHubScreen({
           <View style={{ width: "100%", maxWidth: typography.contentMaxWidth }}>
             <MemoryTab
               theme={theme}
-              activeBotAgentId={activeBotAgentId}
+              activeBotAgentId={generalBotAgentId}
               entityIndex={markdownEntityIndex}
               onOpenAgent={openWorkerPreservingSidebar}
               onOpenWorkspace={openWorkspacePreservingSidebar}

@@ -1,6 +1,7 @@
 import { getPaseoClient } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppState, Platform } from "react-native";
+import type { BotChatThread } from "../shared/contracts";
 
 type PaseoApi = ReturnType<typeof getPaseoClient>;
 type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
@@ -418,5 +419,255 @@ export function useBotChat(
       respondPermission,
     }),
     [agent, entries, error, hydrated, loading, refresh, respondPermission, stop],
+  );
+}
+
+export interface UnifiedThreadFeedItem {
+  thread: BotChatThread;
+  entries: BotChatEntry[];
+  agent: BotChatAgentSnapshot | null;
+}
+
+export interface UnifiedThreadFeedsState {
+  feeds: UnifiedThreadFeedItem[];
+  respondPermissionForAgent: (
+    targetAgentId: string,
+    requestId: string,
+    response: boolean | BotPermissionResponse,
+  ) => Promise<{ ok: boolean; error?: string }>;
+  stopAgent: (targetAgentId: string) => Promise<void>;
+  refreshAgent: (targetAgentId: string) => Promise<void>;
+}
+
+/**
+ * Subscribes in real time to sibling project/custom commander threads while viewing
+ * the Unified Inbox ("收件箱") so all project conversations & reports appear in one
+ * chronological feed and can be replied to or approved without switching channels.
+ * Holds zero subscriptions when `enabled === false`.
+ */
+export function useUnifiedThreadFeeds(
+  hostId: string | null,
+  siblingThreads: readonly BotChatThread[],
+  enabled: boolean,
+): UnifiedThreadFeedsState {
+  const threadsSig = useMemo(
+    () =>
+      enabled && hostId
+        ? siblingThreads.map((th) => th.agentId).sort().join("|")
+        : "",
+    [enabled, hostId, siblingThreads],
+  );
+
+  const [entriesById, setEntriesById] = useState<Record<string, BotChatEntry[]>>(() => {
+    const initial: Record<string, BotChatEntry[]> = {};
+    if (enabled && hostId) {
+      for (const th of siblingThreads) {
+        const cached = entriesMemoryCache.get(`${hostId}:${th.agentId}`);
+        if (cached) initial[th.agentId] = cached;
+      }
+    }
+    return initial;
+  });
+
+  const [agentsById, setAgentsById] = useState<Record<string, BotChatAgentSnapshot | null>>(() => {
+    const initial: Record<string, BotChatAgentSnapshot | null> = {};
+    if (enabled && hostId) {
+      for (const th of siblingThreads) {
+        const cached = agentMemoryCache.get(`${hostId}:${th.agentId}`);
+        if (cached) initial[th.agentId] = cached;
+      }
+    }
+    return initial;
+  });
+
+  const fetchOne = useCallback(
+    async (targetAgentId: string) => {
+      if (!hostId || !targetAgentId) return;
+      try {
+        const api = getPaseoClient(hostId);
+        const page = await api.agents.ref(targetAgentId).timeline.refetch({
+          direction: "tail",
+          projection: "projected",
+          limit: 80,
+        });
+        const key = `${hostId}:${targetAgentId}`;
+        const prev = entriesMemoryCache.get(key) ?? [];
+        const stable = stabilizeEntries(prev, page.entries ?? []);
+        entriesMemoryCache.set(key, stable);
+        setEntriesById((curr) =>
+          curr[targetAgentId] === stable ? curr : { ...curr, [targetAgentId]: stable },
+        );
+        if (page.agent) {
+          agentMemoryCache.set(key, page.agent);
+          setAgentsById((curr) =>
+            sameAgentSnapshot(curr[targetAgentId] ?? null, page.agent)
+              ? curr
+              : { ...curr, [targetAgentId]: page.agent },
+          );
+        }
+      } catch {
+        // Best-effort sibling thread hydration
+      }
+    },
+    [hostId],
+  );
+
+  useEffect(() => {
+    if (!enabled || !hostId || !threadsSig) return;
+    const ids = threadsSig.split("|").filter(Boolean);
+    if (ids.length === 0) return;
+
+    // Warm state synchronously from module cache
+    setEntriesById((curr) => {
+      let changed = false;
+      const next = { ...curr };
+      for (const id of ids) {
+        const cached = entriesMemoryCache.get(`${hostId}:${id}`);
+        if (cached && next[id] !== cached) {
+          next[id] = cached;
+          changed = true;
+        }
+      }
+      return changed ? next : curr;
+    });
+    setAgentsById((curr) => {
+      let changed = false;
+      const next = { ...curr };
+      for (const id of ids) {
+        const cached = agentMemoryCache.get(`${hostId}:${id}`);
+        if (cached && !sameAgentSnapshot(next[id] ?? null, cached)) {
+          next[id] = cached;
+          changed = true;
+        }
+      }
+      return changed ? next : curr;
+    });
+
+    let disposed = false;
+    const cleanups: Array<() => void> = [];
+    const timers = new Map<string, ReturnType<typeof setTimeout>>();
+
+    const scheduleOne = (id: string, delayMs = 220) => {
+      if (disposed || timers.has(id)) return;
+      const timer = setTimeout(() => {
+        timers.delete(id);
+        if (!disposed) void fetchOne(id);
+      }, delayMs);
+      timers.set(id, timer);
+    };
+
+    try {
+      const api = getPaseoClient(hostId);
+      for (const id of ids) {
+        const handle = api.agents.ref(id);
+        const key = `${hostId}:${id}`;
+        const unsubTimeline = handle.timeline.subscribe(() => {
+          if (!disposed) scheduleOne(id, 220);
+        });
+        const unsubAgent = handle.subscribe(() => {
+          if (disposed) return;
+          const snap = handle.current();
+          if (snap) {
+            agentMemoryCache.set(key, snap);
+            setAgentsById((curr) =>
+              sameAgentSnapshot(curr[id] ?? null, snap) ? curr : { ...curr, [id]: snap },
+            );
+            const isIdle = snap.status !== "running" && snap.status !== "initializing";
+            scheduleOne(id, isIdle ? 50 : 220);
+          } else {
+            scheduleOne(id, 220);
+          }
+        });
+        cleanups.push(unsubTimeline, unsubAgent);
+        void fetchOne(id);
+      }
+    } catch {
+      // Best-effort subscription
+    }
+
+    return () => {
+      disposed = true;
+      for (const timer of timers.values()) clearTimeout(timer);
+      timers.clear();
+      for (const fn of cleanups) {
+        try {
+          fn();
+        } catch {
+          // ignore
+        }
+      }
+    };
+  }, [enabled, fetchOne, hostId, threadsSig]);
+
+  const respondPermissionForAgent = useCallback(
+    async (
+      targetAgentId: string,
+      requestId: string,
+      response: boolean | BotPermissionResponse,
+    ): Promise<{ ok: boolean; error?: string }> => {
+      if (!hostId || !targetAgentId) return { ok: false, error: "Thread is not ready." };
+      try {
+        const api = getPaseoClient(hostId);
+        const payload: BotPermissionResponse =
+          typeof response === "boolean"
+            ? response
+              ? { behavior: "allow" }
+              : { behavior: "deny", interrupt: false, message: "Denied by user." }
+            : response;
+        await api.agents.ref(targetAgentId).respondToPermission({
+          requestId,
+          response: payload as Parameters<
+            ReturnType<PaseoApi["agents"]["ref"]>["respondToPermission"]
+          >[0]["response"],
+        });
+        await fetchOne(targetAgentId);
+        return { ok: true };
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    },
+    [fetchOne, hostId],
+  );
+
+  const stopAgent = useCallback(
+    async (targetAgentId: string) => {
+      if (!hostId || !targetAgentId) return;
+      const api = getPaseoClient(hostId);
+      const handle = api.agents.ref(targetAgentId);
+      const refreshed = await handle.refresh().catch(() => null);
+      const pending = refreshed?.agent?.pendingPermissions?.[0];
+      if (pending) {
+        await handle.respondToPermission({
+          requestId: pending.id,
+          response: { behavior: "deny", interrupt: true, message: "Interrupted by user." },
+        });
+      } else {
+        await handle.reload();
+      }
+      await fetchOne(targetAgentId);
+    },
+    [fetchOne, hostId],
+  );
+
+  const feeds = useMemo<UnifiedThreadFeedItem[]>(() => {
+    if (!enabled || !hostId) return [];
+    return siblingThreads.map((thread) => ({
+      thread,
+      entries: entriesById[thread.agentId] ?? [],
+      agent: agentsById[thread.agentId] ?? null,
+    }));
+  }, [agentsById, enabled, entriesById, hostId, siblingThreads]);
+
+  return useMemo(
+    () => ({
+      feeds,
+      respondPermissionForAgent,
+      stopAgent,
+      refreshAgent: fetchOne,
+    }),
+    [feeds, fetchOne, respondPermissionForAgent, stopAgent],
   );
 }
