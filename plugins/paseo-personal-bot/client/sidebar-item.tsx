@@ -478,23 +478,19 @@ export function PersonalBotSidebarItem({
                 flexDirection: "row",
                 alignItems: "center",
                 gap: 4,
-                paddingHorizontal: 5.5,
-                paddingVertical: 1.5,
+                paddingHorizontal: 6,
+                paddingVertical: 2,
                 borderRadius: 999,
                 backgroundColor: theme.colors.surface2,
               }}
             >
-              <View
-                style={{
-                  width: 5.5,
-                  height: 5.5,
-                  borderRadius: 999,
-                  backgroundColor: theme.colors.accent,
-                }}
+              <BotStatusSpinner
+                color={theme.colors.accent}
+                trackColor={theme.colors.border}
               />
               <Text
                 style={{
-                  color: theme.colors.foregroundMuted,
+                  color: theme.colors.accent,
                   fontSize: 10.5,
                   fontWeight: "600",
                   fontVariant: ["tabular-nums"],

@@ -1,10 +1,190 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, ProviderIcon } from "@getpaseo/plugin/client/ui";
-import { memo, useMemo, useState } from "react";
-import { Pressable, Text, View } from "react-native";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
+import { Animated, Easing, Platform, Pressable, Text, View } from "react-native";
 import type { HubWorkerItem } from "../shared/contracts";
+import { ensureWebButterflyStyles } from "./web";
 
 type PluginTheme = PluginScreenProps["theme"];
+
+function parseHexRgb(color: string): [number, number, number] | null {
+  const m = color.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (!m) return null;
+  const h = m[1]!;
+  if (h.length === 3) {
+    return [
+      Number.parseInt(h[0]! + h[0]!, 16),
+      Number.parseInt(h[1]! + h[1]!, 16),
+      Number.parseInt(h[2]! + h[2]!, 16),
+    ];
+  }
+  return [
+    Number.parseInt(h.slice(0, 2), 16),
+    Number.parseInt(h.slice(2, 4), 16),
+    Number.parseInt(h.slice(4, 6), 16),
+  ];
+}
+
+function isDarkSurface(color: string): boolean {
+  const rgb = parseHexRgb(color);
+  if (!rgb) return true;
+  return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255 < 0.5;
+}
+
+function withAlpha(color: string, alpha: number): string {
+  const rgb = parseHexRgb(color);
+  if (!rgb) return color;
+  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
+}
+
+function harnessTint(raw: string | undefined, dark: boolean, fallback: string): string {
+  const lower = (raw ?? "").trim().toLowerCase().split("/")[0] ?? "";
+  if (lower.includes("claude")) return dark ? "#DE7356" : "#C85A38";
+  if (lower.includes("codex") || lower === "openai") return dark ? "#D8DEE9" : "#1F2937";
+  if (lower === "pi" || lower.startsWith("pi-") || lower === "pi_agent") {
+    return dark ? "#9B9EFF" : "#4F46E5";
+  }
+  if (lower.includes("opencode")) return dark ? "#7CC4FA" : "#2563EB";
+  if (lower.includes("gemini")) return dark ? "#60A5FA" : "#2563EB";
+  if (lower.includes("antigravity") || lower === "agy") return dark ? "#B096FF" : "#6D28D9";
+  return fallback;
+}
+
+const StripOrbitSpinner = memo(function StripOrbitSpinner({
+  color,
+  size = 10.5,
+}: {
+  color: string;
+  size?: number;
+}) {
+  const spin = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    if (Platform.OS === "web") return;
+    const loop = Animated.loop(
+      Animated.timing(spin, {
+        toValue: 1,
+        duration: 920,
+        easing: Easing.linear,
+        useNativeDriver: true,
+      }),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [spin]);
+
+  const ringStyle = {
+    width: size,
+    height: size,
+    borderRadius: size / 2,
+    borderWidth: 1.6,
+    borderColor: withAlpha(color, 0.22),
+    borderTopColor: color,
+    borderRightColor: withAlpha(color, 0.62),
+  };
+
+  if (Platform.OS === "web") {
+    return <View testID="pb-live-spinner" style={ringStyle} />;
+  }
+
+  return (
+    <Animated.View
+      style={[
+        ringStyle,
+        {
+          transform: [
+            {
+              rotate: spin.interpolate({
+                inputRange: [0, 1],
+                outputRange: ["0deg", "360deg"],
+              }),
+            },
+          ],
+        },
+      ]}
+    />
+  );
+});
+
+const StripRadarDot = memo(function StripRadarDot({
+  color,
+  size = 5.5,
+}: {
+  color: string;
+  size?: number;
+}) {
+  const pulse = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    if (Platform.OS === "web") return;
+    const loop = Animated.loop(
+      Animated.timing(pulse, {
+        toValue: 1,
+        duration: 1850,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+    );
+    loop.start();
+    return () => loop.stop();
+  }, [pulse]);
+
+  const boxSize = size + 5;
+  return (
+    <View
+      style={{
+        width: boxSize,
+        height: boxSize,
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+      }}
+    >
+      {Platform.OS === "web" ? (
+        <View
+          testID="pb-live-radar-ring"
+          style={{
+            position: "absolute",
+            width: size,
+            height: size,
+            borderRadius: 999,
+            backgroundColor: withAlpha(color, 0.55),
+          }}
+        />
+      ) : (
+        <Animated.View
+          style={{
+            position: "absolute",
+            width: size,
+            height: size,
+            borderRadius: 999,
+            backgroundColor: withAlpha(color, 0.55),
+            transform: [
+              {
+                scale: pulse.interpolate({
+                  inputRange: [0, 0.8, 1],
+                  outputRange: [0.95, 2.35, 2.35],
+                }),
+              },
+            ],
+            opacity: pulse.interpolate({
+              inputRange: [0, 0.8, 1],
+              outputRange: [0.7, 0, 0],
+            }),
+          }}
+        />
+      )}
+      <View
+        style={{
+          width: size,
+          height: size,
+          borderRadius: 999,
+          backgroundColor: color,
+        }}
+      />
+    </View>
+  );
+});
 
 export interface QueuedFollowUp {
   id: string;
@@ -48,6 +228,11 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
   onOpenWorker: (hostId: string, agentId: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
+  const dark = isDarkSurface(theme.colors.surface0);
+
+  useEffect(() => {
+    ensureWebButterflyStyles();
+  }, []);
 
   const activeWorkers = useMemo(
     () =>
@@ -85,15 +270,10 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
           backgroundColor: pressed ? theme.colors.surface2 : "transparent",
         })}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
-          <View
-            style={{
-              width: 7,
-              height: 7,
-              borderRadius: 999,
-              backgroundColor:
-                waitingCount > 0 ? theme.colors.statusWarning : theme.colors.statusSuccess,
-            }}
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 0 }}>
+          <StripRadarDot
+            color={waitingCount > 0 ? theme.colors.statusWarning : theme.colors.accent}
+            size={5.5}
           />
           <Text
             numberOfLines={1}
@@ -103,7 +283,12 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
           </Text>
           <Text
             numberOfLines={1}
-            style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, flexShrink: 1 }}
+            style={{
+              color: waitingCount > 0 ? theme.colors.statusWarning : theme.colors.accent,
+              fontSize: 11.5,
+              fontWeight: "500",
+              flexShrink: 1,
+            }}
           >
             {[
               runningCount > 0 ? `${runningCount} ${t("statusRunning")}` : "",
@@ -131,11 +316,10 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
           }}
         >
           {activeWorkers.map((w) => {
-            const dotColor =
-              w.status === "needs_input"
-                ? theme.colors.statusWarning
-                : theme.colors.statusSuccess;
+            const isWaiting = w.status === "needs_input";
+            const badgeColor = isWaiting ? theme.colors.statusWarning : theme.colors.accent;
             const elapsed = formatElapsedShort(w.updatedAt);
+            const iconColor = harnessTint(w.provider, dark, theme.colors.foregroundMuted);
             return (
               <Pressable
                 key={`${w.hostId}:${w.agentId}`}
@@ -152,30 +336,17 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
                 })}
               >
                 <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
-                  <View style={{ position: "relative", width: 18, height: 18, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                  <View style={{ width: 18, height: 18, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
                     {w.provider && ProviderIcon ? (
                       <ProviderIcon
                         provider={w.provider.split("/")[0] || w.provider}
                         hostId={w.hostId}
-                        size={14}
-                        color={theme.colors.foreground}
+                        size={14.5}
+                        color={iconColor}
                       />
                     ) : (
                       <Icon name="Bot" size={14} color={theme.colors.foregroundMuted} />
                     )}
-                    <View
-                      style={{
-                        position: "absolute",
-                        right: -1,
-                        bottom: -1,
-                        width: 6.5,
-                        height: 6.5,
-                        borderRadius: 999,
-                        backgroundColor: dotColor,
-                        borderWidth: 1,
-                        borderColor: theme.colors.surface1,
-                      }}
-                    />
                   </View>
                   <View style={{ flex: 1, minWidth: 0 }}>
                     <Text
@@ -189,15 +360,43 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
                       style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
                     >
                       {w.hostLabel} · {w.workspaceName}
-                      {elapsed ? ` · ${elapsed}` : ""}
                     </Text>
                   </View>
                 </View>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                  <Text style={{ color: theme.colors.accent, fontSize: 11.5, fontWeight: "500" }}>
-                    {t("openWorkerAction")}
-                  </Text>
-                  <Icon name="ArrowUpRight" size={12} color={theme.colors.accent} />
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
+                  <View
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 4.5,
+                      paddingHorizontal: 6,
+                      paddingVertical: 2,
+                      borderRadius: 999,
+                      backgroundColor: withAlpha(badgeColor, dark ? 0.14 : 0.1),
+                    }}
+                  >
+                    {isWaiting ? (
+                      <StripRadarDot color={badgeColor} size={4.5} />
+                    ) : (
+                      <StripOrbitSpinner color={badgeColor} size={10} />
+                    )}
+                    <Text
+                      style={{
+                        color: badgeColor,
+                        fontSize: 10.5,
+                        fontWeight: "500",
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {isWaiting ? t("statusNeedsInput") : elapsed || t("statusRunning")}
+                    </Text>
+                  </View>
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                    <Text style={{ color: theme.colors.accent, fontSize: 11.5, fontWeight: "500" }}>
+                      {t("openWorkerAction")}
+                    </Text>
+                    <Icon name="ArrowUpRight" size={12} color={theme.colors.accent} />
+                  </View>
                 </View>
               </Pressable>
             );

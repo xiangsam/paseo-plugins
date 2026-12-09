@@ -208,8 +208,8 @@ export function ensureWebChatPolishStyles(): void {
   }
   const style = doc.createElement("style");
   style.id = CHAT_POLISH_STYLE_ID;
-  style.textContent = css;
-  doc.head.appendChild(style);
+  if (style.textContent !== css) style.textContent = css;
+  if (!existing) doc.head.appendChild(style);
 }
 
 /**
@@ -226,10 +226,10 @@ export function ensureWebButterflyStyles(): void {
     };
   }).document;
   if (!doc?.createElement || !doc?.head?.appendChild) return;
-  if (doc.getElementById?.(BUTTERFLY_STYLE_ID)) return;
-  const style = doc.createElement("style");
-  style.id = BUTTERFLY_STYLE_ID;
-  style.textContent = `
+  const existing = doc.getElementById?.(BUTTERFLY_STYLE_ID) as { id?: string; textContent?: string } | null;
+  const style = existing ?? doc.createElement("style");
+  if (!existing) style.id = BUTTERFLY_STYLE_ID;
+  const css = `
 @keyframes pb-butterfly-flutter {
   0%, 100% { transform: perspective(64px) rotateY(0deg) rotateZ(0deg) scaleX(1) scaleY(1) translateY(0px); }
   22% { transform: perspective(64px) rotateY(46deg) rotateZ(-6deg) scaleX(0.76) scaleY(1.06) translateY(-1.1px); }
@@ -237,13 +237,31 @@ export function ensureWebButterflyStyles(): void {
   64% { transform: perspective(64px) rotateY(54deg) rotateZ(-8deg) scaleX(0.70) scaleY(1.08) translateY(-1.5px); }
   84% { transform: perspective(64px) rotateY(12deg) rotateZ(1deg) scaleX(0.95) scaleY(0.99) translateY(-0.2px); }
 }
+@keyframes pb-orbit-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@keyframes pb-radar-pulse {
+  0% { transform: scale(0.95); opacity: 0.72; }
+  75% { transform: scale(2.45); opacity: 0; }
+  100% { transform: scale(2.45); opacity: 0; }
+}
 @media (prefers-reduced-motion: no-preference) {
   [data-testid="op-butterfly-flap"] {
     transform-origin: 48% 58%;
     will-change: transform;
     animation: pb-butterfly-flutter 1.35s ease-in-out infinite;
   }
+  [data-testid="pb-live-spinner"] {
+    will-change: transform;
+    animation: pb-orbit-spin 0.92s linear infinite;
+  }
+  [data-testid="pb-live-radar-ring"] {
+    will-change: transform, opacity;
+    animation: pb-radar-pulse 1.85s cubic-bezier(0.22, 1, 0.36, 1) infinite;
+  }
 }
 `;
+  style.textContent = css;
   doc.head.appendChild(style);
 }
