@@ -338,6 +338,9 @@ export function createPersonalBotTools(
       if (!detail) {
         return { isError: true, text: `Worker agent "${agentId}" not found on any online host.` };
       }
+      if (typeof detail.hostId === "string" && detail.hostId) {
+        workerMonitor?.markInspected(detail.hostId, agentId);
+      }
       return { text: JSON.stringify(detail, null, 2) };
     },
   });
@@ -346,7 +349,7 @@ export function createPersonalBotTools(
     name: "personal_bot_message_worker",
     title: "Send follow-up prompt to a worker agent on any host",
     description:
-      "Sends a concise, natural peer follow-up or steering instruction to an existing worker agent on the specified host (reuses its conversation context and automatically re-arms completion monitoring).",
+      "Sends a concise, natural peer follow-up or steering instruction to an existing worker agent on the specified host (reuses its conversation context and automatically re-arms completion monitoring). Automatically guards against writing into a currently running/permission-waiting session or one with uninspected direct user activity; inspect first or pass force: true only when explicitly asked to steer an active session.",
     input: z.object({
       host: z
         .string()
@@ -359,14 +362,27 @@ export function createPersonalBotTools(
         .describe(
           "Brief, conversational teammate follow-up (the worker already has full context; avoid third-person relay phrasing or repeating ticket headers).",
         ),
+      force: z
+        .boolean()
+        .optional()
+        .describe(
+          "Set true ONLY if the user explicitly asked to interrupt/steer an active session or bypass the pre-write conflict guard.",
+        ),
     }),
-    async execute({ host, agentId, prompt }, { agent, paseo }) {
+    async execute({ host, agentId, prompt, force }, { agent, paseo }) {
       workerMonitor?.attachPaseo(paseo);
       const res = await messageWorkerAcrossHosts(paseo, bridge, {
         hostQuery: host,
         agentId,
         prompt,
         botAgentId: agent.id,
+        force,
+        getUnseenDirectActivity: (hostId, workerId) =>
+          workerMonitor?.getUnseenDirectActivity(hostId, workerId) ?? null,
+        onSent: (hostId, workerId) => {
+          workerMonitor?.markInspected(hostId, workerId);
+          workerMonitor?.clearDirectActivity(hostId, workerId);
+        },
         onRemoteMessaged: (w) => workerMonitor?.track(w),
         onLocalMessaged: ({ agentId: workerId, botAgentId }) =>
           workerMonitor?.markLocalBotTurn(workerId, botAgentId),

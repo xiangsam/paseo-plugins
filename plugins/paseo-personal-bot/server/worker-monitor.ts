@@ -145,6 +145,7 @@ function basenameLike(p: string): string {
 export class RemoteWorkerMonitor {
   private tracked = new Map<string, TrackedRemoteWorker>();
   private recentDirectActivity = new Map<string, { item: RecentDirectActivity; recordedAt: number }>();
+  private inspectedAtByAgent = new Map<string, number>();
   private activeLocalBotTurns = new Map<string, { botAgentId: string; startedAt: number }>();
   private livePaseo: PaseoApi | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
@@ -274,6 +275,43 @@ export class RemoteWorkerMonitor {
       .sort((a, b) => b.recordedAt - a.recordedAt)
       .slice(0, Math.max(1, limit))
       .map((v) => v.item);
+  }
+
+  /**
+   * Marks that Personal Bot has inspected or explicitly sent to this worker at the current time,
+   * acknowledging any prior direct user activity so subsequent follow-ups aren't blocked.
+   */
+  markInspected(hostId: string | undefined, agentId: string): void {
+    if (this.disposed || !agentId) return;
+    const key = `${hostId || "local"}:${agentId}`;
+    this.inspectedAtByAgent.set(key, this.nowFn());
+  }
+
+  clearDirectActivity(hostId: string | undefined, agentId: string): void {
+    if (!agentId) return;
+    const key = `${hostId || "local"}:${agentId}`;
+    this.recentDirectActivity.delete(key);
+  }
+
+  /**
+   * Returns a direct user activity record if the user chatted directly in this session AFTER
+   * Personal Bot last inspected/messaged it (used by the pre-write conflict guard).
+   */
+  getUnseenDirectActivity(
+    hostId: string | undefined,
+    agentId: string,
+  ): RecentDirectActivity | null {
+    if (!agentId) return null;
+    const now = this.nowFn();
+    const key = `${hostId || "local"}:${agentId}`;
+    const entry = this.recentDirectActivity.get(key);
+    if (!entry) return null;
+    if (now - entry.recordedAt > DIRECT_ACTIVITY_EXPIRE_MS) {
+      this.recentDirectActivity.delete(key);
+      return null;
+    }
+    const inspectedAt = this.inspectedAtByAgent.get(key) ?? 0;
+    return entry.recordedAt > inspectedAt ? entry.item : null;
   }
 
   private ensureLoaded(): Promise<void> {
@@ -950,6 +988,7 @@ export class RemoteWorkerMonitor {
     }
     this.tracked.clear();
     this.recentDirectActivity.clear();
+    this.inspectedAtByAgent.clear();
     this.activeLocalBotTurns.clear();
     this.livePaseo = null;
   }

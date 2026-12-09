@@ -39,7 +39,7 @@ export default function contribute(client: PluginClientContext) {
   );
 
   cleanups.push(
-    client.addSidebarHeaderItem({
+    client.addSidebarFooterItem({
       id: "personal-bot-sidebar",
       title: msg("sidebarTitle"),
       Component: PersonalBotSidebarItem,

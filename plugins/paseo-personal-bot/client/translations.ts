@@ -4,6 +4,13 @@ export const messages = defineTranslations({
   resources: {
     en: {
       sidebarTitle: "Personal Bot",
+      sidebarThinking: "Thinking...",
+      sidebarNeedsInput: "Waiting for your reply",
+      sidebarFailed: "Needs attention",
+      sidebarUnread: "New update ready",
+      sidebarStandby: "Standby",
+      sidebarWorkersActiveSuffix: "active",
+      sidebarAttentionSuffix: "need review",
       hubTitle: "Personal Bot",
       tabChat: "Bot",
       tabToday: "Today",
@@ -217,6 +224,13 @@ export const messages = defineTranslations({
     },
     "zh-CN": {
       sidebarTitle: "Personal Bot",
+      sidebarThinking: "思考中…",
+      sidebarNeedsInput: "等待你回复",
+      sidebarFailed: "需要排查",
+      sidebarUnread: "有新汇报",
+      sidebarStandby: "待命",
+      sidebarWorkersActiveSuffix: "个会话运行中",
+      sidebarAttentionSuffix: "项待处理",
       hubTitle: "Personal Bot",
       tabChat: "对话",
       tabToday: "今日",

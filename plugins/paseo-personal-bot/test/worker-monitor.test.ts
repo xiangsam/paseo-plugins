@@ -1512,4 +1512,137 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("blocks messageWorkerAcrossHosts on running workers or uninspected direct user activity until inspected or forced", async () => {
+    const { dir, file } = await makeTempStoragePath("pre-write-guard");
+    let nowMs = Date.parse("2026-12-09T03:45:00Z");
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const paseo = makeMockPaseo({ sentPrompts: [] });
+    const bridge = new MultiHostBridge();
+    const remoteHostId = "srv_U6vcWvLIk8pd";
+    const delivered: string[] = [];
+
+    bridge.updateAppHosts([
+      { serverId: remoteHostId, label: "VM-8-247-tencentos", status: "online" },
+    ]);
+
+    const workerState: MockRemoteWorkerState = {
+      agentId: "worker-guard",
+      workspaceId: "wks_guard",
+      cwd: "/cfs/hot_graphv3",
+      provider: "pi",
+      model: "opus-5.5",
+      title: "Guard Test",
+      labels: {},
+      archivedAt: null,
+      status: "running",
+      requiresAttention: false,
+      attentionReason: null,
+      pendingPermissions: 0,
+      updatedAt: "2026-12-09T03:45:05Z",
+      recentMessages: [
+        { type: "user_message", text: "我正在会话里直接跑抽检" },
+      ],
+    };
+
+    const bridgeAc = attachBridgeHandler(bridge, (cmd) => {
+      if (cmd.action === "inspect-worker") {
+        return { ...workerState, recentMessages: [...workerState.recentMessages] };
+      }
+      if (cmd.action === "message-worker") {
+        delivered.push(String(cmd.payload.prompt));
+        return { ok: true };
+      }
+      throw new Error(`Unexpected action ${cmd.action}`);
+    });
+
+    const waker = new CommanderWaker({ now: () => nowMs });
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications([]),
+      waker,
+      { storagePath: file, pollIntervalMs: 60_000, now: () => nowMs },
+    );
+
+    try {
+      // 1) Busy running session -> blocked with worker_busy
+      const busyRes = await messageWorkerAcrossHosts(paseo, bridge, {
+        hostQuery: remoteHostId,
+        agentId: "worker-guard",
+        prompt: "Proceed with next step",
+        botAgentId: "bot-main",
+        getUnseenDirectActivity: (h, a) => monitor.getUnseenDirectActivity(h, a),
+      });
+      assert.equal(busyRes.ok, false);
+      assert.equal(busyRes.blocked, "worker_busy");
+      assert.equal(delivered.length, 0);
+
+      // 2) Session finishes user direct turn -> idle, but uninspected direct user activity -> blocked
+      nowMs += 15_000;
+      workerState.status = "idle";
+      workerState.updatedAt = "2026-12-09T03:45:20Z";
+      workerState.recentMessages.push({
+        type: "assistant_message",
+        text: "抽检已完成并全部通过。",
+      });
+      monitor.recordDirectActivity({
+        hostId: remoteHostId,
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: "wks_guard",
+        workspaceName: "hot_graphv3",
+        agentId: "worker-guard",
+        taskTitle: "Guard Test",
+        finishedAt: workerState.updatedAt,
+        summary: "抽检已完成并全部通过。",
+      });
+
+      const directRes = await messageWorkerAcrossHosts(paseo, bridge, {
+        hostQuery: remoteHostId,
+        agentId: "worker-guard",
+        prompt: "请跑一下抽检",
+        botAgentId: "bot-main",
+        getUnseenDirectActivity: (h, a) => monitor.getUnseenDirectActivity(h, a),
+      });
+      assert.equal(directRes.ok, false);
+      assert.equal(directRes.blocked, "direct_user_activity");
+      assert.equal(delivered.length, 0);
+
+      // 3) Bot inspects worker -> marks inspected -> follow-up succeeds cleanly!
+      nowMs += 5_000;
+      monitor.markInspected(remoteHostId, "worker-guard");
+      const okRes = await messageWorkerAcrossHosts(paseo, bridge, {
+        hostQuery: remoteHostId,
+        agentId: "worker-guard",
+        prompt: "抽检通过了，继续下一步吧",
+        botAgentId: "bot-main",
+        getUnseenDirectActivity: (h, a) => monitor.getUnseenDirectActivity(h, a),
+        onSent: (h, a) => {
+          monitor.markInspected(h, a);
+          monitor.clearDirectActivity(h, a);
+        },
+      });
+      assert.equal(okRes.ok, true);
+      assert.deepEqual(delivered, ["抽检通过了，继续下一步吧"]);
+
+      // 4) Even if busy, explicit force: true bypasses guard when user explicitly requested steering
+      workerState.status = "running";
+      const forcedRes = await messageWorkerAcrossHosts(paseo, bridge, {
+        hostQuery: remoteHostId,
+        agentId: "worker-guard",
+        prompt: "强制纠偏一下",
+        botAgentId: "bot-main",
+        force: true,
+        getUnseenDirectActivity: (h, a) => monitor.getUnseenDirectActivity(h, a),
+      });
+      assert.equal(forcedRes.ok, true);
+      assert.equal(delivered.length, 2);
+    } finally {
+      bridgeAc.abort();
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

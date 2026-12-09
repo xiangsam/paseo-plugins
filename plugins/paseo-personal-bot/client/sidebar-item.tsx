@@ -6,11 +6,10 @@ import {
   useSettings,
   useTranslation,
 } from "@getpaseo/plugin/client";
-import { Icon, SidebarRow } from "@getpaseo/plugin/client/ui";
-import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Icon } from "@getpaseo/plugin/client/ui";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Animated, Easing, Platform, Pressable, Text, View } from "react-native";
 import {
-  BOT_DISPATCHED_BY_LABEL,
   BOT_ROLE_COMMANDER,
   BOT_ROLE_LABEL,
   getHubStateRpc,
@@ -20,6 +19,37 @@ import {
 } from "../shared/contracts";
 import { PASEO_BUTTERFLY_ICON } from "./butterfly-icon";
 import { messages } from "./translations";
+import { ensureWebButterflyStyles } from "./web";
+
+function parseHexRgb(color: string): [number, number, number] | null {
+  const m = color.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (!m) return null;
+  const h = m[1]!;
+  if (h.length === 3) {
+    return [
+      Number.parseInt(h[0]! + h[0]!, 16),
+      Number.parseInt(h[1]! + h[1]!, 16),
+      Number.parseInt(h[2]! + h[2]!, 16),
+    ];
+  }
+  return [
+    Number.parseInt(h.slice(0, 2), 16),
+    Number.parseInt(h.slice(2, 4), 16),
+    Number.parseInt(h.slice(4, 6), 16),
+  ];
+}
+
+function isDarkColor(color: string): boolean {
+  const rgb = parseHexRgb(color);
+  if (!rgb) return true;
+  return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255 < 0.5;
+}
+
+function withAlpha(color: string, alpha: number): string {
+  const rgb = parseHexRgb(color);
+  if (!rgb) return color;
+  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
+}
 
 type BotLiveStatus = "idle" | "running" | "needs_input" | "failed";
 
@@ -88,20 +118,26 @@ function classifyAgentSnapshot(
 function BotStatusSpinner({
   color,
   trackColor,
+  size = 14,
 }: {
   color: string;
   trackColor: string;
+  size?: number;
 }) {
   const spin = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
+    if (Platform.OS === "web") {
+      ensureWebButterflyStyles();
+      return;
+    }
     spin.setValue(0);
     const loop = Animated.loop(
       Animated.timing(spin, {
         toValue: 1,
         duration: 900,
         easing: Easing.linear,
-        useNativeDriver: Platform.OS !== "web",
+        useNativeDriver: true,
       }),
     );
     loop.start();
@@ -110,25 +146,26 @@ function BotStatusSpinner({
     };
   }, [spin]);
 
+  const ringStyle = {
+    width: size,
+    height: size,
+    borderRadius: 999,
+    borderWidth: 1.75,
+    borderColor: trackColor,
+    borderTopColor: color,
+    borderRightColor: withAlpha(color, 0.72),
+  };
+
+  if (Platform.OS === "web") {
+    return <View testID="pb-live-spinner" style={ringStyle} />;
+  }
+
   const rotate = spin.interpolate({
     inputRange: [0, 1],
     outputRange: ["0deg", "360deg"],
   });
 
-  return (
-    <Animated.View
-      style={{
-        width: 13,
-        height: 13,
-        borderRadius: 999,
-        borderWidth: 1.75,
-        borderColor: trackColor,
-        borderTopColor: color,
-        borderRightColor: color,
-        transform: [{ rotate }],
-      }}
-    />
-  );
+  return <Animated.View style={[ringStyle, { transform: [{ rotate }] }]} />;
 }
 
 export function PersonalBotSidebarItem({
@@ -391,164 +428,305 @@ export function PersonalBotSidebarItem({
       ? settings.values.botName.trim()
       : t("sidebarTitle");
 
-  const trailing = useMemo(() => {
-    const { botStatus, runningWorkers, attentionWorkers } = summary;
-    const totalAttention = (botStatus === "needs_input" ? 1 : 0) + attentionWorkers;
+  const dark = useMemo(
+    () => isDarkColor(theme.colors.surface0 || theme.colors.surface1),
+    [theme.colors.surface0, theme.colors.surface1],
+  );
+  const [hovered, setHovered] = useState(false);
 
-    let content: ReactNode = null;
+  const { botStatus, runningWorkers, attentionWorkers } = summary;
+  const totalAttention = (botStatus === "needs_input" ? 1 : 0) + attentionWorkers;
+  const botIsWorking = botStatus === "running";
+  const botNeedsInput = botStatus === "needs_input";
+  const botFailed = botStatus === "failed";
 
-    if (botStatus === "needs_input" || attentionWorkers > 0) {
-      content = (
+  // Keep Personal Bot's own state crystal-clear and distinct from background sessions:
+  // - ONLY spin when Personal Bot itself is actively thinking/responding.
+  // - When Bot is idle while background sessions are running, show calm static text
+  //   (e.g. "待命 · 2 个会话运行中") and NEVER a misleading spinner.
+  const statusDisplay = useMemo(() => {
+    if (botIsWorking) {
+      return {
+        text:
+          runningWorkers > 0
+            ? `${t("sidebarThinking")} · ${runningWorkers} ${t("sidebarWorkersActiveSuffix")}`
+            : t("sidebarThinking"),
+        color: theme.colors.accent,
+        accented: true,
+      };
+    }
+    if (botNeedsInput) {
+      return {
+        text: t("sidebarNeedsInput"),
+        color: theme.colors.statusWarning,
+        accented: true,
+      };
+    }
+    if (botFailed) {
+      return {
+        text: t("sidebarFailed"),
+        color: theme.colors.statusDanger,
+        accented: true,
+      };
+    }
+    if (hasUnread) {
+      return {
+        text:
+          runningWorkers > 0
+            ? `${t("sidebarUnread")} · ${runningWorkers} ${t("sidebarWorkersActiveSuffix")}`
+            : t("sidebarUnread"),
+        color: theme.colors.accent,
+        accented: true,
+      };
+    }
+    if (attentionWorkers > 0) {
+      return {
+        text: `${t("sidebarStandby")} · ${attentionWorkers} ${t("sidebarAttentionSuffix")}`,
+        color: theme.colors.statusWarning,
+        accented: false,
+      };
+    }
+    if (runningWorkers > 0) {
+      return {
+        text: `${t("sidebarStandby")} · ${runningWorkers} ${t("sidebarWorkersActiveSuffix")}`,
+        color: theme.colors.foregroundMuted,
+        accented: false,
+      };
+    }
+    return {
+      text: t("sidebarStandby"),
+      color: theme.colors.foregroundMuted,
+      accented: false,
+    };
+  }, [
+    attentionWorkers,
+    botFailed,
+    botIsWorking,
+    botNeedsInput,
+    hasUnread,
+    runningWorkers,
+    t,
+    theme.colors.accent,
+    theme.colors.foregroundMuted,
+    theme.colors.statusDanger,
+    theme.colors.statusWarning,
+  ]);
+
+  const cardBg = isActive
+    ? withAlpha(theme.colors.accent, dark ? 0.16 : 0.12)
+    : hovered
+      ? dark
+        ? "rgba(255, 255, 255, 0.065)"
+        : "rgba(15, 23, 42, 0.05)"
+      : dark
+        ? "rgba(255, 255, 255, 0.036)"
+        : "rgba(15, 23, 42, 0.028)";
+
+  const cardBorder = isActive
+    ? withAlpha(theme.colors.accent, dark ? 0.45 : 0.36)
+    : botIsWorking || hasUnread
+      ? withAlpha(theme.colors.accent, dark ? 0.3 : 0.24)
+      : hovered
+        ? dark
+          ? "rgba(255, 255, 255, 0.13)"
+          : "rgba(15, 23, 42, 0.12)"
+        : dark
+          ? "rgba(255, 255, 255, 0.075)"
+          : "rgba(15, 23, 42, 0.075)";
+
+  const emblemBg =
+    isActive || botIsWorking || hasUnread
+      ? withAlpha(theme.colors.accent, dark ? 0.22 : 0.15)
+      : dark
+        ? "rgba(255, 255, 255, 0.06)"
+        : "rgba(15, 23, 42, 0.055)";
+
+  const emblemBorder =
+    isActive || botIsWorking || hasUnread
+      ? withAlpha(theme.colors.accent, dark ? 0.42 : 0.3)
+      : dark
+        ? "rgba(255, 255, 255, 0.09)"
+        : "rgba(15, 23, 42, 0.08)";
+
+  const emblemIconColor =
+    isActive || botIsWorking || hasUnread
+      ? theme.colors.accent
+      : theme.colors.foreground;
+
+  return (
+    <View style={{ paddingHorizontal: 2, paddingVertical: 2 }}>
+      <Pressable
+        onPress={openHub}
+        onHoverIn={() => setHovered(true)}
+        onHoverOut={() => setHovered(false)}
+        accessibilityRole="button"
+        accessibilityLabel={`${label} · ${statusDisplay.text}`}
+        style={({ pressed }) => ({
+          flexDirection: "row",
+          alignItems: "center",
+          gap: 10,
+          minHeight: 54,
+          paddingHorizontal: 10,
+          paddingVertical: 9,
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: cardBorder,
+          backgroundColor: pressed
+            ? withAlpha(theme.colors.accent, dark ? 0.2 : 0.14)
+            : cardBg,
+          position: "relative",
+          overflow: "hidden",
+          ...(Platform.OS === "web"
+            ? ({
+                transitionProperty: "background-color, border-color, box-shadow",
+                transitionDuration: "140ms",
+                boxShadow: isActive
+                  ? `0 2px 10px ${withAlpha(theme.colors.accent, dark ? 0.16 : 0.12)}, inset 0 1px 0 rgba(255,255,255,${dark ? 0.08 : 0.5})`
+                  : dark
+                    ? "inset 0 1px 0 rgba(255,255,255,0.045)"
+                    : "0 1px 3px rgba(15,23,42,0.04), inset 0 1px 0 rgba(255,255,255,0.7)",
+              } as Record<string, unknown>)
+            : {}),
+        })}
+      >
+        {isActive ? (
+          <View
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              left: 0,
+              top: 10,
+              bottom: 10,
+              width: 3,
+              borderTopRightRadius: 3,
+              borderBottomRightRadius: 3,
+              backgroundColor: theme.colors.accent,
+            }}
+          />
+        ) : null}
+
         <View
           style={{
-            flexDirection: "row",
+            width: 34,
+            height: 34,
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: emblemBorder,
+            backgroundColor: emblemBg,
             alignItems: "center",
-            gap: 3,
+            justifyContent: "center",
+            flexShrink: 0,
           }}
         >
           <Icon
-            name="AlertCircle"
-            size={13.5}
-            color={theme.colors.statusWarning}
+            icon={PASEO_BUTTERFLY_ICON}
+            size={19}
+            color={emblemIconColor}
           />
-          {totalAttention > 1 ? (
-            <Text
-              style={{
-                color: theme.colors.statusWarning,
-                fontSize: 10.5,
-                fontWeight: "600",
-                fontVariant: ["tabular-nums"],
-              }}
-            >
-              {totalAttention}
-            </Text>
-          ) : null}
         </View>
-      );
-    } else if (botStatus === "running") {
-      content = (
+
+        <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+          <Text
+            numberOfLines={1}
+            style={{
+              color: theme.colors.foreground,
+              fontSize: 13.5,
+              fontWeight: "600",
+              letterSpacing: -0.15,
+              lineHeight: 17,
+            }}
+          >
+            {label}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={{
+              color: statusDisplay.color,
+              fontSize: 11.5,
+              fontWeight: statusDisplay.accented ? "500" : "400",
+              lineHeight: 15,
+              fontVariant: ["tabular-nums"],
+            }}
+          >
+            {statusDisplay.text}
+          </Text>
+        </View>
+
         <View
           style={{
             flexDirection: "row",
             alignItems: "center",
-            gap: 5,
+            justifyContent: "center",
+            flexShrink: 0,
+            paddingLeft: 2,
           }}
         >
-          <BotStatusSpinner
-            color={theme.colors.accent}
-            trackColor={theme.colors.border}
-          />
-          {runningWorkers > 0 ? (
-            <Text
-              style={{
-                color: theme.colors.foregroundMuted,
-                fontSize: 10.5,
-                fontWeight: "500",
-                fontVariant: ["tabular-nums"],
-              }}
-            >
-              {runningWorkers}
-            </Text>
-          ) : null}
-        </View>
-      );
-    } else if (botStatus === "failed") {
-      content = (
-        <View
-          style={{
-            width: 7,
-            height: 7,
-            borderRadius: 999,
-            backgroundColor: theme.colors.statusDanger,
-          }}
-        />
-      );
-    } else if (hasUnread || runningWorkers > 0) {
-      content = (
-        <View
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            gap: 5,
-          }}
-        >
-          {runningWorkers > 0 ? (
+          {botIsWorking ? (
+            <BotStatusSpinner
+              color={theme.colors.accent}
+              trackColor={withAlpha(theme.colors.accent, dark ? 0.22 : 0.18)}
+              size={14}
+            />
+          ) : botNeedsInput || attentionWorkers > 0 ? (
             <View
               style={{
                 flexDirection: "row",
                 alignItems: "center",
-                gap: 4,
-                paddingHorizontal: 6,
-                paddingVertical: 2,
+                gap: 3,
+                paddingHorizontal: totalAttention > 1 ? 6 : 0,
+                paddingVertical: totalAttention > 1 ? 2 : 0,
                 borderRadius: 999,
-                backgroundColor: theme.colors.surface2,
+                backgroundColor:
+                  totalAttention > 1
+                    ? withAlpha(theme.colors.statusWarning, dark ? 0.16 : 0.12)
+                    : "transparent",
               }}
             >
-              <BotStatusSpinner
-                color={theme.colors.accent}
-                trackColor={theme.colors.border}
+              <Icon
+                name="AlertCircle"
+                size={14}
+                color={theme.colors.statusWarning}
               />
-              <Text
-                style={{
-                  color: theme.colors.accent,
-                  fontSize: 10.5,
-                  fontWeight: "600",
-                  fontVariant: ["tabular-nums"],
-                }}
-              >
-                {runningWorkers}
-              </Text>
+              {totalAttention > 1 ? (
+                <Text
+                  style={{
+                    color: theme.colors.statusWarning,
+                    fontSize: 10.5,
+                    fontWeight: "600",
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {totalAttention}
+                </Text>
+              ) : null}
             </View>
-          ) : null}
-          {hasUnread ? (
+          ) : botFailed ? (
             <View
               style={{
-                width: 7,
-                height: 7,
+                width: 7.5,
+                height: 7.5,
+                borderRadius: 999,
+                backgroundColor: theme.colors.statusDanger,
+              }}
+            />
+          ) : hasUnread ? (
+            <View
+              style={{
+                width: 7.5,
+                height: 7.5,
                 borderRadius: 999,
                 backgroundColor: theme.colors.accent,
               }}
             />
-          ) : null}
+          ) : (
+            <Icon
+              name="ChevronRight"
+              size={14}
+              color={withAlpha(theme.colors.foregroundMuted, 0.72)}
+            />
+          )}
         </View>
-      );
-    }
-
-    if (!content) return undefined;
-
-    return (
-      <Pressable
-        onPress={openHub}
-        hitSlop={6}
-        style={{
-          flexDirection: "row",
-          alignItems: "center",
-          justifyContent: "center",
-          paddingRight: 2,
-        }}
-      >
-        {content}
       </Pressable>
-    );
-  }, [
-    hasUnread,
-    openHub,
-    summary,
-    theme.colors.accent,
-    theme.colors.border,
-    theme.colors.foregroundMuted,
-    theme.colors.statusDanger,
-    theme.colors.statusWarning,
-    theme.colors.surface2,
-  ]);
-
-  return (
-    <SidebarRow
-      icon={PASEO_BUTTERFLY_ICON}
-      label={label}
-      active={isActive}
-      trailing={trailing}
-      onPress={openHub}
-    />
+    </View>
   );
 }

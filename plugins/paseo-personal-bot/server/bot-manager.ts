@@ -1641,6 +1641,12 @@ export async function messageWorkerAcrossHosts(
     agentId: string;
     prompt: string;
     botAgentId?: string;
+    force?: boolean;
+    getUnseenDirectActivity?: (
+      hostId: string,
+      agentId: string,
+    ) => { finishedAt: string; summary?: string } | null;
+    onSent?: (hostId: string, agentId: string) => void;
     onRemoteMessaged?: (worker: {
       hostId: string;
       hostLabel: string;
@@ -1660,22 +1666,90 @@ export async function messageWorkerAcrossHosts(
     onLocalMessaged?: (worker: { agentId: string; botAgentId: string }) => void;
     onLocalMessageFailed?: (agentId: string) => void;
   },
-): Promise<{ ok: boolean; hostId?: string; hostLabel?: string; isSelf?: boolean; error?: string }> {
+): Promise<{
+  ok: boolean;
+  blocked?: "worker_busy" | "direct_user_activity";
+  hostId?: string;
+  hostLabel?: string;
+  isSelf?: boolean;
+  error?: string;
+}> {
   const host = await bridge.resolveHost(paseo, input.hostQuery);
   if (!host || host.status !== "online") {
     return { ok: false, error: `Host "${input.hostQuery || "local"}" is offline or not found.` };
   }
 
-  // Capture pre-prompt baseline before sending to a remote host so RemoteWorkerMonitor
-  // can re-activate tracking without falsely treating a stale pre-prompt idle snapshot as completed.
+  // Capture live pre-send state for both conflict guarding (preventing concurrent human+Bot
+  // writes or stale follow-ups) and remote pre-prompt baseline tracking.
   let preDetail: Record<string, unknown> | null = null;
-  if (!host.isSelf) {
+  if (!host.isSelf || !input.force) {
     preDetail = (await inspectWorkerAcrossHosts(paseo, bridge, {
       hostQuery: host.serverId,
       agentId: input.agentId,
       maxChars: 800,
       messageLimit: 4,
     }).catch(() => null)) as Record<string, unknown> | null;
+  }
+
+  // Pre-write conflict guard (inspired by Sailry revision-conflict & Orca human-priority):
+  // 1) Block sending into a currently running / permission-waiting session unless force=true.
+  // 2) Block sending into a session with uninspected direct user activity unless inspected first or force=true.
+  if (!input.force) {
+    const rawStatus = String(preDetail?.status ?? "");
+    const pendingPermissions = Number(preDetail?.pendingPermissions ?? 0);
+    const requiresAttention = Boolean(preDetail?.requiresAttention);
+    const attentionReason = String(preDetail?.attentionReason ?? "");
+    const recentMsgs = Array.isArray(preDetail?.recentMessages)
+      ? (preDetail.recentMessages as Array<{ type?: string; text?: string }>)
+      : [];
+    const latestMsg = recentMsgs.length > 0 ? recentMsgs[recentMsgs.length - 1] : null;
+    const latestPreview =
+      latestMsg && typeof latestMsg.text === "string" && latestMsg.text.trim()
+        ? `${latestMsg.type === "user_message" ? "User" : "Assistant"}: ${latestMsg.text.trim().slice(0, 260)}`
+        : null;
+
+    const isWaitingPermission =
+      pendingPermissions > 0 || (requiresAttention && attentionReason === "permission");
+    const isBusy = rawStatus === "running" || rawStatus === "initializing" || isWaitingPermission;
+
+    if (isBusy) {
+      return {
+        ok: false,
+        blocked: "worker_busy",
+        hostId: host.serverId,
+        hostLabel: host.label,
+        isSelf: host.isSelf,
+        error: [
+          `Blocked pre-write collision: target session ${input.agentId} on ${host.label} is currently ${isWaitingPermission ? "waiting for permission" : rawStatus}.`,
+          latestPreview ? `Latest message: ${latestPreview}` : null,
+          `Do not send concurrent prompts while the session is active (the user may be chatting directly in it). Inspect or wait for it to settle, or re-call with force: true only if the user explicitly asked to interrupt/steer it.`,
+        ]
+          .filter(Boolean)
+          .join(" "),
+      };
+    }
+
+    const unseenDirect = input.getUnseenDirectActivity?.(host.serverId, input.agentId) ?? null;
+    if (unseenDirect) {
+      return {
+        ok: false,
+        blocked: "direct_user_activity",
+        hostId: host.serverId,
+        hostLabel: host.label,
+        isSelf: host.isSelf,
+        error: [
+          `Blocked stale follow-up: the user chatted directly in session ${input.agentId} on ${host.label} at ${unseenDirect.finishedAt} after your last inspection.`,
+          latestPreview
+            ? `Latest message: ${latestPreview}`
+            : unseenDirect.summary
+              ? `Latest summary: ${unseenDirect.summary}`
+              : null,
+          `Call personal_bot_inspect_worker first to verify what the user already completed (and sync PROJECTS.md) before deciding whether to send this follow-up.`,
+        ]
+          .filter(Boolean)
+          .join(" "),
+      };
+    }
   }
 
   let markedLocalTurn = false;
@@ -1695,6 +1769,8 @@ export async function messageWorkerAcrossHosts(
         prompt: input.prompt,
       });
     }
+
+    input.onSent?.(host.serverId, input.agentId);
 
     if (!host.isSelf && input.botAgentId && input.onRemoteMessaged) {
       const labels =
