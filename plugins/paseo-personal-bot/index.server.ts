@@ -786,9 +786,15 @@ export default function contribute(server: PluginServerContext) {
         rawStatus === "running" ||
         rawStatus === "initializing" ||
         pendingPermissions > 0 ||
-        (requiresAttention && attentionReason === "permission");
+        (requiresAttention && attentionReason === "permission") ||
+        Number(detail?.activeSubagentCount ?? 0) > 0 ||
+        Number(detail?.backgroundWorkCount ?? 0) > 0;
 
-      workerMonitor.markHandedOff(input.hostId, input.agentId);
+      workerMonitor.markHandedOff(input.hostId, input.agentId, {
+        promptPrefix: latestUser,
+        lastUserMessageAt:
+          typeof detail?.lastUserMessageAt === "string" ? detail.lastUserMessageAt : null,
+      });
       workerMonitor.markInspected(input.hostId, input.agentId);
       workerMonitor.clearDirectActivity(input.hostId, input.agentId);
 

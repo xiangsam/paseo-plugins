@@ -2098,4 +2098,106 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("keeps an idle managed session managed on subagent/background wakeups without a new user message, but releases on genuine user prompt", async () => {
+    const { dir, file } = await makeTempStoragePath("subagent-wakeup-ownership");
+    const nowMs = Date.parse("2026-12-09T09:00:00Z");
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const bridge = new MultiHostBridge();
+    const waker = new CommanderWaker({ coalesceMs: 0 });
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications([]),
+      waker,
+      { storagePath: file, pollIntervalMs: 60_000, now: () => nowMs },
+    );
+
+    try {
+      const hostId = "srv_U6vcWvLIk8pd";
+      const agentId = "c645564f-17ec-4b96-accc-e277824eb7bd";
+      const key = `${hostId}:${agentId}`;
+
+      // Session is managed (idle, not in active tracked map) with baseline prompt + lastUserMessageAt
+      monitor.markHandedOff(hostId, agentId, {
+        promptPrefix: "Proceed with Option A — run all 3 reviews",
+        lastUserMessageAt: "2026-12-09T07:48:32.080Z",
+      });
+
+      // 1. Subagent callback wakes parent without a new user message -> reconcileActiveSession keeps managed!
+      assert.deepEqual(
+        monitor.reconcileActiveSession({
+          hostId,
+          isLocal: false,
+          agentId,
+          status: "running",
+          latestUserMessage: "Proceed with Option A — run all 3 reviews",
+        }),
+        { managed: true, changed: false },
+      );
+
+      // 2. Ambient discovery sees parent running with unchanged lastUserMessageAt -> adopts as "dispatched", NOT "external"!
+      monitor.adoptRunningWorkers([
+        {
+          hostId,
+          hostLabel: "VM-8-247-tencentos",
+          workspaceId: "wks_d73fad04f9d375f9",
+          workspaceName: "hot_graphv3",
+          agentId,
+          botAgentId: "bot-main",
+          taskTitle: "Observe lock wait fix",
+          provider: "pi/opus-5.5",
+          status: "running",
+          source: "external",
+          lastUserMessageAt: "2026-12-09T07:48:32.080Z",
+        },
+      ]);
+      assert.equal(monitor.listTracked()[0]?.source, "dispatched");
+      assert.ok(monitor.listManagedSessionKeys("srv_local").includes(key));
+      assert.equal(monitor.isSessionReleased(hostId, agentId), false);
+
+      // 3. Genuine direct user message in that session -> immediately releases!
+      assert.deepEqual(
+        monitor.reconcileActiveSession({
+          hostId,
+          isLocal: false,
+          agentId,
+          status: "running",
+          latestUserMessage: "停一下，我自己来改这个锁",
+        }),
+        { managed: false, changed: true },
+      );
+      assert.ok(!monitor.listManagedSessionKeys("srv_local").includes(key));
+      assert.equal(monitor.isSessionReleased(hostId, agentId), true);
+
+      // 4. Separate managed idle session where user sends a new message (newer lastUserMessageAt) -> ambient adopt releases it
+      const ag2 = "ag_user_resumed";
+      monitor.markHandedOff(hostId, ag2, {
+        promptPrefix: "Initial bot task",
+        lastUserMessageAt: "2026-12-09T08:00:00.000Z",
+      });
+      monitor.adoptRunningWorkers([
+        {
+          hostId,
+          hostLabel: "VM-8-247-tencentos",
+          workspaceId: "wks_2",
+          workspaceName: "repo",
+          agentId: ag2,
+          botAgentId: "bot-main",
+          taskTitle: "User resumed",
+          provider: "claude/opus-5.5",
+          status: "running",
+          source: "external",
+          lastUserMessageAt: "2026-12-09T09:05:00.000Z",
+        },
+      ]);
+      assert.equal(monitor.isSessionReleased(hostId, ag2), true);
+      assert.ok(!monitor.listManagedSessionKeys("srv_local").includes(`${hostId}:${ag2}`));
+    } finally {
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

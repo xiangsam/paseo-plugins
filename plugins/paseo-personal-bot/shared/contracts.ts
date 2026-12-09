@@ -213,6 +213,7 @@ export const HubWorkerItemSchema = z.object({
   provider: z.string(),
   status: DispatchCardStatusSchema,
   updatedAt: z.string(),
+  lastUserMessageAt: z.string().nullable().optional(),
 });
 export type HubWorkerItem = z.infer<typeof HubWorkerItemSchema>;
 
@@ -222,6 +223,7 @@ export const HubWorkspaceAgentItemSchema = z.object({
   provider: z.string(),
   status: DispatchCardStatusSchema,
   updatedAt: z.string(),
+  lastUserMessageAt: z.string().nullable().optional(),
   isDispatched: z.boolean(),
   isStale: z.boolean(),
   observedMessages: z.number().int().optional(),

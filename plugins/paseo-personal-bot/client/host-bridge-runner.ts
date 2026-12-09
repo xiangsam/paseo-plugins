@@ -190,6 +190,8 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
             provider: a.model ? `${a.provider}/${a.model}` : a.provider,
             status: effectiveStatus(a),
             updatedAt: a.updatedAt,
+            lastUserMessageAt:
+              (a as { lastUserMessageAt?: string | null }).lastUserMessageAt ?? null,
             isDispatched: Boolean(a.labels?.[BOT_DISPATCHED_BY_LABEL]),
             isStale: !isRunning && !a.requiresAttention && aAgeMs >= staleThresholdMs,
           };
@@ -209,6 +211,8 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
         provider: a.model ? `${a.provider}/${a.model}` : a.provider,
         status: effectiveStatus(a),
         updatedAt: a.updatedAt,
+        lastUserMessageAt:
+          (a as { lastUserMessageAt?: string | null }).lastUserMessageAt ?? null,
       }));
 
     const projects: HubProjectItem[] = (projectResult.projects ?? []).map((proj) => ({
@@ -471,6 +475,8 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       backgroundWorkCount: refreshed.agent.backgroundWork?.count ?? 0,
       activeSubagentCount,
       updatedAt: refreshed.agent.updatedAt,
+      lastUserMessageAt:
+        (refreshed.agent as { lastUserMessageAt?: string | null }).lastUserMessageAt ?? null,
       recentMessages,
     };
   }

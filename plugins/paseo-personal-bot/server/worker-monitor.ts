@@ -100,6 +100,12 @@ export interface TrackRemoteWorkerInput {
   dispatchedPrompt?: string | null;
 }
 
+export interface ManagedSessionMeta {
+  managedAt: number;
+  promptPrefix?: string | null;
+  lastUserMessageAt?: string | null;
+}
+
 export interface ObservedRemoteWorker {
   hostId: string;
   hostLabel: string;
@@ -112,6 +118,7 @@ export interface ObservedRemoteWorker {
   provider: string;
   status: DispatchCardStatus;
   source?: "dispatched" | "external";
+  lastUserMessageAt?: string | null;
 }
 
 export interface RemoteWorkerMonitorOptions {
@@ -154,6 +161,7 @@ export class RemoteWorkerMonitor {
     { botAgentId: string; startedAt: number; dispatchedPromptPrefix?: string | null }
   >();
   private handedOffSessions = new Set<string>();
+  private managedMeta = new Map<string, ManagedSessionMeta>();
   private releasedSessions = new Set<string>();
   private mutatedManagedKeys = new Set<string>();
   private livePaseo: PaseoApi | null = null;
@@ -219,7 +227,10 @@ export class RemoteWorkerMonitor {
     }
   }
 
-  private addManagedKey(key: string): boolean {
+  private addManagedKey(
+    key: string,
+    meta?: { promptPrefix?: string | null; lastUserMessageAt?: string | null },
+  ): boolean {
     const removedReleased = this.releasedSessions.delete(key);
     const hadManaged = this.handedOffSessions.has(key);
     if (hadManaged) {
@@ -227,12 +238,34 @@ export class RemoteWorkerMonitor {
     }
     this.handedOffSessions.add(key);
     this.capSet(this.handedOffSessions);
+    const prevMeta = this.managedMeta.get(key);
+    const nextPromptPrefix =
+      meta?.promptPrefix !== undefined
+        ? normalizePromptPrefix(meta.promptPrefix)
+        : prevMeta?.promptPrefix ?? null;
+    const nextLastUserMessageAt =
+      meta?.lastUserMessageAt !== undefined
+        ? meta.lastUserMessageAt
+        : prevMeta?.lastUserMessageAt ?? null;
+    const metaChanged =
+      !prevMeta ||
+      prevMeta.promptPrefix !== nextPromptPrefix ||
+      prevMeta.lastUserMessageAt !== nextLastUserMessageAt;
+    this.managedMeta.set(key, {
+      managedAt: this.nowFn(),
+      promptPrefix: nextPromptPrefix,
+      lastUserMessageAt: nextLastUserMessageAt,
+    });
+    for (const k of this.managedMeta.keys()) {
+      if (!this.handedOffSessions.has(k)) this.managedMeta.delete(k);
+    }
     this.mutatedManagedKeys.add(key);
-    return !hadManaged || removedReleased;
+    return !hadManaged || removedReleased || metaChanged;
   }
 
   private markReleasedKey(key: string): boolean {
     const removedManaged = this.handedOffSessions.delete(key);
+    this.managedMeta.delete(key);
     const hadReleased = this.releasedSessions.has(key);
     if (hadReleased) {
       this.releasedSessions.delete(key);
@@ -243,10 +276,48 @@ export class RemoteWorkerMonitor {
     return removedManaged || !hadReleased;
   }
 
-  markHandedOff(hostId: string, agentId: string): void {
+  /**
+   * Determines whether an idle managed session waking up represents a genuine direct user
+   * takeover vs. an autonomous continuation (subagent callback, background shell completion,
+   * or post-reload recovery where no new user message was sent).
+   */
+  private isNewDirectUserTurn(
+    key: string,
+    observed: { latestUserMessage?: string | null; lastUserMessageAt?: string | null },
+  ): boolean {
+    const meta = this.managedMeta.get(key);
+    const latestPrefix = normalizePromptPrefix(observed.latestUserMessage);
+    if (latestPrefix && meta?.promptPrefix) {
+      return latestPrefix !== meta.promptPrefix;
+    }
+    if (observed.lastUserMessageAt) {
+      const observedMs = Date.parse(observed.lastUserMessageAt);
+      if (meta?.lastUserMessageAt) {
+        if (observed.lastUserMessageAt === meta.lastUserMessageAt) return false;
+        const baselineMs = Date.parse(meta.lastUserMessageAt);
+        if (Number.isFinite(observedMs) && Number.isFinite(baselineMs)) {
+          return observedMs > baselineMs;
+        }
+      }
+      if (meta?.managedAt && Number.isFinite(observedMs)) {
+        // Only treat as a new direct user turn if the user message timestamp is strictly
+        // newer than when Vesper started/refreshed management (allowing 2s clock skew).
+        return observedMs > meta.managedAt + 2_000;
+      }
+    }
+    // If we have a prompt message and no stored baseline promptPrefix, assume user sent it.
+    // If neither latestUserMessage nor lastUserMessageAt is provided, default to user takeover.
+    return true;
+  }
+
+  markHandedOff(
+    hostId: string,
+    agentId: string,
+    meta?: { promptPrefix?: string | null; lastUserMessageAt?: string | null },
+  ): void {
     if (this.disposed || !hostId || !agentId) return;
     const key = `${hostId}:${agentId}`;
-    if (this.addManagedKey(key)) {
+    if (this.addManagedKey(key, meta)) {
       void this.persistManaged();
     }
   }
@@ -255,6 +326,7 @@ export class RemoteWorkerMonitor {
     if (!hostId || !agentId) return;
     const key = `${hostId}:${agentId}`;
     this.mutatedManagedKeys.add(key);
+    this.managedMeta.delete(key);
     if (this.handedOffSessions.delete(key)) {
       void this.persistManaged();
     }
@@ -316,6 +388,12 @@ export class RemoteWorkerMonitor {
       this.pruneExpiredLocalTurns();
       const localTurn = this.activeLocalBotTurns.get(input.agentId);
       if (!localTurn) {
+        if (
+          this.handedOffSessions.has(key) &&
+          !this.isNewDirectUserTurn(key, { latestUserMessage: input.latestUserMessage })
+        ) {
+          return { managed: true, changed: false };
+        }
         this.releaseSession(input.hostId, input.agentId);
         return { managed: false, changed: wasManaged };
       }
@@ -333,6 +411,13 @@ export class RemoteWorkerMonitor {
 
     const tracked = this.tracked.get(key);
     if (!tracked || tracked.source === "external") {
+      if (
+        !tracked &&
+        this.handedOffSessions.has(key) &&
+        !this.isNewDirectUserTurn(key, { latestUserMessage: input.latestUserMessage })
+      ) {
+        return { managed: true, changed: false };
+      }
       this.releaseSession(input.hostId, input.agentId);
       return { managed: false, changed: wasManaged };
     }
@@ -391,7 +476,7 @@ export class RemoteWorkerMonitor {
     });
     if (opts?.localHostId) {
       const key = `${opts.localHostId}:${agentId}`;
-      if (this.addManagedKey(key)) {
+      if (this.addManagedKey(key, { promptPrefix: opts.dispatchedPrompt })) {
         void this.persistManaged();
       }
     }
@@ -517,7 +602,11 @@ export class RemoteWorkerMonitor {
         const rawManaged = await fs.readFile(this.managedStoragePath, "utf8");
         const parsedManaged = JSON.parse(rawManaged) as unknown;
         if (parsedManaged && typeof parsedManaged === "object" && !Array.isArray(parsedManaged)) {
-          const rec = parsedManaged as { managed?: unknown; released?: unknown };
+          const rec = parsedManaged as {
+            managed?: unknown;
+            released?: unknown;
+            meta?: Record<string, unknown>;
+          };
           if (Array.isArray(rec.released)) {
             for (const item of rec.released) {
               if (typeof item !== "string" || !item.trim()) continue;
@@ -535,6 +624,19 @@ export class RemoteWorkerMonitor {
               }
             }
             this.capSet(this.handedOffSessions);
+          }
+          if (rec.meta && typeof rec.meta === "object" && !Array.isArray(rec.meta)) {
+            for (const [k, v] of Object.entries(rec.meta)) {
+              if (!this.handedOffSessions.has(k) || this.mutatedManagedKeys.has(k)) continue;
+              if (!v || typeof v !== "object") continue;
+              const m = v as Partial<ManagedSessionMeta>;
+              this.managedMeta.set(k, {
+                managedAt: typeof m.managedAt === "number" ? m.managedAt : this.nowFn(),
+                promptPrefix: typeof m.promptPrefix === "string" ? m.promptPrefix : null,
+                lastUserMessageAt:
+                  typeof m.lastUserMessageAt === "string" ? m.lastUserMessageAt : null,
+              });
+            }
           }
         }
       } catch {
@@ -590,6 +692,13 @@ export class RemoteWorkerMonitor {
             !this.releasedSessions.has(key)
           ) {
             this.handedOffSessions.add(key);
+            if (!this.managedMeta.has(key)) {
+              this.managedMeta.set(key, {
+                managedAt: entry.startedAt || now,
+                promptPrefix: entry.dispatchedPromptPrefix ?? null,
+                lastUserMessageAt: null,
+              });
+            }
           }
         }
         this.capSet(this.handedOffSessions);
@@ -605,10 +714,16 @@ export class RemoteWorkerMonitor {
 
   private async writeManagedFile(): Promise<void> {
     await fs.mkdir(path.dirname(this.managedStoragePath), { recursive: true });
+    const metaObj: Record<string, ManagedSessionMeta> = {};
+    for (const key of this.handedOffSessions) {
+      const m = this.managedMeta.get(key);
+      if (m) metaObj[key] = m;
+    }
     const payload = JSON.stringify(
       {
         managed: [...this.handedOffSessions],
         released: [...this.releasedSessions],
+        meta: metaObj,
       },
       null,
       2,
@@ -739,7 +854,7 @@ export class RemoteWorkerMonitor {
     const key = `${worker.hostId}:${worker.agentId}`;
     const prev = this.tracked.get(key);
     const now = this.nowFn();
-    this.addManagedKey(key);
+    this.addManagedKey(key, { promptPrefix: worker.dispatchedPrompt });
     this.tracked.set(key, {
       hostId: worker.hostId,
       hostLabel: worker.hostLabel || prev?.hostLabel || worker.hostId,
@@ -794,14 +909,24 @@ export class RemoteWorkerMonitor {
       if (!w.hostId || !w.agentId || !w.botAgentId) continue;
       const key = `${w.hostId}:${w.agentId}`;
       if (this.tracked.has(key)) continue;
-      const adoptedSource = w.source ?? "dispatched";
+      let adoptedSource = w.source ?? "dispatched";
       if (adoptedSource === "external") {
-        // Untracked running session discovered ambiently -> user started a direct turn;
-        // immediately clear any stale handed-off badge instead of waiting for turn end.
-        this.markReleasedKey(key);
+        // If this session is ALREADY managed by Vesper and woke up WITHOUT a new direct
+        // user message (e.g. a subagent callback, background shell wakeup, or post-reload
+        // recovery while child subagents are still running), preserve Vesper ownership!
+        if (
+          this.handedOffSessions.has(key) &&
+          !this.isNewDirectUserTurn(key, { lastUserMessageAt: w.lastUserMessageAt })
+        ) {
+          adoptedSource = "dispatched";
+        } else {
+          // Genuine untracked user turn -> immediately clear any stale handed-off badge.
+          this.markReleasedKey(key);
+        }
       } else {
-        this.addManagedKey(key);
+        this.addManagedKey(key, { lastUserMessageAt: w.lastUserMessageAt });
       }
+      const savedMeta = adoptedSource === "dispatched" ? this.managedMeta.get(key) : undefined;
       this.tracked.set(key, {
         hostId: w.hostId,
         hostLabel: w.hostLabel || w.hostId,
@@ -820,6 +945,7 @@ export class RemoteWorkerMonitor {
         observedRunning: true,
         baselineUpdatedAt: null,
         baselineAssistantText: null,
+        dispatchedPromptPrefix: savedMeta?.promptPrefix ?? null,
         terminalCardSentForRound: null,
         pendingNeedsInputWakeKey: null,
       });
@@ -975,6 +1101,22 @@ export class RemoteWorkerMonitor {
           entry.source = "external";
           this.markReleasedKey(key);
           mutated = true;
+        } else if (entry.source !== "external" && this.handedOffSessions.has(key)) {
+          const observedUserAt =
+            typeof record.lastUserMessageAt === "string" ? record.lastUserMessageAt : null;
+          const prevMeta = this.managedMeta.get(key);
+          if (
+            observedUserAt &&
+            (!prevMeta || prevMeta.lastUserMessageAt !== observedUserAt)
+          ) {
+            this.managedMeta.set(key, {
+              managedAt: prevMeta?.managedAt ?? entry.startedAt,
+              promptPrefix:
+                prevMeta?.promptPrefix ?? entry.dispatchedPromptPrefix ?? latestUserPrefix ?? null,
+              lastUserMessageAt: observedUserAt,
+            });
+            mutated = true;
+          }
         }
         const latestAssistant = [...recentMessages]
           .reverse()
@@ -1286,6 +1428,7 @@ export class RemoteWorkerMonitor {
     this.inspectedAtByAgent.clear();
     this.activeLocalBotTurns.clear();
     this.handedOffSessions.clear();
+    this.managedMeta.clear();
     this.releasedSessions.clear();
     this.mutatedManagedKeys.clear();
     this.livePaseo = null;

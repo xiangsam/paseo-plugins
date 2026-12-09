@@ -488,6 +488,8 @@ export async function collectSingleHostState(
             provider: a.model ? `${a.provider}/${a.model}` : a.provider,
             status: effectiveStatus(a),
             updatedAt: a.updatedAt,
+            lastUserMessageAt:
+              (a as { lastUserMessageAt?: string | null }).lastUserMessageAt ?? null,
             isDispatched: Boolean(a.labels?.[BOT_DISPATCHED_BY_LABEL]),
             isStale: !isRunning && !a.requiresAttention && aAgeMs >= staleThresholdMs,
           };
@@ -507,6 +509,8 @@ export async function collectSingleHostState(
       provider: a.model ? `${a.provider}/${a.model}` : a.provider,
       status: effectiveStatus(a),
       updatedAt: a.updatedAt,
+      lastUserMessageAt:
+        (a as { lastUserMessageAt?: string | null }).lastUserMessageAt ?? null,
     }));
 
   const projects: HubProjectItem[] = (projectResult.projects ?? []).map((p) => ({
@@ -1267,6 +1271,8 @@ async function inspectDirectOnApi(
     backgroundWorkCount: refreshed.agent.backgroundWork?.count ?? 0,
     activeSubagentCount,
     updatedAt: refreshed.agent.updatedAt,
+    lastUserMessageAt:
+      (refreshed.agent as { lastUserMessageAt?: string | null }).lastUserMessageAt ?? null,
     recentMessages,
   };
 }
@@ -1638,6 +1644,7 @@ export async function discoverRunningRemoteWorkers(
     provider: string;
     status: DispatchCardStatus;
     source?: "dispatched" | "external";
+    lastUserMessageAt?: string | null;
   }>
 > {
   const [{ hosts }, commanderAgents] = await Promise.all([
@@ -1667,6 +1674,7 @@ export async function discoverRunningRemoteWorkers(
     provider: string;
     status: DispatchCardStatus;
     source?: "dispatched" | "external";
+    lastUserMessageAt?: string | null;
   }> = [];
 
   const seen = new Set<string>();
@@ -1693,6 +1701,7 @@ export async function discoverRunningRemoteWorkers(
         provider: w.provider,
         status: w.status,
         source: "external",
+        lastUserMessageAt: w.lastUserMessageAt ?? null,
       });
     }
     for (const ws of item.workspaces) {
@@ -1712,6 +1721,7 @@ export async function discoverRunningRemoteWorkers(
           provider: ag.provider,
           status: ag.status,
           source: "external",
+          lastUserMessageAt: ag.lastUserMessageAt ?? null,
         });
       }
     }
