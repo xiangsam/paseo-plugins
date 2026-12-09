@@ -2952,10 +2952,16 @@ export function BotChatView({
           {blocks.map((block, blockIdx) => {
             const src = block.sourceThread;
             const prevSrc = blockIdx > 0 ? blocks[blockIdx - 1]?.sourceThread : undefined;
+            const isProjectOrigin = Boolean(isUnifiedInbox && src && src.threadKind !== "general");
+            // Show the clickable "# project" pill on EVERY user bubble and EVERY assistant
+            // reply from a project/custom thread so consecutive turns in the same project
+            // never lose their thread badge when scrolled, while avoiding duplicate pills on
+            // adjacent activity/dispatch rows inside the same turn.
             const showOriginPill =
-              isUnifiedInbox &&
-              Boolean(src && src.threadKind !== "general") &&
-              prevSrc?.agentId !== src?.agentId;
+              isProjectOrigin &&
+              (block.kind === "user" ||
+                block.kind === "assistant" ||
+                (block.kind === "dispatch" && prevSrc?.agentId !== src?.agentId));
             const originLabel = src?.projectName || src?.title || "";
 
             const originHeader =
@@ -2967,10 +2973,12 @@ export function BotChatView({
                     flexDirection: "row",
                     alignItems: "center",
                     gap: 4,
-                    paddingHorizontal: 7,
+                    paddingHorizontal: 7.5,
                     paddingVertical: 2,
-                    marginBottom: 4,
-                    borderRadius: 6,
+                    marginBottom: 5,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: pressed ? theme.colors.accent : theme.colors.border,
                     backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
                   })}
                 >
@@ -2981,7 +2989,7 @@ export function BotChatView({
                   />
                   <Text
                     style={{
-                      color: theme.colors.foregroundMuted,
+                      color: theme.colors.accent,
                       fontSize: 11,
                       fontWeight: "500",
                     }}
