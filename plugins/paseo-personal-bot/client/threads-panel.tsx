@@ -95,10 +95,12 @@ export function computeThreadMetrics(
 
   for (const w of workers) {
     const pk = normalizeProjectThreadKey(w.projectName);
-    const targetId =
-      (w.botAgentId && byId.has(w.botAgentId) ? w.botAgentId : null) ??
-      (pk ? idByProjectKey.get(pk) ?? null : null) ??
-      generalId;
+    const projectThreadId = pk ? idByProjectKey.get(pk) ?? null : null;
+    const explicitNonGeneralId =
+      w.botAgentId && w.botAgentId !== generalId && byId.has(w.botAgentId)
+        ? w.botAgentId
+        : null;
+    const targetId = projectThreadId ?? explicitNonGeneralId ?? generalId;
     if (!targetId) continue;
     const m = byId.get(targetId);
     if (!m) continue;

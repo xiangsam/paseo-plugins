@@ -396,18 +396,18 @@ export function PersonalBotHubScreen({
   }, [activeBotAgentId, threadMetricsMap]);
 
   // Show only workers belonging to the active project thread when inside a project thread;
-  // in General (or custom) thread, show all active workers across projects.
+  // in Inbox (or custom) thread, show all active workers across projects.
   const scopedDispatchedWorkers = useMemo(() => {
     const all = data?.dispatchedWorkers ?? [];
     if (!activeThread || activeThread.threadKind !== "project" || !activeThread.projectKey) {
       return all;
     }
     const key = activeThread.projectKey;
-    return all.filter(
-      (w) =>
-        w.botAgentId === activeThread.agentId ||
-        normalizeProjectThreadKey(w.projectName) === key,
-    );
+    return all.filter((w) => {
+      const wKey = normalizeProjectThreadKey(w.projectName);
+      if (wKey) return wKey === key;
+      return w.botAgentId === activeThread.agentId;
+    });
   }, [activeThread, data?.dispatchedWorkers]);
 
   // Refresh hub state whenever the commander transitions running -> idle (e.g. after dispatching
