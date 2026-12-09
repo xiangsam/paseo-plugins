@@ -18,6 +18,9 @@ describe("Worker Routing Profiles", () => {
       name: "轻量排查",
       provider: "claude/sonnet-4-6",
       thinkingOptionId: "low",
+      hostOverrides: {
+        srv_dev: { provider: "pi/deepseek/deepseek-flash", thinkingOptionId: "low" },
+      },
       riskLevels: ["low"],
       useWhen: "只读检查与日志排查",
       enabled: true,
@@ -28,6 +31,9 @@ describe("Worker Routing Profiles", () => {
       name: "主力开发",
       provider: "claude/opus-4-6",
       thinkingOptionId: "medium",
+      hostOverrides: {
+        srv_mac: { provider: "antigravity/gemini-4", thinkingOptionId: "high" },
+      },
       riskLevels: ["medium"],
       useWhen: "常规功能开发与修 Bug",
       enabled: true,
@@ -38,6 +44,7 @@ describe("Worker Routing Profiles", () => {
       name: "深度攻坚",
       provider: "codex/gpt-5.4",
       thinkingOptionId: "high",
+      hostOverrides: {},
       riskLevels: ["high"],
       useWhen: "复杂架构设计与代码评审",
       enabled: true,
@@ -48,6 +55,7 @@ describe("Worker Routing Profiles", () => {
       name: "独立评审",
       provider: "codex/gpt-5.4",
       thinkingOptionId: "xhigh",
+      hostOverrides: {},
       riskLevels: [],
       useWhen: "PR 安全审查与算法推演",
       enabled: true,
@@ -121,10 +129,40 @@ describe("Worker Routing Profiles", () => {
     const emptyLines = formatWorkerProfilesPromptSection(DEFAULT_WORKER_PROFILES);
     assert.deepEqual(emptyLines, []);
 
-    const lines = formatWorkerProfilesPromptSection(configuredProfiles);
+    const lines = formatWorkerProfilesPromptSection(configuredProfiles, {
+      srv_mac: "SAMTIHUANG-MC1",
+      srv_dev: "VM-8-247-tencentos",
+    });
     const joined = lines.join("\n");
-    assert.match(joined, /`quick` \(轻量排查\): `claude\/sonnet-4-6` · thinking: low/);
-    assert.match(joined, /`deep` \(深度攻坚\): `codex\/gpt-5\.4` · thinking: high/);
-    assert.match(joined, /`custom-review` \(独立评审\): `codex\/gpt-5\.4` · thinking: xhigh/);
+    assert.match(joined, /`quick` \(轻量排查\): default=`claude\/sonnet-4-6` \(low\), VM-8-247-tencentos=`pi\/deepseek\/deepseek-flash` \(low\)/);
+    assert.match(joined, /`standard` \(主力开发\): default=`claude\/opus-4-6` \(medium\), SAMTIHUANG-MC1=`antigravity\/gemini-4` \(high\)/);
+    assert.match(joined, /`custom-review` \(独立评审\): default=`codex\/gpt-5\.4` \(xhigh\)/);
+  });
+
+  it("isolates per-host profile overrides without clobbering other hosts and falls back to global default", () => {
+    const settings = {
+      ...DEFAULT_PERSONAL_BOT_SETTINGS,
+      workerProfiles: configuredProfiles,
+      workerProvider: "",
+      provider: "",
+    };
+
+    // On srv_dev, 'quick' uses dev's override; on srv_mac (no override), 'quick' falls back to global default
+    const devQuick = resolveWorkerProfileRouting({ settings, hostId: "srv_dev", profileId: "quick" });
+    assert.equal(devQuick.provider, "pi/deepseek/deepseek-flash");
+    assert.equal(devQuick.thinkingOptionId, "low");
+
+    const macQuick = resolveWorkerProfileRouting({ settings, hostId: "srv_mac", profileId: "quick" });
+    assert.equal(macQuick.provider, "claude/sonnet-4-6");
+    assert.equal(macQuick.thinkingOptionId, "low");
+
+    // On srv_mac, 'standard' uses Mac's override; on srv_dev, it uses global default
+    const macStd = resolveWorkerProfileRouting({ settings, hostId: "srv_mac", riskLevel: "medium" });
+    assert.equal(macStd.provider, "antigravity/gemini-4");
+    assert.equal(macStd.thinkingOptionId, "high");
+
+    const devStd = resolveWorkerProfileRouting({ settings, hostId: "srv_dev", riskLevel: "medium" });
+    assert.equal(devStd.provider, "claude/opus-4-6");
+    assert.equal(devStd.thinkingOptionId, "medium");
   });
 });

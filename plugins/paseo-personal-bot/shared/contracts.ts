@@ -25,11 +25,18 @@ export type WorkspaceIsolationMode = z.infer<typeof WorkspaceIsolationModeSchema
 export const WorktreeActionSchema = z.enum(["branch-off", "checkout"]);
 export type WorktreeAction = z.infer<typeof WorktreeActionSchema>;
 
+export const WorkerProfileHostOverrideSchema = z.object({
+  provider: z.string().default(""),
+  thinkingOptionId: z.string().default(""),
+});
+export type WorkerProfileHostOverride = z.infer<typeof WorkerProfileHostOverrideSchema>;
+
 export const WorkerProfileSchema = z.object({
   id: z.string().min(1),
   name: z.string().min(1),
   provider: z.string().default(""),
   thinkingOptionId: z.string().default(""),
+  hostOverrides: z.record(z.string(), WorkerProfileHostOverrideSchema).default({}),
   riskLevels: z.array(TaskRiskLevelSchema).default([]),
   useWhen: z.string().default(""),
   enabled: z.boolean().default(true),
@@ -43,6 +50,7 @@ export const DEFAULT_WORKER_PROFILES: WorkerProfile[] = [
     name: "轻量排查",
     provider: "",
     thinkingOptionId: "",
+    hostOverrides: {},
     riskLevels: ["low"],
     useWhen: "只读检查、日志排查、简单查询、清理或轻量脚本",
     enabled: true,
@@ -53,6 +61,7 @@ export const DEFAULT_WORKER_PROFILES: WorkerProfile[] = [
     name: "主力开发",
     provider: "",
     thinkingOptionId: "",
+    hostOverrides: {},
     riskLevels: ["medium"],
     useWhen: "常规功能开发、修 Bug、单测与文档改动",
     enabled: true,
@@ -63,6 +72,7 @@ export const DEFAULT_WORKER_PROFILES: WorkerProfile[] = [
     name: "深度攻坚",
     provider: "",
     thinkingOptionId: "",
+    hostOverrides: {},
     riskLevels: ["high"],
     useWhen: "复杂架构设计、疑难排障、高风险重构或深度代码评审",
     enabled: true,

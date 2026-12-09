@@ -13,37 +13,83 @@ export interface ResolvedWorkerRouting {
 
 /**
  * Normalizes a settings profile list so legacy/empty arrays cleanly fall back
- * to the 3 built-in slots while preserving any user edits and custom profiles.
+ * to the 3 built-in slots while preserving any user edits, per-host overrides, and custom profiles.
  */
 export function getEffectiveWorkerProfiles(
   profiles: readonly WorkerProfile[] | undefined,
 ): WorkerProfile[] {
   if (!profiles || profiles.length === 0) {
-    return DEFAULT_WORKER_PROFILES.map((p) => ({ ...p, riskLevels: [...p.riskLevels] }));
+    return DEFAULT_WORKER_PROFILES.map((p) => ({
+      ...p,
+      riskLevels: [...p.riskLevels],
+      hostOverrides: {},
+    }));
   }
   return profiles.map((p) => ({
     ...p,
     riskLevels: Array.isArray(p.riskLevels) ? [...p.riskLevels] : [],
+    hostOverrides: p.hostOverrides && typeof p.hostOverrides === "object"
+      ? { ...p.hostOverrides }
+      : {},
   }));
 }
 
 /**
- * Deterministic routing resolver for new Worker dispatches:
- * 1. Explicit `profileId` matching an enabled configured profile (with non-empty provider)
+ * Resolves the effective Harness/Model + Thinking binding of a profile on a specific host:
+ * 1. Explicit per-host override (`profile.hostOverrides[hostId]`) when its provider is set
+ * 2. Global default (`profile.provider` / `profile.thinkingOptionId`)
+ */
+export function resolveProfileBindingForHost(
+  profile: WorkerProfile,
+  hostId?: string,
+): { provider: string; thinkingOptionId?: string; isHostOverride: boolean } {
+  const key = hostId?.trim() ?? "";
+  if (key && profile.hostOverrides?.[key]?.provider?.trim()) {
+    const ov = profile.hostOverrides[key]!;
+    return {
+      provider: ov.provider.trim(),
+      thinkingOptionId: ov.thinkingOptionId?.trim() || undefined,
+      isHostOverride: true,
+    };
+  }
+  return {
+    provider: profile.provider.trim(),
+    thinkingOptionId: profile.thinkingOptionId.trim() || undefined,
+    isHostOverride: false,
+  };
+}
+
+export function isProfileConfiguredAnywhere(profile: WorkerProfile): boolean {
+  if (profile.provider.trim().length > 0) return true;
+  if (!profile.hostOverrides) return false;
+  return Object.values(profile.hostOverrides).some((ov) => ov?.provider?.trim().length > 0);
+}
+
+/**
+ * Deterministic host-aware routing resolver for new Worker dispatches:
+ * 1. Explicit `profileId` matching an enabled profile configured for `hostId` (or globally)
  * 2. Explicit `providerOverride` (e.g. user explicitly asked for a specific harness/model)
- * 3. Enabled configured profile matching `riskLevel` ("low" | "medium" | "high")
+ * 3. Enabled profile configured for `hostId` (or globally) matching `riskLevel`
  * 4. Enabled configured fallback profile (preferring "standard", then first configured)
  * 5. Legacy `settings.workerProvider` -> `settings.provider`
  */
 export function resolveWorkerProfileRouting(input: {
   settings: Pick<PersonalBotSettings, "workerProfiles" | "workerProvider" | "provider">;
+  hostId?: string;
   profileId?: string;
   riskLevel?: TaskRiskLevel;
   providerOverride?: string;
   thinkingOptionIdOverride?: string;
 }): ResolvedWorkerRouting {
   const profiles = getEffectiveWorkerProfiles(input.settings.workerProfiles);
-  const configured = profiles.filter((p) => p.enabled !== false && p.provider.trim().length > 0);
+  const configuredForHost = profiles
+    .filter((p) => p.enabled !== false)
+    .map((profile) => ({
+      profile,
+      binding: resolveProfileBindingForHost(profile, input.hostId),
+    }))
+    .filter((entry) => entry.binding.provider.length > 0);
+
   const explicitProfileId = input.profileId?.trim().toLowerCase() ?? "";
   const explicitProvider = input.providerOverride?.trim() ?? "";
   const explicitThinking = input.thinkingOptionIdOverride?.trim() ?? "";
@@ -51,51 +97,53 @@ export function resolveWorkerProfileRouting(input: {
 
   // 1. Explicit profileId selected by Vesper
   if (explicitProfileId) {
-    const byId = configured.find(
-      (p) =>
-        p.id.toLowerCase() === explicitProfileId ||
-        p.name.trim().toLowerCase() === explicitProfileId,
+    const hit = configuredForHost.find(
+      (e) =>
+        e.profile.id.toLowerCase() === explicitProfileId ||
+        e.profile.name.trim().toLowerCase() === explicitProfileId,
     );
-    if (byId) {
+    if (hit) {
       return {
-        provider: explicitProvider || byId.provider.trim(),
-        thinkingOptionId: explicitThinking || byId.thinkingOptionId.trim() || undefined,
-        matchedProfile: byId,
+        provider: explicitProvider || hit.binding.provider,
+        thinkingOptionId: explicitThinking || hit.binding.thinkingOptionId,
+        matchedProfile: hit.profile,
       };
     }
   }
 
   // 2. Explicit providerOverride (e.g. user explicitly said "用 Codex gpt-5.4 high 跑")
   if (explicitProvider) {
-    const matchingProfile = configured.find(
-      (p) => p.provider.trim().toLowerCase() === explicitProvider.toLowerCase(),
+    const matching = configuredForHost.find(
+      (e) => e.binding.provider.toLowerCase() === explicitProvider.toLowerCase(),
     );
     return {
       provider: explicitProvider,
-      thinkingOptionId:
-        explicitThinking || matchingProfile?.thinkingOptionId.trim() || undefined,
-      matchedProfile: matchingProfile,
+      thinkingOptionId: explicitThinking || matching?.binding.thinkingOptionId,
+      matchedProfile: matching?.profile,
     };
   }
 
-  // 3. Best enabled configured profile matching task riskLevel
-  const byRisk = configured.find((p) => p.riskLevels.includes(risk));
+  // 3. Best enabled profile matching task riskLevel (preferring host-specific override if multiple match)
+  const riskMatches = configuredForHost.filter((e) => e.profile.riskLevels.includes(risk));
+  const byRisk = riskMatches.find((e) => e.binding.isHostOverride) ?? riskMatches[0];
   if (byRisk) {
     return {
-      provider: byRisk.provider.trim(),
-      thinkingOptionId: explicitThinking || byRisk.thinkingOptionId.trim() || undefined,
-      matchedProfile: byRisk,
+      provider: byRisk.binding.provider,
+      thinkingOptionId: explicitThinking || byRisk.binding.thinkingOptionId,
+      matchedProfile: byRisk.profile,
     };
   }
 
-  // 4. General fallback among configured profiles (prefer "standard" -> first configured)
-  const fallbackProfile =
-    configured.find((p) => p.id === "standard") ?? configured[0];
-  if (fallbackProfile) {
+  // 4. General fallback among configured profiles (prefer "standard" -> host-specific -> first configured)
+  const fallback =
+    configuredForHost.find((e) => e.profile.id === "standard") ??
+    configuredForHost.find((e) => e.binding.isHostOverride) ??
+    configuredForHost[0];
+  if (fallback) {
     return {
-      provider: fallbackProfile.provider.trim(),
-      thinkingOptionId: explicitThinking || fallbackProfile.thinkingOptionId.trim() || undefined,
-      matchedProfile: fallbackProfile,
+      provider: fallback.binding.provider,
+      thinkingOptionId: explicitThinking || fallback.binding.thinkingOptionId,
+      matchedProfile: fallback.profile,
     };
   }
 
@@ -107,33 +155,42 @@ export function resolveWorkerProfileRouting(input: {
 }
 
 /**
- * Formats configured Worker Routing Profiles into concise system prompt instructions
- * so Vesper autonomously chooses the right Harness + Model + Thinking combination
- * for every task without blocking the user with confirmation dialogs.
+ * Formats configured Worker Routing Profiles (including per-host overrides) into concise
+ * system prompt instructions so Vesper picks `profileId` autonomously per task and lets
+ * the host-aware router apply each host's exact Harness + Model + Thinking combination.
  */
 export function formatWorkerProfilesPromptSection(
   profiles: readonly WorkerProfile[] | undefined,
+  hostLabelsById?: Readonly<Record<string, string>>,
 ): string[] {
   const configured = getEffectiveWorkerProfiles(profiles).filter(
-    (p) => p.enabled !== false && p.provider.trim().length > 0,
+    (p) => p.enabled !== false && isProfileConfiguredAnywhere(p),
   );
   if (configured.length === 0) return [];
 
   const lines: string[] = [
-    "   - User's Preferred Worker Profiles (autonomous routing — pick the best-fit `profileId` when calling `personal_bot_dispatch`, NEVER pause to ask which model unless the user explicitly asked to choose):",
+    "   - User's Preferred Worker Profiles (host-aware autonomous routing — pass `profileId` when calling `personal_bot_dispatch`, NEVER pause to ask which model unless the user explicitly asked to choose):",
   ];
   for (const p of configured) {
+    const bindingParts: string[] = [];
+    if (p.provider.trim()) {
+      const th = p.thinkingOptionId.trim() ? ` (${p.thinkingOptionId.trim()})` : "";
+      bindingParts.push(`default=\`${p.provider.trim()}\`${th}`);
+    }
+    for (const [hostId, ov] of Object.entries(p.hostOverrides ?? {})) {
+      if (!ov?.provider?.trim()) continue;
+      const hostName = hostLabelsById?.[hostId] || hostId;
+      const th = ov.thinkingOptionId?.trim() ? ` (${ov.thinkingOptionId.trim()})` : "";
+      bindingParts.push(`${hostName}=\`${ov.provider.trim()}\`${th}`);
+    }
     const tiers = p.riskLevels.length > 0 ? ` · risk: ${p.riskLevels.join("/")}` : "";
-    const thinking = p.thinkingOptionId.trim()
-      ? ` · thinking: ${p.thinkingOptionId.trim()}`
-      : "";
     const useWhen = p.useWhen.trim() ? ` — ${p.useWhen.trim()}` : "";
     lines.push(
-      `     * \`${p.id}\` (${p.name}): \`${p.provider.trim()}\`${thinking}${tiers}${useWhen}`,
+      `     * \`${p.id}\` (${p.name}): ${bindingParts.join(", ")}${tiers}${useWhen}`,
     );
   }
   lines.push(
-    "     * Unless the user explicitly names a different model/harness in their prompt, ALWAYS pass `profileId` matching the task's difficulty/specialty instead of guessing a random provider.",
+    "     * Each host automatically uses its own configured model binding for the chosen `profileId` (falling back to `default` if unset for that host). Unless the user explicitly names a different model/harness, ALWAYS pass `profileId` instead of guessing a random provider.",
   );
   return lines;
 }

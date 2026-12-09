@@ -62,6 +62,7 @@ type ModelPickerTarget =
 
 function WorkerProfileRow({
   profile,
+  scopeHostId,
   theme,
   hostId,
   compact,
@@ -77,6 +78,7 @@ function WorkerProfileRow({
   t,
 }: {
   profile: WorkerProfile;
+  scopeHostId: string;
   theme: PluginTheme;
   hostId: string;
   compact: boolean;
@@ -102,19 +104,38 @@ function WorkerProfileRow({
     setUseWhenDraft(profile.useWhen);
   }, [profile.useWhen]);
 
-  const parsed = splitSpec(profile.provider);
-  const displayModel = profile.provider
-    ? labelBySpec.get(profile.provider) ||
+  const effectiveSpec =
+    scopeHostId === "global"
+      ? profile.provider
+      : profile.hostOverrides?.[scopeHostId]?.provider || "";
+  const effectiveThinkingId =
+    scopeHostId === "global"
+      ? profile.thinkingOptionId
+      : effectiveSpec
+        ? profile.hostOverrides?.[scopeHostId]?.thinkingOptionId || ""
+        : "";
+  const inheritedGlobalSpec =
+    scopeHostId !== "global" && !effectiveSpec && profile.provider ? profile.provider : "";
+  const shownSpec = effectiveSpec || inheritedGlobalSpec;
+
+  const parsed = splitSpec(shownSpec);
+  const resolvedName = shownSpec
+    ? labelBySpec.get(shownSpec) ||
       formatShortModelLabel(parsed.provider, parsed.modelId || null)
-    : t("workerProfileModelUnset");
+    : "";
+  const displayModel = effectiveSpec
+    ? resolvedName
+    : inheritedGlobalSpec
+      ? `${t("workerProfileInheritGlobalPrefix")} · ${resolvedName}`
+      : t("workerProfileModelUnset");
 
   const thinkingOptions: ThinkingChoice[] = matchedChoice?.thinkingOptions?.length
     ? matchedChoice.thinkingOptions
     : FALLBACK_THINKING_OPTIONS;
 
-  const thinkingLabel = profile.thinkingOptionId
-    ? thinkingOptions.find((o) => o.id === profile.thinkingOptionId)?.label ||
-      profile.thinkingOptionId
+  const thinkingLabel = effectiveThinkingId
+    ? thinkingOptions.find((o) => o.id === effectiveThinkingId)?.label ||
+      effectiveThinkingId
     : t("workerProfileThinkingDefault");
 
   const riskItems: Array<{ value: TaskRiskLevel; label: string }> = [
@@ -244,7 +265,7 @@ function WorkerProfileRow({
             <Text
               numberOfLines={1}
               style={{
-                color: profile.provider ? theme.colors.foreground : theme.colors.foregroundMuted,
+                color: effectiveSpec ? theme.colors.foreground : theme.colors.foregroundMuted,
                 fontSize: 12.5,
                 flexShrink: 1,
               }}
@@ -254,7 +275,7 @@ function WorkerProfileRow({
             <Icon name="ChevronDown" size={12} color={theme.colors.foregroundMuted} />
           </Pressable>
 
-          {profile.provider ? (
+          {effectiveSpec ? (
             <Pressable
               disabled={disabled}
               onPress={() => {
@@ -277,7 +298,7 @@ function WorkerProfileRow({
               <Text
                 numberOfLines={1}
                 style={{
-                  color: profile.thinkingOptionId
+                  color: effectiveThinkingId
                     ? theme.colors.foreground
                     : theme.colors.foregroundMuted,
                   fontSize: 12,
@@ -490,10 +511,17 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
     () => allHosts.filter((h) => h.status === "online"),
     [allHosts],
   );
-  const [catalogHostId, setCatalogHostId] = useState<string>(host.id);
-  const activeCatalogHostId =
-    onlineHosts.some((h) => h.serverId === catalogHostId) ? catalogHostId : host.id;
-  const hostModels = useHostModels(activeCatalogHostId);
+  const [profileScopeHostId, setProfileScopeHostId] = useState<string>(host.id);
+  const activeScopeHostId =
+    profileScopeHostId === "global"
+      ? "global"
+      : onlineHosts.some((h) => h.serverId === profileScopeHostId)
+        ? profileScopeHostId
+        : host.id;
+
+  const commanderModels = useHostModels(host.id);
+  const profileCatalogHostId = activeScopeHostId === "global" ? host.id : activeScopeHostId;
+  const profileModels = useHostModels(profileCatalogHostId);
 
   const [modelPickerTarget, setModelPickerTarget] = useState<ModelPickerTarget>({ kind: "none" });
   const [thinkingPickerProfileId, setThinkingPickerProfileId] = useState<string | null>(null);
@@ -507,21 +535,29 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
     [state],
   );
 
-  const labelBySpec = useMemo(() => {
+  const commanderLabelBySpec = useMemo(() => {
     const map = new Map<string, string>();
-    for (const c of hostModels.choices) {
+    for (const c of commanderModels.choices) {
       map.set(c.fullSpec, c.label);
     }
     return map;
-  }, [hostModels.choices]);
+  }, [commanderModels.choices]);
 
-  const choiceBySpec = useMemo(() => {
+  const profileLabelBySpec = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of profileModels.choices) {
+      map.set(c.fullSpec, c.label);
+    }
+    return map;
+  }, [profileModels.choices]);
+
+  const profileChoiceBySpec = useMemo(() => {
     const map = new Map<string, ModelChoice>();
-    for (const c of hostModels.choices) {
+    for (const c of profileModels.choices) {
       map.set(c.fullSpec, c);
     }
     return map;
-  }, [hostModels.choices]);
+  }, [profileModels.choices]);
 
   if (state.status === "loading") {
     return (
@@ -550,6 +586,45 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
     update({ workerProfiles: next });
   };
 
+  const updateProfileBinding = (
+    profileId: string,
+    binding: { provider: string; thinkingOptionId: string },
+  ) => {
+    const target = profiles.find((p) => p.id === profileId);
+    if (!target) return;
+    if (activeScopeHostId === "global") {
+      updateProfile(profileId, {
+        provider: binding.provider,
+        thinkingOptionId: binding.thinkingOptionId,
+      });
+      return;
+    }
+    const nextOverrides = { ...(target.hostOverrides ?? {}) };
+    if (!binding.provider.trim()) {
+      delete nextOverrides[activeScopeHostId];
+    } else {
+      nextOverrides[activeScopeHostId] = {
+        provider: binding.provider,
+        thinkingOptionId: binding.thinkingOptionId,
+      };
+    }
+    updateProfile(profileId, { hostOverrides: nextOverrides });
+  };
+
+  const getProfileBinding = (profile: WorkerProfile): { provider: string; thinkingOptionId: string } => {
+    if (activeScopeHostId === "global") {
+      return {
+        provider: profile.provider,
+        thinkingOptionId: profile.thinkingOptionId,
+      };
+    }
+    const ov = profile.hostOverrides?.[activeScopeHostId];
+    return {
+      provider: ov?.provider ?? "",
+      thinkingOptionId: ov?.thinkingOptionId ?? "",
+    };
+  };
+
   const deleteProfile = (profileId: string) => {
     if (editingProfileId === profileId) setEditingProfileId(null);
     const next = profiles.filter((p) => p.id !== profileId);
@@ -565,6 +640,7 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
         name: t("workerProfileNewDefaultName"),
         provider: "",
         thinkingOptionId: "",
+        hostOverrides: {},
         riskLevels: [],
         useWhen: "",
         enabled: true,
@@ -579,7 +655,8 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
     const spec = values.provider;
     const parsed = splitSpec(spec);
     const displayLabel = spec
-      ? labelBySpec.get(spec) || formatShortModelLabel(parsed.provider, parsed.modelId || null)
+      ? commanderLabelBySpec.get(spec) ||
+        formatShortModelLabel(parsed.provider, parsed.modelId || null)
       : t("modelAutoFollowRecent");
     return (
       <Pressable
@@ -604,7 +681,7 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
         {parsed.provider && ProviderIcon ? (
           <ProviderIcon
             provider={parsed.provider}
-            hostId={activeCatalogHostId}
+            hostId={host.id}
             size={13.5}
             color={theme.colors.foreground}
           />
@@ -649,7 +726,11 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
 
   const activeThinkingChoices: ThinkingChoice[] = useMemo(() => {
     if (!activeThinkingProfile) return [];
-    const matched = choiceBySpec.get(activeThinkingProfile.provider);
+    const activeBinding =
+      activeScopeHostId === "global"
+        ? activeThinkingProfile.provider
+        : activeThinkingProfile.hostOverrides?.[activeScopeHostId]?.provider ?? "";
+    const matched = profileChoiceBySpec.get(activeBinding);
     const base =
       matched?.thinkingOptions && matched.thinkingOptions.length > 0
         ? matched.thinkingOptions
@@ -658,24 +739,43 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
       { id: "", label: t("workerProfileThinkingDefault") },
       ...base,
     ];
-  }, [activeThinkingProfile, choiceBySpec, t]);
+  }, [activeScopeHostId, activeThinkingProfile, profileChoiceBySpec, t]);
+
+  const activeScopeHostLabel =
+    activeScopeHostId === "global"
+      ? t("workerProfileGlobalScope")
+      : onlineHosts.find((h) => h.serverId === activeScopeHostId)?.label ?? host.label;
 
   const modalTitle =
     modelPickerTarget.kind === "commander"
       ? t("settingProviderLabel")
       : activeModelProfile
-        ? `${activeModelProfile.name} · ${t("settingWorkerProviderLabel")}`
+        ? `${activeModelProfile.name} · ${activeScopeHostLabel}`
         : t("settingWorkerProviderLabel");
 
   const currentPickerSpec =
     modelPickerTarget.kind === "commander"
       ? values.provider
-      : activeModelProfile?.provider ?? "";
+      : activeModelProfile
+        ? getProfileBinding(activeModelProfile).provider
+        : "";
+
+  const activePickerModels =
+    modelPickerTarget.kind === "commander" ? commanderModels : profileModels;
+  const activePickerHostId =
+    modelPickerTarget.kind === "commander" ? host.id : profileCatalogHostId;
 
   const clearPickerLabel =
     modelPickerTarget.kind === "commander"
       ? t("modelAutoFollowRecent")
       : t("workerProfileClearModel");
+
+  const countConfiguredForScope = (scopeId: string): number =>
+    profiles.filter((p) =>
+      scopeId === "global"
+        ? p.provider.trim().length > 0
+        : Boolean(p.hostOverrides?.[scopeId]?.provider?.trim()),
+    ).length;
 
   return (
     <View style={{ gap: 16 }}>
@@ -707,40 +807,116 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
         </SettingsCard>
       </SettingsSection>
 
-      {/* 2. Worker Dispatch & Routing Profiles (single source of truth for worker models + permissions) */}
+      {/* 2. Worker Dispatch & Routing Profiles (independent per-host configs + global fallback) */}
       <SettingsSection title={t("settingsSectionWorkerProfiles")}>
         <SettingsCard>
-          {profiles.map((profile, idx) => (
+          {onlineHosts.length > 1 ? (
             <View
-              key={profile.id}
-              style={
-                idx > 0
-                  ? { borderTopWidth: 1, borderTopColor: theme.colors.border }
-                  : undefined
-              }
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: 8,
+                paddingHorizontal: 16,
+                paddingVertical: 10,
+                borderBottomWidth: 1,
+                borderBottomColor: theme.colors.border,
+                flexWrap: "wrap",
+              }}
             >
-              <WorkerProfileRow
-                profile={profile}
-                theme={theme}
-                hostId={activeCatalogHostId}
-                compact={layout.compact}
-                disabled={state.saving}
-                editing={editingProfileId === profile.id}
-                matchedChoice={choiceBySpec.get(profile.provider) ?? null}
-                labelBySpec={labelBySpec}
-                onToggleEdit={() =>
-                  setEditingProfileId((prev) => (prev === profile.id ? null : profile.id))
-                }
-                onPickModel={() =>
-                  setModelPickerTarget({ kind: "profile", profileId: profile.id })
-                }
-                onPickThinking={() => setThinkingPickerProfileId(profile.id)}
-                onPatch={(patch) => updateProfile(profile.id, patch)}
-                onDelete={() => deleteProfile(profile.id)}
-                t={t}
-              />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                {t("workerProfileHostCatalogLabel")}
+              </Text>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                {[
+                  ...onlineHosts.map((h) => ({ id: h.serverId, label: h.label })),
+                  { id: "global", label: t("workerProfileGlobalScope") },
+                ].map((tab) => {
+                  const active = tab.id === activeScopeHostId;
+                  const count = countConfiguredForScope(tab.id);
+                  return (
+                    <Pressable
+                      key={tab.id}
+                      onPress={() => setProfileScopeHostId(tab.id)}
+                      style={({ pressed }) => ({
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 5,
+                        paddingHorizontal: 9,
+                        paddingVertical: 4.5,
+                        borderRadius: 8,
+                        borderWidth: 1,
+                        borderColor: active ? theme.colors.accent : theme.colors.border,
+                        backgroundColor: active
+                          ? theme.colors.surface2
+                          : pressed
+                            ? theme.colors.surface2
+                            : "transparent",
+                      })}
+                    >
+                      <Text
+                        style={{
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          fontSize: 12,
+                          fontWeight: active ? "600" : "500",
+                        }}
+                      >
+                        {tab.label}
+                      </Text>
+                      {count > 0 ? (
+                        <Text
+                          style={{
+                            color: active ? theme.colors.accent : theme.colors.foregroundMuted,
+                            fontSize: 10.5,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {count}
+                        </Text>
+                      ) : null}
+                    </Pressable>
+                  );
+                })}
+              </View>
             </View>
-          ))}
+          ) : null}
+
+          {profiles.map((profile, idx) => {
+            const binding = getProfileBinding(profile);
+            const shownSpec = binding.provider || (activeScopeHostId !== "global" ? profile.provider : "");
+            return (
+              <View
+                key={profile.id}
+                style={
+                  idx > 0
+                    ? { borderTopWidth: 1, borderTopColor: theme.colors.border }
+                    : undefined
+                }
+              >
+                <WorkerProfileRow
+                  profile={profile}
+                  scopeHostId={activeScopeHostId}
+                  theme={theme}
+                  hostId={profileCatalogHostId}
+                  compact={layout.compact}
+                  disabled={state.saving}
+                  editing={editingProfileId === profile.id}
+                  matchedChoice={profileChoiceBySpec.get(shownSpec) ?? null}
+                  labelBySpec={profileLabelBySpec}
+                  onToggleEdit={() =>
+                    setEditingProfileId((prev) => (prev === profile.id ? null : profile.id))
+                  }
+                  onPickModel={() =>
+                    setModelPickerTarget({ kind: "profile", profileId: profile.id })
+                  }
+                  onPickThinking={() => setThinkingPickerProfileId(profile.id)}
+                  onPatch={(patch) => updateProfile(profile.id, patch)}
+                  onDelete={() => deleteProfile(profile.id)}
+                  t={t}
+                />
+              </View>
+            );
+          })}
 
           <View
             style={{
@@ -848,7 +1024,7 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
         </SettingsCard>
       </SettingsSection>
 
-      {/* Model Picker Modal (multi-host catalog selector) */}
+      {/* Model Picker Modal scoped strictly to the active host tab */}
       <Modal
         title={modalTitle}
         icon={<Icon name="Sparkles" size={16} color={theme.colors.accent} />}
@@ -862,61 +1038,12 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
           style={{ flex: 1, padding: 0 }}
           contentContainerStyle={{ flex: 1, padding: 0, gap: 0 }}
         >
-          {onlineHosts.length > 1 ? (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 6,
-                paddingHorizontal: 14,
-                paddingVertical: 8,
-                borderBottomWidth: 1,
-                borderBottomColor: theme.colors.border,
-                flexWrap: "wrap",
-              }}
-            >
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
-                {t("workerProfileHostCatalogLabel")}:
-              </Text>
-              {onlineHosts.map((h) => {
-                const active = h.serverId === activeCatalogHostId;
-                return (
-                  <Pressable
-                    key={h.serverId}
-                    onPress={() => setCatalogHostId(h.serverId)}
-                    style={({ pressed }) => ({
-                      paddingHorizontal: 8,
-                      paddingVertical: 3.5,
-                      borderRadius: 7,
-                      borderWidth: 1,
-                      borderColor: active ? theme.colors.accent : theme.colors.border,
-                      backgroundColor: active
-                        ? theme.colors.surface2
-                        : pressed
-                          ? theme.colors.surface2
-                          : "transparent",
-                    })}
-                  >
-                    <Text
-                      style={{
-                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                        fontSize: 11.5,
-                        fontWeight: active ? "600" : "500",
-                      }}
-                    >
-                      {h.label}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          ) : null}
           <ModelPickerPanel
             theme={theme}
-            hostId={activeCatalogHostId}
-            loading={hostModels.loading}
-            choices={hostModels.choices}
-            providers={hostModels.providers}
+            hostId={activePickerHostId}
+            loading={activePickerModels.loading}
+            choices={activePickerModels.choices}
+            providers={activePickerModels.providers}
             currentSpec={currentPickerSpec}
             compact={layout.compact}
             variant="modal"
@@ -927,7 +1054,7 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
               if (target.kind === "commander") {
                 update({ provider: "" });
               } else if (target.kind === "profile") {
-                updateProfile(target.profileId, { provider: "", thinkingOptionId: "" });
+                updateProfileBinding(target.profileId, { provider: "", thinkingOptionId: "" });
               }
             }}
             onSelect={(choice) => {
@@ -937,12 +1064,13 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
                 update({ provider: choice.fullSpec });
               } else if (target.kind === "profile") {
                 const prev = profiles.find((p) => p.id === target.profileId);
+                const prevBinding = prev ? getProfileBinding(prev) : { provider: "", thinkingOptionId: "" };
                 const validThinking =
-                  prev?.thinkingOptionId &&
-                  choice.thinkingOptions.some((o) => o.id === prev.thinkingOptionId)
-                    ? prev.thinkingOptionId
+                  prevBinding.thinkingOptionId &&
+                  choice.thinkingOptions.some((o) => o.id === prevBinding.thinkingOptionId)
+                    ? prevBinding.thinkingOptionId
                     : "";
-                updateProfile(target.profileId, {
+                updateProfileBinding(target.profileId, {
                   provider: choice.fullSpec,
                   thinkingOptionId: validThinking,
                 });
@@ -956,7 +1084,7 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
       <Modal
         title={
           activeThinkingProfile
-            ? `${activeThinkingProfile.name} · ${t("workerProfileThinkingLabel")}`
+            ? `${activeThinkingProfile.name} · ${activeScopeHostLabel} · ${t("workerProfileThinkingLabel")}`
             : t("workerProfileThinkingLabel")
         }
         icon={<Icon name="Brain" size={16} color={theme.colors.accent} />}
@@ -974,9 +1102,13 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
             <ThinkingPickerPanel
               theme={theme}
               options={activeThinkingChoices}
-              currentId={activeThinkingProfile.thinkingOptionId}
+              currentId={getProfileBinding(activeThinkingProfile).thinkingOptionId}
               onSelect={(opt) => {
-                updateProfile(activeThinkingProfile.id, { thinkingOptionId: opt.id });
+                const cur = getProfileBinding(activeThinkingProfile);
+                updateProfileBinding(activeThinkingProfile.id, {
+                  provider: cur.provider,
+                  thinkingOptionId: opt.id,
+                });
                 setThinkingPickerProfileId(null);
               }}
               onClose={() => setThinkingPickerProfileId(null)}

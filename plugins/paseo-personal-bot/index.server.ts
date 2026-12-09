@@ -96,15 +96,20 @@ export default function contribute(server: PluginServerContext) {
   const commanderTools = createPersonalBotTools(readSettings, bridge, workerMonitor);
 
   cleanups.push(
-    server.addHook("agent.open.before", async ({ request }) => {
+    server.addHook("agent.open.before", async ({ request }, { paseo }) => {
       if (request.labels?.[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER) {
         return;
       }
-      const [settings, memory, projects] = await Promise.all([
+      const [settings, memory, projects, knownHosts] = await Promise.all([
         readSettings(),
         readMemory().catch(() => null),
         readProjects().catch(() => null),
+        bridge.listKnownHosts(paseo).catch(() => null),
       ]);
+      const hostLabelsById: Record<string, string> = {};
+      for (const h of knownHosts?.hosts ?? []) {
+        hostLabelsById[h.serverId] = h.label;
+      }
       const handoffId = request.labels?.[BOT_HANDOFF_ID_LABEL];
       const handoffContext = handoffId ? getPendingHandoff(handoffId) : undefined;
       const prompt = buildPersonalBotSystemPrompt(
@@ -113,6 +118,7 @@ export default function contribute(server: PluginServerContext) {
         handoffContext,
         projects?.content,
         workerMonitor.listRecentDirectActivity(8),
+        hostLabelsById,
       );
       return {
         ...request,

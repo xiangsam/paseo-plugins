@@ -29,6 +29,7 @@ export function buildPersonalBotSystemPrompt(
   handoffContext?: string,
   projectsContent?: string,
   recentDirectActivity?: readonly RecentDirectActivity[],
+  hostLabelsById?: Readonly<Record<string, string>>,
 ): string {
   const base = [
     `You are "${settings.botName || "Vesper"}", the user's single persistent personal engineering Chief of Staff & commander across ALL connected Paseo hosts.`,
@@ -121,7 +122,10 @@ export function buildPersonalBotSystemPrompt(
       "--- End of Handoff ---",
     );
   }
-  const profilePromptLines = formatWorkerProfilesPromptSection(settings.workerProfiles);
+  const profilePromptLines = formatWorkerProfilesPromptSection(
+    settings.workerProfiles,
+    hostLabelsById,
+  );
   if (profilePromptLines.length > 0) {
     base.push(...profilePromptLines);
   }

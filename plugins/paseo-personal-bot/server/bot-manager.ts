@@ -976,15 +976,6 @@ export async function dispatchWorkerAcrossHosts(input: {
     modeIdOverride,
   } = input;
   const riskLevel: TaskRiskLevel = input.riskLevel ?? "medium";
-  const routing = resolveWorkerProfileRouting({
-    settings,
-    profileId,
-    riskLevel,
-    providerOverride,
-    thinkingOptionIdOverride,
-  });
-  const effectiveProviderOverride = routing.provider || undefined;
-  const effectiveThinkingOptionId = routing.thinkingOptionId || undefined;
 
   let targetHost: HubHostItem | null = null;
   if (hostQuery?.trim()) {
@@ -1024,6 +1015,17 @@ export async function dispatchWorkerAcrossHosts(input: {
   if (targetHost.status !== "online") {
     throw new Error(`Target host "${targetHost.label}" is currently ${targetHost.status}.`);
   }
+
+  const routing = resolveWorkerProfileRouting({
+    settings,
+    hostId: targetHost.serverId,
+    profileId,
+    riskLevel,
+    providerOverride,
+    thinkingOptionIdOverride,
+  });
+  const effectiveProviderOverride = routing.provider || undefined;
+  const effectiveThinkingOptionId = routing.thinkingOptionId || undefined;
 
   let result: {
     workspaceId: string;
