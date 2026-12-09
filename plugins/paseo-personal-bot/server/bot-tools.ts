@@ -10,12 +10,7 @@ import {
   enrichHubWorkspacesWithLastReplies,
   inspectWorkerAcrossHosts,
   messageWorkerAcrossHosts,
-  resolveDispatchTargetPreview,
 } from "./bot-manager";
-import {
-  type DispatchApprovalManager,
-  isUnattendedCommanderTurn,
-} from "./dispatch-approval";
 import type { MultiHostBridge } from "./host-bridge";
 import {
   appendMemory,
@@ -26,6 +21,7 @@ import {
   writeProjects,
 } from "./memory-store";
 import type { RecentDirectActivity, RemoteWorkerMonitor } from "./worker-monitor";
+import { formatWorkerProfilesPromptSection } from "./worker-profiles";
 
 export function buildPersonalBotSystemPrompt(
   settings: PersonalBotSettings,
@@ -124,13 +120,9 @@ export function buildPersonalBotSystemPrompt(
       "--- End of Handoff ---",
     );
   }
-  if (settings.confirmWorkerDispatch !== false) {
-    base.push(
-      "   - Pre-Dispatch Model/Harness/Thinking Confirmation Card:",
-      "     * When you call `personal_bot_dispatch` during a user-initiated conversation, Paseo automatically shows the user an inline confirmation card where they can inspect/tweak Harness, Model, and Thinking level and click Approve & Launch in one click.",
-      "     * Always pass your best-fit `provider` (e.g. `claude/...`, `codex/...`, `pi/...`) and `thinkingOptionId` (e.g. `low`/`medium`/`high`/`max`) matching the task complexity so the card is pre-filled smartly — do NOT ask a redundant text-only question just to confirm model/harness before calling `personal_bot_dispatch`.",
-      "     * If `personal_bot_dispatch` returns `{ dispatched: false, cancelledByUser: true }`, respect the user's cancellation concisely in 1 line without retrying automatically.",
-    );
+  const profilePromptLines = formatWorkerProfilesPromptSection(settings.workerProfiles);
+  if (profilePromptLines.length > 0) {
+    base.push(...profilePromptLines);
   }
   if (settings.customInstructions.trim()) {
     base.push("", "User custom instructions:", settings.customInstructions.trim());
@@ -142,14 +134,6 @@ export function createPersonalBotTools(
   readSettings: () => Promise<PersonalBotSettings>,
   bridge: MultiHostBridge,
   workerMonitor?: RemoteWorkerMonitor,
-  options?: {
-    dispatchApproval?: DispatchApprovalManager;
-    notifyDispatchApproval?: (input: {
-      taskTitle: string;
-      hostLabel: string;
-      workspaceName?: string;
-    }) => void;
-  },
 ): AgentToolDefinition[] {
   const overviewTool = defineAgentTool({
     name: "personal_bot_overview",
@@ -233,17 +217,23 @@ export function createPersonalBotTools(
         .describe(
           "Direct, teammate-style instructions for the worker (never use third-person '用户需要你…' / 'The user wants you to…' relay phrasing). For cold-start medium/high-risk tasks, keep context, goal, hard guardrails, and finish criteria crisp without micro-managing how; for low-risk tasks, write 2–5 plain lines.",
         ),
+      profileId: z
+        .string()
+        .optional()
+        .describe(
+          "Preferred Worker Profile ID from your system prompt (e.g. 'quick', 'standard', 'deep', or a user-defined custom profile ID). Picks the configured Harness + Model + Thinking combination automatically.",
+        ),
       provider: z
         .string()
         .optional()
         .describe(
-          "Optional provider/model recommendation (e.g. 'claude/opus-4-6', 'codex/gpt-5.4', 'pi/...'; defaults to configured workerProvider)",
+          "Optional explicit provider/model override (ONLY pass when the user explicitly requests a specific harness/model; otherwise prefer `profileId`)",
         ),
       thinkingOptionId: z
         .string()
         .optional()
         .describe(
-          "Optional thinking level recommendation for the worker model (e.g. 'low', 'medium', 'high', 'max')",
+          "Optional explicit thinking level override (e.g. 'low', 'medium', 'high', 'max'; defaults to the matched profile's thinking level)",
         ),
       modeId: z
         .string()
@@ -282,87 +272,6 @@ export function createPersonalBotTools(
       }
       workerMonitor?.attachPaseo(paseo);
       const settings = await readSettings();
-      let chosenProvider = input.provider;
-      let chosenThinkingOptionId = input.thinkingOptionId;
-
-      const dispatchApproval = options?.dispatchApproval;
-      if (dispatchApproval && settings.confirmWorkerDispatch !== false) {
-        let latestUserText: string | undefined;
-        try {
-          const tail = await paseo.agents
-            .ref(agent.id)
-            .timeline.refetch({ direction: "tail", limit: 6 });
-          const lastUser = [...(tail?.entries ?? [])]
-            .reverse()
-            .find(
-              (e) =>
-                e.item.type === "user_message" &&
-                "text" in e.item &&
-                typeof e.item.text === "string" &&
-                e.item.text.trim(),
-            );
-          if (lastUser && "text" in lastUser.item && typeof lastUser.item.text === "string") {
-            latestUserText = lastUser.item.text.trim();
-          }
-        } catch {
-          // Best-effort; default to requiring confirmation
-        }
-
-        if (!isUnattendedCommanderTurn(latestUserText)) {
-          const preview = await resolveDispatchTargetPreview({
-            paseo,
-            bridge,
-            settings,
-            hostQuery: input.host,
-            workspaceId: input.workspaceId,
-            projectPathOrId: input.project,
-            providerOverride: input.provider,
-            thinkingOptionIdOverride: input.thinkingOptionId,
-          });
-          if (settings.notifyOnWorkerEvent) {
-            options?.notifyDispatchApproval?.({
-              taskTitle: input.taskTitle,
-              hostLabel: preview.hostLabel,
-              workspaceName: preview.workspaceName,
-            });
-          }
-          const decision = await dispatchApproval.requestApproval({
-            botAgentId: agent.id,
-            hostId: preview.hostId,
-            hostLabel: preview.hostLabel,
-            ...(input.workspaceId?.trim() ? { workspaceId: input.workspaceId.trim() } : {}),
-            ...(preview.workspaceName ? { workspaceName: preview.workspaceName } : {}),
-            ...(input.project?.trim() ? { project: input.project.trim() } : {}),
-            taskTitle: input.taskTitle,
-            promptPreview: input.prompt.replace(/\s+/g, " ").trim().slice(0, 240),
-            riskLevel: input.riskLevel ?? "medium",
-            isolation: input.isolation ?? "auto",
-            ...(input.branchName?.trim() ? { branchName: input.branchName.trim() } : {}),
-            recommendedProvider: preview.recommendedProvider,
-            ...(preview.recommendedThinkingOptionId
-              ? { recommendedThinkingOptionId: preview.recommendedThinkingOptionId }
-              : {}),
-          });
-          if (!decision.approved) {
-            return {
-              text: JSON.stringify(
-                {
-                  dispatched: false,
-                  cancelledByUser: true,
-                  reason: decision.reason ?? "Cancelled by user.",
-                },
-                null,
-                2,
-              ),
-            };
-          }
-          if (decision.provider) chosenProvider = decision.provider;
-          if (decision.thinkingOptionId !== undefined) {
-            chosenThinkingOptionId = decision.thinkingOptionId;
-          }
-        }
-      }
-
       const result = await dispatchWorkerAcrossHosts({
         paseo,
         bridge,
@@ -379,8 +288,9 @@ export function createPersonalBotTools(
         worktreeAction: input.worktreeAction,
         baseBranch: input.baseBranch,
         branchName: input.branchName,
-        providerOverride: chosenProvider,
-        thinkingOptionIdOverride: chosenThinkingOptionId,
+        profileId: input.profileId,
+        providerOverride: input.provider,
+        thinkingOptionIdOverride: input.thinkingOptionId,
         modeIdOverride: input.modeId,
         onRemoteDispatched: (w) => workerMonitor?.track(w),
         onLocalDispatched: ({ agentId: workerId, botAgentId }) =>
@@ -401,6 +311,8 @@ export function createPersonalBotTools(
             workerAgentId: result.agentId,
             provider: result.provider,
             ...(result.thinkingOptionId ? { thinkingOptionId: result.thinkingOptionId } : {}),
+            ...(result.profileId ? { profileId: result.profileId } : {}),
+            ...(result.profileName ? { profileName: result.profileName } : {}),
           },
           null,
           2,

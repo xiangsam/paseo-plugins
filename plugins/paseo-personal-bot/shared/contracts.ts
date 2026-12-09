@@ -25,13 +25,58 @@ export type WorkspaceIsolationMode = z.infer<typeof WorkspaceIsolationModeSchema
 export const WorktreeActionSchema = z.enum(["branch-off", "checkout"]);
 export type WorktreeAction = z.infer<typeof WorktreeActionSchema>;
 
+export const WorkerProfileSchema = z.object({
+  id: z.string().min(1),
+  name: z.string().min(1),
+  provider: z.string().default(""),
+  thinkingOptionId: z.string().default(""),
+  riskLevels: z.array(TaskRiskLevelSchema).default([]),
+  useWhen: z.string().default(""),
+  enabled: z.boolean().default(true),
+  builtIn: z.boolean().optional(),
+});
+export type WorkerProfile = z.infer<typeof WorkerProfileSchema>;
+
+export const DEFAULT_WORKER_PROFILES: WorkerProfile[] = [
+  {
+    id: "quick",
+    name: "轻量排查",
+    provider: "",
+    thinkingOptionId: "",
+    riskLevels: ["low"],
+    useWhen: "只读检查、日志排查、简单查询、清理或轻量脚本",
+    enabled: true,
+    builtIn: true,
+  },
+  {
+    id: "standard",
+    name: "主力开发",
+    provider: "",
+    thinkingOptionId: "",
+    riskLevels: ["medium"],
+    useWhen: "常规功能开发、修 Bug、单测与文档改动",
+    enabled: true,
+    builtIn: true,
+  },
+  {
+    id: "deep",
+    name: "深度攻坚",
+    provider: "",
+    thinkingOptionId: "",
+    riskLevels: ["high"],
+    useWhen: "复杂架构设计、疑难排障、高风险重构或深度代码评审",
+    enabled: true,
+    builtIn: true,
+  },
+];
+
 export const PersonalBotSettingsSchema = z.object({
   botName: z.string().default("Vesper"),
   provider: z.string().default(""),
   thinkingOptionId: z.string().default(""),
   workerProvider: z.string().default(""),
+  workerProfiles: z.array(WorkerProfileSchema).default(DEFAULT_WORKER_PROFILES),
   workerPermissionMode: WorkerPermissionPolicySchema.default("auto"),
-  confirmWorkerDispatch: z.boolean().default(true),
   senseGuard: SenseGuardModeSchema.default("balanced"),
   botDirectory: z.string().default(""),
   autoReportWorkers: z.boolean().default(true),
@@ -82,6 +127,8 @@ export const DispatchCardDataSchema = z.object({
   status: DispatchCardStatusSchema,
   summary: z.string().optional(),
   provider: z.string().optional(),
+  thinkingOptionId: z.string().optional(),
+  profileName: z.string().optional(),
 });
 export type DispatchCardData = z.infer<typeof DispatchCardDataSchema>;
 
@@ -549,59 +596,6 @@ export const releaseSessionRpc = defineRpc({
   output: z.object({
     ok: z.boolean(),
     managed: z.boolean().optional(),
-    error: z.string().optional(),
-  }),
-});
-
-export const PendingDispatchApprovalSchema = z.object({
-  id: z.string(),
-  botAgentId: z.string(),
-  createdAt: z.number(),
-  hostId: z.string(),
-  hostLabel: z.string(),
-  workspaceId: z.string().optional(),
-  workspaceName: z.string().optional(),
-  project: z.string().optional(),
-  taskTitle: z.string(),
-  promptPreview: z.string(),
-  riskLevel: TaskRiskLevelSchema,
-  isolation: WorkspaceIsolationModeSchema,
-  branchName: z.string().optional(),
-  recommendedProvider: z.string(),
-  recommendedThinkingOptionId: z.string().optional(),
-});
-
-export type PendingDispatchApproval = z.infer<typeof PendingDispatchApprovalSchema>;
-
-export const pendingDispatchesSub = defineSubscription({
-  name: "personal-bot.pending-dispatches",
-  input: z.object({}),
-  event: z.object({
-    items: z.array(PendingDispatchApprovalSchema),
-  }),
-});
-
-export const listPendingDispatchesRpc = defineRpc({
-  name: "personal-bot.list-pending-dispatches",
-  input: z.object({
-    botAgentId: z.string().optional(),
-  }),
-  output: z.object({
-    items: z.array(PendingDispatchApprovalSchema),
-  }),
-});
-
-export const resolvePendingDispatchRpc = defineRpc({
-  name: "personal-bot.resolve-pending-dispatch",
-  input: z.object({
-    id: z.string().min(1),
-    approved: z.boolean(),
-    provider: z.string().optional(),
-    thinkingOptionId: z.string().optional(),
-    reason: z.string().optional(),
-  }),
-  output: z.object({
-    ok: z.boolean(),
     error: z.string().optional(),
   }),
 });

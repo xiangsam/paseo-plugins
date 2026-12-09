@@ -1,5 +1,6 @@
 import {
   type PluginSurfaceProps,
+  useHosts,
   useSettings,
   useTranslation,
 } from "@getpaseo/plugin/client";
@@ -13,21 +14,29 @@ import {
   SettingsSection,
   SettingsSelect,
   SettingsSwitch,
+  TextInput,
 } from "@getpaseo/plugin/client/ui";
-import { useCallback, useMemo, useState } from "react";
-import { Keyboard, Pressable, Text, View } from "react-native";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Keyboard, Platform, Pressable, Text, View } from "react-native";
 import {
+  DEFAULT_WORKER_PROFILES,
   personalBotSettings,
   type PersonalBotSettings,
   type SenseGuardMode,
+  type TaskRiskLevel,
   type WorkerPermissionPolicy,
+  type WorkerProfile,
 } from "../shared/contracts";
 import {
   formatShortModelLabel,
+  type ModelChoice,
   ModelPickerPanel,
+  type ThinkingChoice,
   useHostModels,
 } from "./model-picker";
 import { messages } from "./translations";
+
+type PluginTheme = PluginSurfaceProps["theme"];
 
 function splitSpec(spec: string): { provider: string; modelId: string } {
   const trimmed = spec.trim();
@@ -38,11 +47,372 @@ function splitSpec(spec: string): { provider: string; modelId: string } {
   return { provider: trimmed, modelId: "" };
 }
 
+const FALLBACK_THINKING_OPTIONS: ThinkingChoice[] = [
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
+  { id: "max", label: "Max" },
+];
+
+type PickerTarget =
+  | { kind: "none" }
+  | { kind: "commander" }
+  | { kind: "worker" }
+  | { kind: "profile"; profileId: string };
+
+function WorkerProfileRow({
+  profile,
+  theme,
+  hostId,
+  compact,
+  disabled,
+  matchedChoice,
+  labelBySpec,
+  onPickModel,
+  onPatch,
+  onDelete,
+  t,
+}: {
+  profile: WorkerProfile;
+  theme: PluginTheme;
+  hostId: string;
+  compact: boolean;
+  disabled: boolean;
+  matchedChoice: ModelChoice | null;
+  labelBySpec: Map<string, string>;
+  onPickModel: () => void;
+  onPatch: (patch: Partial<WorkerProfile>) => void;
+  onDelete?: () => void;
+  t: ReturnType<typeof useTranslation<typeof messages.resources.en>>["t"];
+}) {
+  const [nameDraft, setNameDraft] = useState(profile.name);
+  const [useWhenDraft, setUseWhenDraft] = useState(profile.useWhen);
+
+  useEffect(() => {
+    setNameDraft(profile.name);
+  }, [profile.name]);
+
+  useEffect(() => {
+    setUseWhenDraft(profile.useWhen);
+  }, [profile.useWhen]);
+
+  const parsed = splitSpec(profile.provider);
+  const displayModel = profile.provider
+    ? labelBySpec.get(profile.provider) ||
+      formatShortModelLabel(parsed.provider, parsed.modelId || null)
+    : t("workerProfileModelUnset");
+
+  const thinkingOptions: ThinkingChoice[] = profile.provider
+    ? matchedChoice?.thinkingOptions && matchedChoice.thinkingOptions.length > 0
+      ? matchedChoice.thinkingOptions
+      : FALLBACK_THINKING_OPTIONS
+    : [];
+
+  const riskItems: Array<{ value: TaskRiskLevel; label: string }> = [
+    { value: "low", label: t("workerProfileRiskLow") },
+    { value: "medium", label: t("workerProfileRiskMedium") },
+    { value: "high", label: t("workerProfileRiskHigh") },
+  ];
+
+  const toggleRisk = (risk: TaskRiskLevel) => {
+    const has = profile.riskLevels.includes(risk);
+    const next = has
+      ? profile.riskLevels.filter((r) => r !== risk)
+      : [...profile.riskLevels, risk];
+    onPatch({ riskLevels: next });
+  };
+
+  const webInputReset =
+    Platform.OS === "web"
+      ? ({ outlineStyle: "none", outlineWidth: 0, boxShadow: "none" } as Record<string, unknown>)
+      : null;
+
+  return (
+    <View
+      style={{
+        paddingHorizontal: 14,
+        paddingVertical: 12,
+        gap: 9,
+      }}
+    >
+      {/* Top row: editable name + difficulty pills + delete */}
+      <View
+        style={{
+          flexDirection: "row",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 8,
+          flexWrap: "wrap",
+        }}
+      >
+        <View style={{ flex: 1, minWidth: 120 }}>
+          <TextInput
+            value={nameDraft}
+            editable={!disabled}
+            placeholder={t("workerProfileNamePlaceholder")}
+            placeholderTextColor={theme.colors.foregroundMuted}
+            onChangeText={setNameDraft}
+            onBlur={() => {
+              const trimmed = nameDraft.trim();
+              if (trimmed && trimmed !== profile.name) {
+                onPatch({ name: trimmed });
+              } else {
+                setNameDraft(profile.name);
+              }
+            }}
+            onSubmitEditing={() => {
+              const trimmed = nameDraft.trim();
+              if (trimmed && trimmed !== profile.name) {
+                onPatch({ name: trimmed });
+              }
+            }}
+            style={[
+              {
+                color: theme.colors.foreground,
+                fontSize: 13.5,
+                fontWeight: "600",
+                paddingHorizontal: 0,
+                paddingVertical: 2,
+                backgroundColor: "transparent",
+                borderWidth: 0,
+              },
+              webInputReset as never,
+            ]}
+          />
+        </View>
+
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 5 }}>
+          {riskItems.map((r) => {
+            const active = profile.riskLevels.includes(r.value);
+            return (
+              <Pressable
+                key={r.value}
+                disabled={disabled}
+                onPress={() => toggleRisk(r.value)}
+                style={({ pressed }) => ({
+                  paddingHorizontal: 8,
+                  paddingVertical: 3,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: active ? theme.colors.accent : theme.colors.border,
+                  backgroundColor: active
+                    ? theme.colors.surface2
+                    : pressed
+                      ? theme.colors.surface2
+                      : "transparent",
+                })}
+              >
+                <Text
+                  style={{
+                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    fontSize: 11,
+                    fontWeight: active ? "600" : "500",
+                  }}
+                >
+                  {r.label}
+                </Text>
+              </Pressable>
+            );
+          })}
+          {!profile.builtIn && onDelete ? (
+            <Pressable
+              disabled={disabled}
+              onPress={onDelete}
+              hitSlop={6}
+              style={({ pressed }) => ({
+                padding: 4,
+                borderRadius: 6,
+                backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+              })}
+            >
+              <Icon name="Trash2" size={13.5} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          ) : null}
+        </View>
+      </View>
+
+      {/* Model selector row */}
+      <View
+        style={{
+          flexDirection: compact ? "column" : "row",
+          alignItems: compact ? "stretch" : "center",
+          gap: 8,
+        }}
+      >
+        <Pressable
+          disabled={disabled}
+          onPress={() => {
+            Keyboard.dismiss();
+            onPickModel();
+          }}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            paddingHorizontal: 10,
+            paddingVertical: 6.5,
+            borderRadius: 9,
+            borderWidth: 1,
+            borderColor: profile.provider ? theme.colors.border : theme.colors.border,
+            backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+            minWidth: compact ? undefined : 220,
+            maxWidth: compact ? undefined : 300,
+          })}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 0 }}>
+            {parsed.provider && ProviderIcon ? (
+              <ProviderIcon
+                provider={parsed.provider}
+                hostId={hostId}
+                size={13.5}
+                color={theme.colors.foreground}
+              />
+            ) : (
+              <Icon name="Sparkles" size={13} color={theme.colors.foregroundMuted} />
+            )}
+            <Text
+              numberOfLines={1}
+              style={{
+                color: profile.provider ? theme.colors.foreground : theme.colors.foregroundMuted,
+                fontSize: 12.5,
+                flex: 1,
+                minWidth: 0,
+              }}
+            >
+              {displayModel}
+            </Text>
+          </View>
+          <Icon name="ChevronDown" size={12.5} color={theme.colors.foregroundMuted} />
+        </Pressable>
+
+        {/* Thinking level pills (shown once a model is chosen) */}
+        {thinkingOptions.length > 0 ? (
+          <View
+            style={{
+              flex: 1,
+              flexDirection: "row",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 5,
+            }}
+          >
+            <Pressable
+              disabled={disabled}
+              onPress={() => onPatch({ thinkingOptionId: "" })}
+              style={({ pressed }) => ({
+                paddingHorizontal: 8,
+                paddingVertical: 4,
+                borderRadius: 7,
+                borderWidth: 1,
+                borderColor: !profile.thinkingOptionId
+                  ? theme.colors.accent
+                  : theme.colors.border,
+                backgroundColor: !profile.thinkingOptionId
+                  ? theme.colors.surface2
+                  : pressed
+                    ? theme.colors.surface2
+                    : "transparent",
+              })}
+            >
+              <Text
+                style={{
+                  color: !profile.thinkingOptionId
+                    ? theme.colors.foreground
+                    : theme.colors.foregroundMuted,
+                  fontSize: 11,
+                  fontWeight: !profile.thinkingOptionId ? "600" : "500",
+                }}
+              >
+                {t("workerProfileThinkingDefault")}
+              </Text>
+            </Pressable>
+            {thinkingOptions.map((opt) => {
+              const active = profile.thinkingOptionId === opt.id;
+              return (
+                <Pressable
+                  key={opt.id}
+                  disabled={disabled}
+                  onPress={() => onPatch({ thinkingOptionId: opt.id })}
+                  style={({ pressed }) => ({
+                    paddingHorizontal: 8,
+                    paddingVertical: 4,
+                    borderRadius: 7,
+                    borderWidth: 1,
+                    borderColor: active ? theme.colors.accent : theme.colors.border,
+                    backgroundColor: active
+                      ? theme.colors.surface2
+                      : pressed
+                        ? theme.colors.surface2
+                        : "transparent",
+                  })}
+                >
+                  <Text
+                    style={{
+                      color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                      fontSize: 11,
+                      fontWeight: active ? "600" : "500",
+                    }}
+                  >
+                    {opt.label}
+                  </Text>
+                </Pressable>
+              );
+            })}
+          </View>
+        ) : null}
+      </View>
+
+      {/* Use-when preference description */}
+      <TextInput
+        value={useWhenDraft}
+        editable={!disabled}
+        placeholder={t("workerProfileUseWhenPlaceholder")}
+        placeholderTextColor={theme.colors.foregroundMuted}
+        onChangeText={setUseWhenDraft}
+        onBlur={() => {
+          const trimmed = useWhenDraft.trim();
+          if (trimmed !== profile.useWhen) {
+            onPatch({ useWhen: trimmed });
+          }
+        }}
+        onSubmitEditing={() => {
+          const trimmed = useWhenDraft.trim();
+          if (trimmed !== profile.useWhen) {
+            onPatch({ useWhen: trimmed });
+          }
+        }}
+        style={[
+          {
+            color: theme.colors.foregroundMuted,
+            fontSize: 12,
+            paddingHorizontal: 9,
+            paddingVertical: 6,
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface0,
+          },
+          webInputReset as never,
+        ]}
+      />
+    </View>
+  );
+}
+
 export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurfaceProps) {
   const { t } = useTranslation(messages);
   const state = useSettings(personalBotSettings);
-  const hostModels = useHostModels(host.id);
-  const [openPicker, setOpenPicker] = useState<"none" | "commander" | "worker">("none");
+  const allHosts = useHosts();
+  const onlineHosts = useMemo(
+    () => allHosts.filter((h) => h.status === "online"),
+    [allHosts],
+  );
+  const [catalogHostId, setCatalogHostId] = useState<string>(host.id);
+  const activeCatalogHostId =
+    onlineHosts.some((h) => h.serverId === catalogHostId) ? catalogHostId : host.id;
+  const hostModels = useHostModels(activeCatalogHostId);
+  const [pickerTarget, setPickerTarget] = useState<PickerTarget>({ kind: "none" });
 
   const update = useCallback(
     (patch: Partial<PersonalBotSettings>) => {
@@ -56,6 +426,14 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
     const map = new Map<string, string>();
     for (const c of hostModels.choices) {
       map.set(c.fullSpec, c.label);
+    }
+    return map;
+  }, [hostModels.choices]);
+
+  const choiceBySpec = useMemo(() => {
+    const map = new Map<string, ModelChoice>();
+    for (const c of hostModels.choices) {
+      map.set(c.fullSpec, c);
     }
     return map;
   }, [hostModels.choices]);
@@ -77,10 +455,43 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
   }
 
   const values = state.values;
+  const profiles: WorkerProfile[] =
+    values.workerProfiles && values.workerProfiles.length > 0
+      ? values.workerProfiles
+      : DEFAULT_WORKER_PROFILES;
+
+  const updateProfile = (profileId: string, patch: Partial<WorkerProfile>) => {
+    const next = profiles.map((p) => (p.id === profileId ? { ...p, ...patch } : p));
+    update({ workerProfiles: next });
+  };
+
+  const deleteProfile = (profileId: string) => {
+    const next = profiles.filter((p) => p.id !== profileId);
+    update({ workerProfiles: next });
+  };
+
+  const addCustomProfile = () => {
+    const id = `custom-${Date.now().toString(36).slice(-5)}`;
+    const next: WorkerProfile[] = [
+      ...profiles,
+      {
+        id,
+        name: t("workerProfileNewDefaultName"),
+        provider: "",
+        thinkingOptionId: "",
+        riskLevels: [],
+        useWhen: "",
+        enabled: true,
+        builtIn: false,
+      },
+    ];
+    update({ workerProfiles: next });
+  };
+
   const renderModelButton = (
     spec: string,
     emptyLabel: string,
-    target: "commander" | "worker",
+    target: { kind: "commander" } | { kind: "worker" },
   ) => {
     const parsed = splitSpec(spec);
     const displayLabel = spec
@@ -91,7 +502,7 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
         disabled={state.saving}
         onPress={() => {
           Keyboard.dismiss();
-          setOpenPicker(target);
+          setPickerTarget(target);
         }}
         style={({ pressed }) => ({
           flexDirection: "row",
@@ -109,7 +520,7 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
         {parsed.provider && ProviderIcon ? (
           <ProviderIcon
             provider={parsed.provider}
-            hostId={host.id}
+            hostId={activeCatalogHostId}
             size={13.5}
             color={theme.colors.foreground}
           />
@@ -143,10 +554,31 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
     { value: "off", label: t("senseGuardOff") },
   ];
 
-  const isCommanderPicker = openPicker === "commander";
-  const modalTitle = isCommanderPicker
-    ? t("settingProviderLabel")
-    : t("settingWorkerProviderLabel");
+  const activeProfileTarget =
+    pickerTarget.kind === "profile"
+      ? profiles.find((p) => p.id === pickerTarget.profileId) ?? null
+      : null;
+
+  const modalTitle =
+    pickerTarget.kind === "commander"
+      ? t("settingProviderLabel")
+      : pickerTarget.kind === "profile" && activeProfileTarget
+        ? `${activeProfileTarget.name} · ${t("settingWorkerProviderLabel")}`
+        : t("settingWorkerProviderLabel");
+
+  const currentPickerSpec =
+    pickerTarget.kind === "commander"
+      ? values.provider
+      : pickerTarget.kind === "worker"
+        ? values.workerProvider
+        : activeProfileTarget?.provider ?? "";
+
+  const clearPickerLabel =
+    pickerTarget.kind === "commander"
+      ? t("modelAutoFollowRecent")
+      : pickerTarget.kind === "profile"
+        ? t("workerProfileClearModel")
+        : t("modelFollowCommander");
 
   return (
     <View style={{ gap: 16 }}>
@@ -164,14 +596,14 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
             label={t("settingProviderLabel")}
             hint={t("settingProviderHint")}
           >
-            {renderModelButton(values.provider, t("modelAutoFollowRecent"), "commander")}
+            {renderModelButton(values.provider, t("modelAutoFollowRecent"), { kind: "commander" })}
           </SettingsRow>
 
           <SettingsRow
             label={t("settingWorkerProviderLabel")}
             hint={t("settingWorkerProviderHint")}
           >
-            {renderModelButton(values.workerProvider, t("modelFollowCommander"), "worker")}
+            {renderModelButton(values.workerProvider, t("modelFollowCommander"), { kind: "worker" })}
           </SettingsRow>
 
           <SettingsSelect<WorkerPermissionPolicy>
@@ -183,14 +615,6 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
             onValueChange={(workerPermissionMode) => update({ workerPermissionMode })}
           />
 
-          <SettingsSwitch
-            label={t("settingConfirmDispatchLabel")}
-            hint={t("settingConfirmDispatchHint")}
-            value={values.confirmWorkerDispatch}
-            disabled={state.saving}
-            onValueChange={(confirmWorkerDispatch) => update({ confirmWorkerDispatch })}
-          />
-
           <SettingsInput
             label={t("settingCustomPromptLabel")}
             hint={t("settingCustomPromptHint")}
@@ -199,6 +623,75 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
             onChangeText={(customInstructions) => update({ customInstructions })}
           />
         </SettingsCard>
+      </SettingsSection>
+
+      {/* Worker Routing Profiles (3 built-in slots + custom profiles) */}
+      <SettingsSection title={t("settingsSectionWorkerProfiles")}>
+        <View style={{ gap: 8 }}>
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+            {t("workerProfilesSubtitle")}
+          </Text>
+          <SettingsCard>
+            {profiles.map((profile, idx) => (
+              <View
+                key={profile.id}
+                style={
+                  idx > 0
+                    ? { borderTopWidth: 1, borderTopColor: theme.colors.border }
+                    : undefined
+                }
+              >
+                <WorkerProfileRow
+                  profile={profile}
+                  theme={theme}
+                  hostId={activeCatalogHostId}
+                  compact={layout.compact}
+                  disabled={state.saving}
+                  matchedChoice={choiceBySpec.get(profile.provider) ?? null}
+                  labelBySpec={labelBySpec}
+                  onPickModel={() =>
+                    setPickerTarget({ kind: "profile", profileId: profile.id })
+                  }
+                  onPatch={(patch) => updateProfile(profile.id, patch)}
+                  onDelete={() => deleteProfile(profile.id)}
+                  t={t}
+                />
+              </View>
+            ))}
+
+            <View
+              style={{
+                borderTopWidth: 1,
+                borderTopColor: theme.colors.border,
+                paddingHorizontal: 14,
+                paddingVertical: 10,
+                flexDirection: "row",
+                justifyContent: "flex-start",
+              }}
+            >
+              <Pressable
+                disabled={state.saving}
+                onPress={addCustomProfile}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                })}
+              >
+                <Icon name="Plus" size={13} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>
+                  {t("workerProfileAddAction")}
+                </Text>
+              </Pressable>
+            </View>
+          </SettingsCard>
+        </View>
       </SettingsSection>
 
       <SettingsSection title={t("settingsSectionLifecycle")}>
@@ -254,13 +747,13 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
         </SettingsCard>
       </SettingsSection>
 
-      {/* Native Paseo Modal / Mobile Sheet for clean model selection */}
+      {/* Native Paseo Modal / Mobile Sheet for clean multi-host model selection */}
       <Modal
         title={modalTitle}
         icon={<Icon name="Sparkles" size={16} color={theme.colors.accent} />}
-        open={openPicker !== "none"}
+        open={pickerTarget.kind !== "none"}
         onOpenChange={(open) => {
-          if (!open) setOpenPicker("none");
+          if (!open) setPickerTarget({ kind: "none" });
         }}
       >
         <Modal.Content
@@ -268,29 +761,95 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
           style={{ flex: 1, padding: 0 }}
           contentContainerStyle={{ flex: 1, padding: 0, gap: 0 }}
         >
+          {onlineHosts.length > 1 ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 6,
+                paddingHorizontal: 14,
+                paddingVertical: 8,
+                borderBottomWidth: 1,
+                borderBottomColor: theme.colors.border,
+                flexWrap: "wrap",
+              }}
+            >
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
+                {t("workerProfileHostCatalogLabel")}:
+              </Text>
+              {onlineHosts.map((h) => {
+                const active = h.serverId === activeCatalogHostId;
+                return (
+                  <Pressable
+                    key={h.serverId}
+                    onPress={() => setCatalogHostId(h.serverId)}
+                    style={({ pressed }) => ({
+                      paddingHorizontal: 8,
+                      paddingVertical: 3.5,
+                      borderRadius: 7,
+                      borderWidth: 1,
+                      borderColor: active ? theme.colors.accent : theme.colors.border,
+                      backgroundColor: active
+                        ? theme.colors.surface2
+                        : pressed
+                          ? theme.colors.surface2
+                          : "transparent",
+                    })}
+                  >
+                    <Text
+                      style={{
+                        color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                        fontSize: 11.5,
+                        fontWeight: active ? "600" : "500",
+                      }}
+                    >
+                      {h.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+          ) : null}
           <ModelPickerPanel
             theme={theme}
-            hostId={host.id}
+            hostId={activeCatalogHostId}
             loading={hostModels.loading}
             choices={hostModels.choices}
             providers={hostModels.providers}
-            currentSpec={isCommanderPicker ? values.provider : values.workerProvider}
+            currentSpec={currentPickerSpec}
             compact={layout.compact}
             variant="modal"
-            allowClearLabel={
-              isCommanderPicker ? t("modelAutoFollowRecent") : t("modelFollowCommander")
-            }
+            allowClearLabel={clearPickerLabel}
             onClear={() => {
-              setOpenPicker("none");
-              update(isCommanderPicker ? { provider: "" } : { workerProvider: "" });
+              const target = pickerTarget;
+              setPickerTarget({ kind: "none" });
+              if (target.kind === "commander") {
+                update({ provider: "" });
+              } else if (target.kind === "worker") {
+                update({ workerProvider: "" });
+              } else if (target.kind === "profile") {
+                updateProfile(target.profileId, { provider: "", thinkingOptionId: "" });
+              }
             }}
             onSelect={(choice) => {
-              setOpenPicker("none");
-              update(
-                isCommanderPicker
-                  ? { provider: choice.fullSpec }
-                  : { workerProvider: choice.fullSpec },
-              );
+              const target = pickerTarget;
+              setPickerTarget({ kind: "none" });
+              if (target.kind === "commander") {
+                update({ provider: choice.fullSpec });
+              } else if (target.kind === "worker") {
+                update({ workerProvider: choice.fullSpec });
+              } else if (target.kind === "profile") {
+                const prev = profiles.find((p) => p.id === target.profileId);
+                const validThinking =
+                  prev?.thinkingOptionId &&
+                  choice.thinkingOptions.some((o) => o.id === prev.thinkingOptionId)
+                    ? prev.thinkingOptionId
+                    : "";
+                updateProfile(target.profileId, {
+                  provider: choice.fullSpec,
+                  thinkingOptionId: validThinking,
+                });
+              }
             }}
           />
         </Modal.Content>

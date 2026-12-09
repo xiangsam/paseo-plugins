@@ -5,7 +5,6 @@ import {
   useHosts,
   useRpc,
   useSettings,
-  useSubscription,
   useTranslation,
 } from "@getpaseo/plugin/client";
 import { Icon, ProviderIcon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
@@ -19,13 +18,9 @@ import {
   type HubHostItem,
   type HubWorkerItem,
   type HubWorkspaceItem,
-  listPendingDispatchesRpc,
   newBotChatRpc,
-  type PendingDispatchApproval,
-  pendingDispatchesSub,
   personalBotSettings,
   registerAppHostsRpc,
-  resolvePendingDispatchRpc,
   sendToBotRpc,
 } from "../shared/contracts";
 import {
@@ -192,20 +187,7 @@ export function PersonalBotHubScreen({
   const sendToBot = useRpc(sendToBotRpc);
   const archiveWorkspace = useRpc(archiveWorkspaceRpc);
   const archiveAgent = useRpc(archiveAgentRpc);
-  const fetchPendingDispatches = useRpc(listPendingDispatchesRpc);
-  const resolvePendingDispatch = useRpc(resolvePendingDispatchRpc);
   const settingsState = useSettings(personalBotSettings);
-  const [pendingDispatches, setPendingDispatches] = useState<PendingDispatchApproval[]>([]);
-
-  useSubscription(pendingDispatchesSub, {}, (ev) => {
-    setPendingDispatches(ev.items ?? []);
-  });
-
-  useEffect(() => {
-    void fetchPendingDispatches({})
-      .then((res) => setPendingDispatches(res.items ?? []))
-      .catch(() => undefined);
-  }, [fetchPendingDispatches]);
 
   const botName =
     settingsState.status === "ready" && settingsState.values.botName.trim()
@@ -743,16 +725,6 @@ export function PersonalBotHubScreen({
             settingsState.status === "ready" ? settingsState.values.thinkingOptionId : ""
           }
           pendingUserText={pendingUserText}
-          pendingDispatches={pendingDispatches.filter(
-            (d) => !activeBotAgentId || d.botAgentId === activeBotAgentId,
-          )}
-          onResolvePendingDispatch={async (input) => {
-            const res = await resolvePendingDispatch(input);
-            if (res.ok) {
-              setPendingDispatches((prev) => prev.filter((item) => item.id !== input.id));
-            }
-            return res;
-          }}
           hosts={hosts}
           dispatchedWorkers={data?.dispatchedWorkers ?? []}
           chat={chat}

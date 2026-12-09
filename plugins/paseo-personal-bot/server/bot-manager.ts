@@ -30,6 +30,7 @@ import {
   shouldCreateWorktreeForDispatch,
 } from "../shared/worker-mode";
 import type { MultiHostBridge } from "./host-bridge";
+import { resolveWorkerProfileRouting } from "./worker-profiles";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 type PaseoAgent = Awaited<ReturnType<PaseoApi["agents"]["list"]>>["entries"][number]["agent"];
@@ -906,125 +907,6 @@ async function dispatchDirectOnApi(input: {
   };
 }
 
-export async function resolveDispatchTargetPreview(input: {
-  paseo: PaseoApi;
-  bridge: MultiHostBridge;
-  settings: PersonalBotSettings;
-  hostQuery?: string;
-  workspaceId?: string;
-  projectPathOrId?: string;
-  providerOverride?: string;
-  thinkingOptionIdOverride?: string;
-}): Promise<{
-  hostId: string;
-  hostLabel: string;
-  workspaceName?: string;
-  recommendedProvider: string;
-  recommendedThinkingOptionId?: string;
-}> {
-  const {
-    paseo,
-    bridge,
-    settings,
-    hostQuery,
-    workspaceId,
-    projectPathOrId,
-    providerOverride,
-    thinkingOptionIdOverride,
-  } = input;
-
-  let targetHost: HubHostItem | null = null;
-  let workspaceName: string | undefined;
-
-  const hub = await buildMultiHostHubState(paseo, bridge, settings).catch(() => null);
-  if (hostQuery?.trim()) {
-    targetHost = await bridge.resolveHost(paseo, hostQuery);
-  }
-  if (!targetHost && hub) {
-    if (workspaceId?.trim()) {
-      const matchedWs = hub.workspaces.find((w) => w.id === workspaceId.trim());
-      if (matchedWs) {
-        targetHost = hub.hosts.find((h) => h.serverId === matchedWs.hostId) ?? null;
-        workspaceName = matchedWs.title || matchedWs.projectName || undefined;
-      }
-    }
-    if (!targetHost && projectPathOrId?.trim()) {
-      const q = projectPathOrId.trim().toLowerCase();
-      const matchedProject = hub.projects.find(
-        (p) =>
-          p.id === projectPathOrId.trim() ||
-          p.displayName.toLowerCase() === q ||
-          p.rootPath === projectPathOrId.trim(),
-      );
-      if (matchedProject) {
-        targetHost = hub.hosts.find((h) => h.serverId === matchedProject.hostId) ?? null;
-        workspaceName = matchedProject.displayName || undefined;
-      }
-    }
-    if (!targetHost) {
-      targetHost = hub.hosts.find((h) => h.isSelf) ?? hub.hosts[0] ?? null;
-    }
-  } else if (targetHost && hub) {
-    if (workspaceId?.trim()) {
-      const matchedWs = hub.workspaces.find(
-        (w) => w.id === workspaceId.trim() && w.hostId === targetHost?.serverId,
-      );
-      workspaceName = matchedWs?.title || matchedWs?.projectName || undefined;
-    } else if (projectPathOrId?.trim()) {
-      const q = projectPathOrId.trim().toLowerCase();
-      workspaceName =
-        hub.projects.find(
-          (p) =>
-            p.hostId === targetHost?.serverId &&
-            (p.id === projectPathOrId.trim() ||
-              p.displayName.toLowerCase() === q ||
-              p.rootPath === projectPathOrId.trim()),
-        )?.displayName || path.basename(projectPathOrId.trim());
-    }
-  }
-
-  let resolvedHost: HubHostItem;
-  if (targetHost) {
-    resolvedHost = targetHost;
-  } else {
-    const dir = await paseo.hosts.list().catch(() => null);
-    resolvedHost = {
-      serverId: dir?.self.serverId ?? "",
-      label: dir?.self.label ?? "local",
-      status: "online",
-      isSelf: true,
-      transport: "self",
-    };
-  }
-
-  const configuredProvider =
-    providerOverride?.trim() || settings.workerProvider?.trim() || settings.provider?.trim() || "";
-  let recommendedProvider = configuredProvider;
-  if (!recommendedProvider && resolvedHost.isSelf) {
-    recommendedProvider = await resolvePreferredProvider(paseo, "").catch(() => "");
-  } else if (!recommendedProvider && hub) {
-    // Surface the most recently active provider on that host so the user sees what auto-pick would choose
-    const hostWorkers = hub.dispatchedWorkers
-      .filter((w) => w.hostId === resolvedHost.serverId && w.provider)
-      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
-    if (hostWorkers[0]?.provider) {
-      recommendedProvider = hostWorkers[0].provider;
-    }
-  }
-
-  const recommendedThinkingOptionId =
-    thinkingOptionIdOverride?.trim() || settings.thinkingOptionId?.trim() || undefined;
-
-  return {
-    hostId: resolvedHost.serverId,
-    hostLabel: resolvedHost.label,
-    workspaceName:
-      workspaceName || (projectPathOrId?.trim() ? path.basename(projectPathOrId.trim()) : undefined),
-    recommendedProvider,
-    ...(recommendedThinkingOptionId ? { recommendedThinkingOptionId } : {}),
-  };
-}
-
 export async function dispatchWorkerAcrossHosts(input: {
   paseo: PaseoApi;
   bridge: MultiHostBridge;
@@ -1041,6 +923,7 @@ export async function dispatchWorkerAcrossHosts(input: {
   worktreeAction?: WorktreeAction;
   baseBranch?: string;
   branchName?: string;
+  profileId?: string;
   providerOverride?: string;
   thinkingOptionIdOverride?: string;
   modeIdOverride?: string;
@@ -1069,6 +952,8 @@ export async function dispatchWorkerAcrossHosts(input: {
   agentId: string;
   provider: string;
   thinkingOptionId?: string;
+  profileId?: string;
+  profileName?: string;
 }> {
   const {
     paseo,
@@ -1085,11 +970,21 @@ export async function dispatchWorkerAcrossHosts(input: {
     worktreeAction,
     baseBranch,
     branchName,
+    profileId,
     providerOverride,
     thinkingOptionIdOverride,
     modeIdOverride,
   } = input;
   const riskLevel: TaskRiskLevel = input.riskLevel ?? "medium";
+  const routing = resolveWorkerProfileRouting({
+    settings,
+    profileId,
+    riskLevel,
+    providerOverride,
+    thinkingOptionIdOverride,
+  });
+  const effectiveProviderOverride = routing.provider || undefined;
+  const effectiveThinkingOptionId = routing.thinkingOptionId || undefined;
 
   let targetHost: HubHostItem | null = null;
   if (hostQuery?.trim()) {
@@ -1159,8 +1054,8 @@ export async function dispatchWorkerAcrossHosts(input: {
       worktreeAction,
       baseBranch,
       branchName,
-      providerOverride,
-      thinkingOptionIdOverride,
+      providerOverride: effectiveProviderOverride,
+      thinkingOptionIdOverride: effectiveThinkingOptionId,
       modeIdOverride,
       onBeforeSend: (agentId) => input.onLocalDispatched?.({ agentId, botAgentId }),
       onSendFailed: (agentId) => input.onLocalDispatchFailed?.(agentId),
@@ -1181,8 +1076,8 @@ export async function dispatchWorkerAcrossHosts(input: {
       worktreeAction,
       baseBranch,
       branchName,
-      providerOverride,
-      thinkingOptionIdOverride,
+      providerOverride: effectiveProviderOverride,
+      thinkingOptionIdOverride: effectiveThinkingOptionId,
       modeIdOverride,
     });
   } else {
@@ -1197,9 +1092,10 @@ export async function dispatchWorkerAcrossHosts(input: {
       ...(worktreeAction ? { worktreeAction } : {}),
       ...(baseBranch?.trim() ? { baseBranch: baseBranch.trim() } : {}),
       ...(branchName?.trim() ? { branchName: branchName.trim() } : {}),
-      providerOverride: providerOverride?.trim() || settings.workerProvider || settings.provider,
-      ...(thinkingOptionIdOverride?.trim()
-        ? { thinkingOptionId: thinkingOptionIdOverride.trim() }
+      providerOverride:
+        effectiveProviderOverride || settings.workerProvider || settings.provider,
+      ...(effectiveThinkingOptionId
+        ? { thinkingOptionId: effectiveThinkingOptionId }
         : {}),
       workerPermissionMode: settings.workerPermissionMode ?? "auto",
       ...(modeIdOverride?.trim() ? { modeIdOverride: modeIdOverride.trim() } : {}),
@@ -1215,6 +1111,8 @@ export async function dispatchWorkerAcrossHosts(input: {
     agentId: result.agentId,
     status: "running",
     provider: result.provider,
+    ...(result.thinkingOptionId ? { thinkingOptionId: result.thinkingOptionId } : {}),
+    ...(routing.matchedProfile ? { profileName: routing.matchedProfile.name } : {}),
   });
 
   if (!targetHost.isSelf) {
@@ -1236,6 +1134,9 @@ export async function dispatchWorkerAcrossHosts(input: {
     hostId: targetHost.serverId,
     hostLabel: targetHost.label,
     ...result,
+    ...(routing.matchedProfile
+      ? { profileId: routing.matchedProfile.id, profileName: routing.matchedProfile.name }
+      : {}),
   };
 }
 

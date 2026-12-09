@@ -6,9 +6,7 @@ import {
   type DispatchCardData,
   type HubHostItem,
   type HubWorkerItem,
-  type PendingDispatchApproval,
 } from "../shared/contracts";
-import { DispatchApprovalCard } from "./dispatch-approval-card";
 import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
 import {
   PermissionRequestCard,
@@ -136,14 +134,6 @@ interface BotChatViewProps {
   configuredProvider: string;
   configuredThinkingOptionId: string;
   pendingUserText: string | null;
-  pendingDispatches?: PendingDispatchApproval[];
-  onResolvePendingDispatch?: (input: {
-    id: string;
-    approved: boolean;
-    provider?: string;
-    thinkingOptionId?: string;
-    reason?: string;
-  }) => Promise<{ ok: boolean; error?: string }>;
   hosts: HubHostItem[];
   dispatchedWorkers: HubWorkerItem[];
   chat: BotChatState;
@@ -733,6 +723,11 @@ const CompactDispatchRow = memo(function CompactDispatchRow({
   const location = data.hostLabel
     ? `${data.hostLabel} · ${data.workspaceName}`
     : data.workspaceName;
+  const providerSpec = data.provider?.trim() ?? "";
+  const slashIdx = providerSpec.indexOf("/");
+  const modelPart = slashIdx > 0 ? providerSpec.slice(slashIdx + 1) : "";
+  const shortModel = modelPart ? formatShortModelLabel(providerSpec.slice(0, slashIdx), modelPart) : "";
+  const modelBadge = [shortModel, data.thinkingOptionId?.trim()].filter(Boolean).join(" · ");
 
   return (
     <Pressable
@@ -823,7 +818,7 @@ const CompactDispatchRow = memo(function CompactDispatchRow({
             flexShrink: 1,
           }}
         >
-          {location}
+          {modelBadge ? `${modelBadge} · ${location}` : location}
         </Text>
         <Icon name="ArrowUpRight" size={12} color={theme.colors.foregroundMuted} />
       </View>
@@ -1945,8 +1940,6 @@ export function BotChatView({
   configuredProvider,
   configuredThinkingOptionId,
   pendingUserText,
-  pendingDispatches = [],
-  onResolvePendingDispatch,
   hosts,
   dispatchedWorkers,
   chat,
@@ -1986,8 +1979,7 @@ export function BotChatView({
     chat.entries.length > 0 ||
     Boolean(pendingUserText) ||
     isRunning ||
-    pendingPermissions.length > 0 ||
-    pendingDispatches.length > 0;
+    pendingPermissions.length > 0;
   const isHydrating =
     hubLoading || (Boolean(activeBotAgentId) && !chat.hydrated);
 
@@ -2737,18 +2729,6 @@ export function BotChatView({
               {chat.error}
             </Text>
           ) : null}
-
-          {pendingDispatches.length > 0 && onResolvePendingDispatch
-            ? pendingDispatches.map((pending) => (
-                <DispatchApprovalCard
-                  key={pending.id}
-                  pending={pending}
-                  theme={theme}
-                  compact={compact}
-                  onResolve={onResolvePendingDispatch}
-                />
-              ))
-            : null}
 
           {pendingPermissions.map((perm) => (
             <PermissionRequestCard
