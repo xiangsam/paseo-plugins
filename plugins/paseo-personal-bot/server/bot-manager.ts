@@ -10,11 +10,15 @@ import {
   BOT_ROLE_COMMANDER,
   BOT_ROLE_LABEL,
   BOT_TASK_TITLE_LABEL,
+  BOT_THREAD_KIND_LABEL,
+  BOT_THREAD_PROJECT_LABEL,
   getDelegatedParentAgentId,
   hasPendingSubagentCallback,
   isDelegatedSubagent,
+  normalizeProjectThreadKey,
   PERSONAL_BOT_CARD_KIND,
   type BotChatThread,
+  type BotThreadKind,
   type DispatchCardData,
   type DispatchCardStatus,
   type HubHostItem,
@@ -133,6 +137,45 @@ export async function resolvePreferredProvider(
 
 const normalizeDir = (p: string | null | undefined) => (p ?? "").replace(/[\\/]+$/, "");
 
+export function getCommanderThreadMeta(agent: {
+  title?: string | null;
+  labels?: Record<string, unknown> | null;
+}): {
+  threadKind: BotThreadKind;
+  projectKey: string | null;
+  projectName: string | null;
+} {
+  const labels = agent.labels && typeof agent.labels === "object" ? agent.labels : {};
+  const rawProject =
+    typeof labels[BOT_THREAD_PROJECT_LABEL] === "string"
+      ? labels[BOT_THREAD_PROJECT_LABEL].trim()
+      : "";
+  const rawKind =
+    typeof labels[BOT_THREAD_KIND_LABEL] === "string"
+      ? labels[BOT_THREAD_KIND_LABEL].trim()
+      : "";
+  const projectKey = normalizeProjectThreadKey(rawProject);
+  if (rawKind === "project" || projectKey) {
+    return {
+      threadKind: "project",
+      projectKey,
+      projectName: agent.title?.trim() || rawProject || projectKey,
+    };
+  }
+  if (rawKind === "custom") {
+    return {
+      threadKind: "custom",
+      projectKey: null,
+      projectName: null,
+    };
+  }
+  return {
+    threadKind: "general",
+    projectKey: null,
+    projectName: null,
+  };
+}
+
 export async function listCommanderAgents(paseo: PaseoApi): Promise<PaseoAgent[]> {
   const list = await paseo.agents.list({
     scope: "active",
@@ -146,12 +189,27 @@ export async function listCommanderAgents(paseo: PaseoApi): Promise<PaseoAgent[]
         !agent.archivedAt &&
         agent.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER,
     )
-    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    .sort((a, b) => {
+      const ma = getCommanderThreadMeta(a);
+      const mb = getCommanderThreadMeta(b);
+      const aGen = ma.threadKind === "general" ? 0 : 1;
+      const bGen = mb.threadKind === "general" ? 0 : 1;
+      if (aGen !== bGen) return aGen - bGen;
+      return Date.parse(b.updatedAt) - Date.parse(a.updatedAt);
+    });
+}
+
+export async function findGeneralCommanderAgent(paseo: PaseoApi): Promise<PaseoAgent | null> {
+  const commanders = await listCommanderAgents(paseo);
+  return (
+    commanders.find((a) => getCommanderThreadMeta(a).threadKind === "general") ??
+    commanders[0] ??
+    null
+  );
 }
 
 export async function findCommanderAgent(paseo: PaseoApi): Promise<PaseoAgent | null> {
-  const commanders = await listCommanderAgents(paseo);
-  return commanders[0] ?? null;
+  return findGeneralCommanderAgent(paseo);
 }
 
 /**
@@ -262,11 +320,34 @@ export async function createCommanderChat(
     thinkingOptionId?: string;
     replaceEmptyAgentId?: string;
     carryContext?: boolean;
+    mode?: "reset" | "thread";
+    threadKind?: BotThreadKind;
+    projectName?: string;
   },
-): Promise<{ workspaceId: string; agentId: string }> {
-  // Single-Thread Mode: collect all active commander sessions so we always keep strictly 1 thread.
+): Promise<{
+  workspaceId: string;
+  agentId: string;
+  title: string;
+  threadKind: BotThreadKind;
+  projectKey: string | null;
+}> {
   const existingCommanders = await listCommanderAgents(paseo).catch(() => [] as PaseoAgent[]);
-  const sourceAgentId = options?.replaceEmptyAgentId || existingCommanders[0]?.id;
+  const mode = options?.mode ?? "reset";
+  const targetExisting = options?.replaceEmptyAgentId
+    ? existingCommanders.find((a) => a.id === options.replaceEmptyAgentId) ?? null
+    : existingCommanders.find((a) => getCommanderThreadMeta(a).threadKind === "general") ??
+      existingCommanders[0] ??
+      null;
+  const sourceAgentId = options?.replaceEmptyAgentId || targetExisting?.id;
+  const inheritedMeta =
+    mode === "reset" && targetExisting ? getCommanderThreadMeta(targetExisting) : null;
+
+  const projectKey = normalizeProjectThreadKey(
+    options?.projectName ?? inheritedMeta?.projectKey ?? null,
+  );
+  const threadKind: BotThreadKind =
+    options?.threadKind ??
+    (projectKey ? "project" : inheritedMeta?.threadKind ?? (mode === "thread" ? "custom" : "general"));
 
   let handoffId: string | undefined;
   if (options?.carryContext && sourceAgentId) {
@@ -278,39 +359,172 @@ export async function createCommanderChat(
     }
   }
 
-  // Soft-archive all prior active commander chats (running workers automatically reroute to the new active thread)
-  const idsToArchive = new Set<string>(existingCommanders.map((a) => a.id));
-  if (options?.replaceEmptyAgentId) idsToArchive.add(options.replaceEmptyAgentId);
-  await Promise.all(
-    [...idsToArchive].map((id) =>
-      paseo.agents
-        .ref(id)
-        .archive()
-        .catch(() => undefined),
-    ),
-  );
+  // Only archive prior thread(s) when explicitly resetting a thread; sibling project/custom
+  // threads stay intact!
+  if (mode === "reset") {
+    const idsToArchive = new Set<string>();
+    if (options?.replaceEmptyAgentId) {
+      idsToArchive.add(options.replaceEmptyAgentId);
+    } else if (threadKind === "general") {
+      for (const a of existingCommanders) {
+        if (getCommanderThreadMeta(a).threadKind === "general") {
+          idsToArchive.add(a.id);
+        }
+      }
+    }
+    if (idsToArchive.size > 0) {
+      await Promise.all(
+        [...idsToArchive].map((id) =>
+          paseo.agents
+            .ref(id)
+            .archive()
+            .catch(() => undefined),
+        ),
+      );
+    }
+  }
 
   const workspace = await ensureBotBackgroundWorkspace(paseo, settings);
+  // Inherit active General thread's live provider/thinking when creating a new project thread
+  // without explicit overrides so all threads stay consistent with the user's chosen model.
+  const referenceAgent =
+    existingCommanders.find((a) => getCommanderThreadMeta(a).threadKind === "general") ??
+    existingCommanders[0] ??
+    null;
+  const inheritedProvider = referenceAgent?.provider
+    ? referenceAgent.model
+      ? `${referenceAgent.provider}/${referenceAgent.model}`
+      : referenceAgent.provider
+    : "";
   const provider = await resolvePreferredProvider(
     paseo,
-    options?.provider?.trim() || settings.provider,
+    options?.provider?.trim() || inheritedProvider || settings.provider,
   );
   const thinkingOptionId =
-    options?.thinkingOptionId?.trim() || settings.thinkingOptionId?.trim() || undefined;
+    options?.thinkingOptionId?.trim() ||
+    referenceAgent?.thinkingOptionId?.trim() ||
+    settings.thinkingOptionId?.trim() ||
+    undefined;
+
+  const resolvedTitle =
+    options?.title?.trim() ||
+    (threadKind === "project"
+      ? options?.projectName?.trim() || inheritedMeta?.projectName || projectKey || "Project"
+      : threadKind === "general"
+        ? settings.botName || "Vesper"
+        : "New Thread");
+
   const agent = await workspace.agents.create({
     config: {
       provider,
       ...(thinkingOptionId ? { thinkingOptionId } : {}),
     },
-    title: options?.title?.trim() || settings.botName || "Vesper",
+    title: resolvedTitle,
     labels: {
       [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
+      [BOT_THREAD_KIND_LABEL]: threadKind,
+      ...(projectKey ? { [BOT_THREAD_PROJECT_LABEL]: projectKey } : {}),
       ...(handoffId ? { [BOT_HANDOFF_ID_LABEL]: handoffId } : {}),
     },
   });
   return {
     workspaceId: workspace.id,
     agentId: agent.id,
+    title: resolvedTitle,
+    threadKind,
+    projectKey,
+  };
+}
+
+/**
+ * Finds or auto-creates a dedicated Vesper thread for a given project name
+ * (e.g. `hot_graphv3`, `anime_director`). Never archives existing sibling threads.
+ */
+export async function ensureProjectThread(
+  paseo: PaseoApi,
+  settings: PersonalBotSettings,
+  projectName: string,
+): Promise<{
+  workspaceId: string;
+  agentId: string;
+  title: string;
+  projectKey: string;
+  created: boolean;
+} | null> {
+  const projectKey = normalizeProjectThreadKey(projectName);
+  if (!projectKey) return null;
+
+  const commanders = await listCommanderAgents(paseo);
+  const existing = commanders.find(
+    (a) => getCommanderThreadMeta(a).projectKey === projectKey && Boolean(a.workspaceId),
+  );
+  if (existing && existing.workspaceId) {
+    return {
+      workspaceId: existing.workspaceId,
+      agentId: existing.id,
+      title: existing.title || projectName.trim() || projectKey,
+      projectKey,
+      created: false,
+    };
+  }
+
+  const displayTitle = projectName.trim().replace(/^#+\s*/, "") || projectKey;
+  const created = await createCommanderChat(paseo, settings, {
+    mode: "thread",
+    threadKind: "project",
+    projectName: displayTitle,
+    title: displayTitle,
+  });
+  return {
+    workspaceId: created.workspaceId,
+    agentId: created.agentId,
+    title: created.title,
+    projectKey,
+    created: true,
+  };
+}
+
+/**
+ * Routes a worker/report to its dedicated project thread when a canonical project name is
+ * known; otherwise falls back cleanly to the caller thread or General commander thread.
+ */
+export async function resolveCommanderThreadForProject(
+  paseo: PaseoApi,
+  settings: PersonalBotSettings,
+  projectName: string | null | undefined,
+  fallbackBotAgentId?: string | null,
+): Promise<{
+  agentId: string;
+  workspaceId?: string;
+  title: string;
+  projectKey: string | null;
+  created: boolean;
+} | null> {
+  if (projectName) {
+    const proj = await ensureProjectThread(paseo, settings, projectName).catch(() => null);
+    if (proj) return proj;
+  }
+  if (fallbackBotAgentId) {
+    const snap = await paseo.agents.ref(fallbackBotAgentId).refresh().catch(() => null);
+    if (snap?.agent && !snap.agent.archivedAt) {
+      const meta = getCommanderThreadMeta(snap.agent);
+      return {
+        agentId: snap.agent.id,
+        workspaceId: snap.agent.workspaceId ?? undefined,
+        title: snap.agent.title || settings.botName || "Vesper",
+        projectKey: meta.projectKey,
+        created: false,
+      };
+    }
+  }
+  const general = await ensureCommanderBot(paseo, settings).catch(() => null);
+  if (!general) return null;
+  return {
+    agentId: general.agentId,
+    workspaceId: general.workspaceId,
+    title: settings.botName || "Vesper",
+    projectKey: null,
+    created: general.created,
   };
 }
 
@@ -318,7 +532,7 @@ export async function ensureCommanderBot(
   paseo: PaseoApi,
   settings: PersonalBotSettings,
 ): Promise<{ workspaceId: string; agentId: string; created: boolean }> {
-  const existing = await findCommanderAgent(paseo);
+  const existing = await findGeneralCommanderAgent(paseo);
   if (existing && existing.workspaceId) {
     return {
       workspaceId: existing.workspaceId,
@@ -327,9 +541,13 @@ export async function ensureCommanderBot(
     };
   }
 
-  const created = await createCommanderChat(paseo, settings);
+  const created = await createCommanderChat(paseo, settings, {
+    mode: "thread",
+    threadKind: "general",
+  });
   return {
-    ...created,
+    workspaceId: created.workspaceId,
+    agentId: created.agentId,
     created: true,
   };
 }
@@ -413,7 +631,13 @@ export async function collectSingleHostState(
 
   const activeAgents = agentResult.entries
     .map((e) => e.agent)
-    .filter((a) => !a.archivedAt && !a.background && !isDelegatedSubagent(a));
+    .filter(
+      (a) =>
+        !a.archivedAt &&
+        !a.background &&
+        a.labels?.[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER &&
+        !isDelegatedSubagent(a),
+    );
 
   const isAgentEffectivelyRunning = (a: PaseoAgent): boolean =>
     a.status === "running" ||
@@ -430,11 +654,15 @@ export async function collectSingleHostState(
   };
 
   const wsNameById = new Map<string, string>();
+  const wsProjectById = new Map<string, string>();
   for (const ws of wsResult.entries) {
     wsNameById.set(
       ws.id,
       ws.title || ws.projectDisplayName || path.basename(ws.workspaceDirectory),
     );
+    if (ws.projectDisplayName) {
+      wsProjectById.set(ws.id, ws.projectDisplayName);
+    }
   }
 
   const agentsByWorkspace = new Map<string, PaseoAgent[]>();
@@ -517,6 +745,8 @@ export async function collectSingleHostState(
       agentId: a.id,
       workspaceId: a.workspaceId!,
       workspaceName: wsNameById.get(a.workspaceId!) ?? path.basename(a.cwd),
+      projectName: wsProjectById.get(a.workspaceId!) ?? null,
+      botAgentId: a.labels?.[BOT_DISPATCHED_BY_LABEL] ?? null,
       taskTitle: a.labels?.[BOT_TASK_TITLE_LABEL] || a.title || `Task ${a.id.slice(0, 7)}`,
       provider: a.model ? `${a.provider}/${a.model}` : a.provider,
       status: effectiveStatus(a),
@@ -665,15 +895,21 @@ export async function buildMultiHostHubState(
 
   const botChats: BotChatThread[] = commanderAgents
     .filter((a) => Boolean(a.workspaceId))
-    .slice(0, 15)
-    .map((a) => ({
-      agentId: a.id,
-      workspaceId: a.workspaceId!,
-      title: a.title || settings.botName || "Vesper",
-      status: a.status,
-      provider: a.model ? `${a.provider}/${a.model}` : a.provider,
-      updatedAt: a.updatedAt,
-    }));
+    .slice(0, 30)
+    .map((a) => {
+      const meta = getCommanderThreadMeta(a);
+      return {
+        agentId: a.id,
+        workspaceId: a.workspaceId!,
+        title: a.title || (meta.threadKind === "general" ? settings.botName || "Vesper" : meta.projectName || "Thread"),
+        status: a.status,
+        provider: a.model ? `${a.provider}/${a.model}` : a.provider,
+        updatedAt: a.updatedAt,
+        threadKind: meta.threadKind,
+        projectKey: meta.projectKey,
+        projectName: meta.projectName,
+      };
+    });
 
   return {
     bot:
@@ -1505,6 +1741,8 @@ export interface TrackedWorkerSummary {
   hostLabel: string;
   workspaceId: string;
   workspaceName: string;
+  projectName?: string | null;
+  botAgentId?: string;
   agentId: string;
   taskTitle: string;
   provider: string;
@@ -1544,6 +1782,7 @@ export function mergeTrackedWorkersIntoHub<
       hostLabel: string;
       workspaceId: string;
       workspaceName: string;
+      projectName: string | null;
       agent: NonNullable<HubWorkspaceItem["agents"]>[number];
     }
   >();
@@ -1555,6 +1794,7 @@ export function mergeTrackedWorkersIntoHub<
         hostLabel: ws.hostLabel,
         workspaceId: ws.id,
         workspaceName: ws.title,
+        projectName: ws.projectName || null,
         agent: ag,
       });
     }
@@ -1563,8 +1803,10 @@ export function mergeTrackedWorkersIntoHub<
   const merged = new Map<string, HubWorkerItem>();
   for (const w of hub.dispatchedWorkers) {
     const key = `${w.hostId}:${w.agentId}`;
+    const live = liveAgentByKey.get(key);
     merged.set(key, {
       ...w,
+      projectName: w.projectName ?? live?.projectName ?? null,
       taskTitle: sanitizeWorkerDisplayTitle(w.taskTitle, w.workspaceName, w.agentId),
     });
   }
@@ -1581,6 +1823,7 @@ export function mergeTrackedWorkersIntoHub<
       agentId: live.agent.agentId,
       workspaceId: live.workspaceId,
       workspaceName: live.workspaceName,
+      projectName: live.projectName,
       taskTitle: sanitizeWorkerDisplayTitle(
         live.agent.title,
         live.workspaceName,
@@ -1599,9 +1842,12 @@ export function mergeTrackedWorkersIntoHub<
 
     if (merged.has(key)) {
       const existing = merged.get(key)!;
-      if (justStarted && existing.status === "idle") {
-        merged.set(key, { ...existing, status: "running" });
-      }
+      merged.set(key, {
+        ...existing,
+        projectName: existing.projectName ?? live?.projectName ?? null,
+        botAgentId: t.botAgentId || existing.botAgentId || null,
+        ...(justStarted && existing.status === "idle" ? { status: "running" as const } : {}),
+      });
       continue;
     }
 
@@ -1614,6 +1860,8 @@ export function mergeTrackedWorkersIntoHub<
         agentId: t.agentId,
         workspaceId: live.workspaceId || t.workspaceId,
         workspaceName: live.workspaceName || t.workspaceName,
+        projectName: live.projectName,
+        botAgentId: t.botAgentId || null,
         taskTitle: sanitizeWorkerDisplayTitle(
           live.agent.title || t.taskTitle,
           live.workspaceName || t.workspaceName,
@@ -1630,6 +1878,8 @@ export function mergeTrackedWorkersIntoHub<
         agentId: t.agentId,
         workspaceId: t.workspaceId,
         workspaceName: t.workspaceName,
+        projectName: t.projectName ?? null,
+        botAgentId: t.botAgentId || null,
         taskTitle: sanitizeWorkerDisplayTitle(t.taskTitle, t.workspaceName, t.agentId),
         provider: t.provider,
         status: justStarted && t.lastStatus === "idle" ? "running" : t.lastStatus,
@@ -1653,6 +1903,50 @@ export function mergeTrackedWorkersIntoHub<
   };
 }
 
+export async function resolveProjectNameForWorker(
+  paseo: PaseoApi,
+  bridge: MultiHostBridge,
+  settings: PersonalBotSettings,
+  input: {
+    hostId?: string | null;
+    workspaceId?: string | null;
+    cwd?: string | null;
+    explicitProject?: string | null;
+  },
+): Promise<string | null> {
+  if (input.explicitProject && normalizeProjectThreadKey(input.explicitProject)) {
+    return input.explicitProject.trim().replace(/^#+\s*/, "");
+  }
+  if (input.hostId && input.workspaceId) {
+    try {
+      const { hosts } = await bridge.listKnownHosts(paseo);
+      const host = hosts.find((h) => h.serverId === input.hostId);
+      if (host && host.status === "online") {
+        const collected = await collectFromTargetHost(
+          paseo,
+          bridge,
+          host,
+          settings.staleWorkspaceHours,
+        );
+        const ws = collected?.workspaces.find((w) => w.id === input.workspaceId);
+        if (ws?.projectName && normalizeProjectThreadKey(ws.projectName)) {
+          return ws.projectName.trim();
+        }
+      }
+    } catch {
+      // Fall back to cwd basename
+    }
+  }
+  if (input.cwd) {
+    const cleaned = input.cwd.replace(/[\\/]+$/, "");
+    const base = path.basename(cleaned);
+    if (normalizeProjectThreadKey(base)) {
+      return base;
+    }
+  }
+  return null;
+}
+
 export async function discoverRunningRemoteWorkers(
   paseo: PaseoApi,
   bridge: MultiHostBridge,
@@ -1663,6 +1957,7 @@ export async function discoverRunningRemoteWorkers(
     hostLabel: string;
     workspaceId: string;
     workspaceName: string;
+    projectName?: string | null;
     agentId: string;
     botAgentId: string;
     taskTitle: string;
@@ -1676,8 +1971,22 @@ export async function discoverRunningRemoteWorkers(
     bridge.listKnownHosts(paseo),
     listCommanderAgents(paseo),
   ]);
-  const activeBotId = commanderAgents[0]?.id;
+  const activeBotId =
+    commanderAgents.find((a) => getCommanderThreadMeta(a).threadKind === "general")?.id ??
+    commanderAgents[0]?.id;
   if (!activeBotId) return [];
+
+  const threadByProjectKey = new Map<string, string>();
+  for (const a of commanderAgents) {
+    const key = getCommanderThreadMeta(a).projectKey;
+    if (key && !threadByProjectKey.has(key)) {
+      threadByProjectKey.set(key, a.id);
+    }
+  }
+  const matchBotForProject = (projectName: string | null | undefined): string => {
+    const pk = normalizeProjectThreadKey(projectName);
+    return (pk ? threadByProjectKey.get(pk) : undefined) ?? activeBotId;
+  };
 
   const remoteHosts = hosts.filter((h) => !h.isSelf && h.status === "online");
   if (remoteHosts.length === 0) return [];
@@ -1693,6 +2002,7 @@ export async function discoverRunningRemoteWorkers(
     hostLabel: string;
     workspaceId: string;
     workspaceName: string;
+    projectName?: string | null;
     agentId: string;
     botAgentId: string;
     taskTitle: string;
@@ -1720,8 +2030,9 @@ export async function discoverRunningRemoteWorkers(
         hostLabel: w.hostLabel,
         workspaceId: w.workspaceId,
         workspaceName: w.workspaceName,
+        projectName: w.projectName ?? null,
         agentId: w.agentId,
-        botAgentId: activeBotId,
+        botAgentId: matchBotForProject(w.projectName),
         taskTitle: sanitizeWorkerDisplayTitle(w.taskTitle, w.workspaceName, w.agentId),
         provider: w.provider,
         status: w.status,
@@ -1740,8 +2051,9 @@ export async function discoverRunningRemoteWorkers(
           hostLabel: ws.hostLabel,
           workspaceId: ws.id,
           workspaceName: ws.title,
+          projectName: ws.projectName || null,
           agentId: ag.agentId,
-          botAgentId: activeBotId,
+          botAgentId: matchBotForProject(ws.projectName),
           taskTitle: sanitizeWorkerDisplayTitle(ag.title, ws.title, ag.agentId),
           provider: ag.provider,
           status: ag.status,

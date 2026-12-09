@@ -47,10 +47,14 @@ import {
   createCommanderChat,
   discoverRunningRemoteWorkers,
   ensureCommanderBot,
+  ensureProjectThread,
+  getCommanderThreadMeta,
   inspectWorkerAcrossHosts,
   listCommanderAgents,
   mergeTrackedWorkersIntoHub,
   getPendingHandoff,
+  resolveCommanderThreadForProject,
+  resolveProjectNameForWorker,
 } from "./server/bot-manager";
 import {
   buildPersonalBotSystemPrompt,
@@ -82,6 +86,22 @@ export default function contribute(server: PluginServerContext) {
     reconcileRunning: async (paseo) => {
       const settings = await readSettings();
       return discoverRunningRemoteWorkers(paseo, bridge, settings);
+    },
+    resolveReportBotAgentId: async (paseo, settings, entry, cwd) => {
+      const projectName = await resolveProjectNameForWorker(paseo, bridge, settings, {
+        hostId: entry.hostId,
+        workspaceId: entry.workspaceId,
+        cwd,
+        explicitProject: entry.projectName,
+      });
+      if (!projectName) return null;
+      const routed = await resolveCommanderThreadForProject(
+        paseo,
+        settings,
+        projectName,
+        entry.botAgentId,
+      );
+      return routed?.agentId ?? null;
     },
     clearAttention: async ({ hostId, hostLabel, agentId }) => {
       const settings = await readSettings();
@@ -115,6 +135,10 @@ export default function contribute(server: PluginServerContext) {
       }
       const handoffId = request.labels?.[BOT_HANDOFF_ID_LABEL];
       const handoffContext = handoffId ? getPendingHandoff(handoffId) : undefined;
+      const threadMeta = getCommanderThreadMeta({
+        title: request.title,
+        labels: request.labels,
+      });
       const prompt = buildPersonalBotSystemPrompt(
         settings,
         memory?.content,
@@ -122,6 +146,11 @@ export default function contribute(server: PluginServerContext) {
         projects?.content,
         workerMonitor.listRecentDirectActivity(8),
         hostLabelsById,
+        {
+          title: request.title || settings.botName || "Vesper",
+          threadKind: threadMeta.threadKind,
+          projectName: threadMeta.projectName,
+        },
       );
       return {
         ...request,
@@ -261,10 +290,22 @@ export default function contribute(server: PluginServerContext) {
         return;
       }
 
-      const botAgentId =
+      const fallbackBotAgentId =
         localBotTurn?.botAgentId ||
         dispatchedBy ||
         (await listCommanderAgents(paseo).catch(() => []))[0]?.id;
+      const localProjectName = await resolveProjectNameForWorker(paseo, bridge, settings, {
+        hostId,
+        workspaceId,
+        cwd: agent.cwd,
+      }).catch(() => null);
+      const routedLocalThread = await resolveCommanderThreadForProject(
+        paseo,
+        settings,
+        localProjectName,
+        fallbackBotAgentId,
+      ).catch(() => null);
+      const botAgentId = routedLocalThread?.agentId || fallbackBotAgentId;
       if (!botAgentId || botAgentId === agent.id) return;
 
       const status: DispatchCardStatus =
@@ -581,24 +622,56 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(newBotChatRpc, async ({ title, provider, thinkingOptionId, replaceEmptyAgentId, carryContext }, { paseo }) => {
-    try {
-      const settings = await readSettings();
-      const created = await createCommanderChat(paseo, settings, {
+  server.handle(
+    newBotChatRpc,
+    async (
+      {
         title,
         provider,
         thinkingOptionId,
         replaceEmptyAgentId,
         carryContext,
-      });
-      return { ok: true, ...created };
-    } catch (error) {
-      return {
-        ok: false,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-  });
+        mode,
+        threadKind,
+        projectName,
+      },
+      { paseo },
+    ) => {
+      try {
+        const settings = await readSettings();
+        if (mode === "thread" && projectName?.trim()) {
+          const proj = await ensureProjectThread(paseo, settings, projectName.trim());
+          if (proj) {
+            return {
+              ok: true,
+              workspaceId: proj.workspaceId,
+              agentId: proj.agentId,
+              title: proj.title,
+              threadKind: "project" as const,
+              projectKey: proj.projectKey,
+              created: proj.created,
+            };
+          }
+        }
+        const created = await createCommanderChat(paseo, settings, {
+          title,
+          provider,
+          thinkingOptionId,
+          replaceEmptyAgentId,
+          carryContext,
+          mode,
+          threadKind,
+          projectName,
+        });
+        return { ok: true, created: true, ...created };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+  );
 
   server.handle(archiveBotChatRpc, async ({ agentId }, { paseo }) => {
     try {
@@ -831,9 +904,22 @@ export default function contribute(server: PluginServerContext) {
       workerMonitor.markInspected(input.hostId, input.agentId);
       workerMonitor.clearDirectActivity(input.hostId, input.agentId);
 
+      const handoffProjectName = await resolveProjectNameForWorker(paseo, bridge, settings, {
+        hostId: input.hostId,
+        workspaceId: resolvedWorkspaceId,
+        cwd: resolvedCwd,
+      }).catch(() => null);
+      const routedHandoffThread = await resolveCommanderThreadForProject(
+        paseo,
+        settings,
+        handoffProjectName,
+        botAgentId,
+      ).catch(() => null);
+      const targetBotAgentId = routedHandoffThread?.agentId || botAgentId;
+
       if (isActiveNow) {
         if (isLocal) {
-          workerMonitor.markLocalBotTurn(input.agentId, botAgentId, {
+          workerMonitor.markLocalBotTurn(input.agentId, targetBotAgentId, {
             localHostId: input.hostId,
             dispatchedPrompt: latestUser ?? null,
           });
@@ -843,8 +929,9 @@ export default function contribute(server: PluginServerContext) {
             hostLabel,
             workspaceId: resolvedWorkspaceId,
             workspaceName: resolvedWorkspaceName,
+            projectName: handoffProjectName,
             agentId: input.agentId,
-            botAgentId,
+            botAgentId: targetBotAgentId,
             taskTitle: resolvedTaskTitle,
             provider: resolvedProvider,
             observedRunning: true,
@@ -870,7 +957,7 @@ export default function contribute(server: PluginServerContext) {
         .filter((line): line is string => Boolean(line))
         .join("\n");
 
-      await paseo.agents.ref(botAgentId).send(handoffPrompt);
+      await paseo.agents.ref(targetBotAgentId).send(handoffPrompt);
       return { ok: true, managed: true, mode: "synced_idle" as const };
     } catch (error) {
       return {

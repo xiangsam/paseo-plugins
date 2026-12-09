@@ -7,6 +7,8 @@ export const BOT_DISPATCHED_BY_LABEL = "paseo-personal-bot.dispatched-by";
 export const BOT_TASK_TITLE_LABEL = "paseo-personal-bot.task-title";
 export const BOT_RISK_LEVEL_LABEL = "paseo-personal-bot.risk-level";
 export const BOT_HANDOFF_ID_LABEL = "paseo-personal-bot.handoff-id";
+export const BOT_THREAD_PROJECT_LABEL = "paseo-personal-bot.thread-project";
+export const BOT_THREAD_KIND_LABEL = "paseo-personal-bot.thread-kind";
 export const PASEO_PARENT_AGENT_LABEL = "paseo.parent-agent-id";
 export const PERSONAL_BOT_CARD_KIND = "personal-bot-dispatch-card";
 export const PERSONAL_BOT_HUB_SCREEN_ID = "personal-bot-hub";
@@ -60,6 +62,47 @@ export function isDelegatedSubagent(
   if (!agent) return false;
   if (agent.internal === true) return true;
   return getDelegatedParentAgentId(agent) !== null;
+}
+
+export const BotThreadKindSchema = z.enum(["general", "project", "custom"]);
+export type BotThreadKind = z.infer<typeof BotThreadKindSchema>;
+
+const GENERIC_PROJECT_KEYS = new Set([
+  "",
+  "general",
+  "tmp",
+  "temp",
+  "home",
+  "users",
+  "root",
+  "workspace",
+  "workspaces",
+  "personal-bot",
+  ".paseo",
+]);
+
+/**
+ * Normalizes a project display name / repo basename into a stable lowercase thread key
+ * (preserving underscores/hyphens so e.g. `hot_graphv3` and `anime_director` stay distinct).
+ * Returns null for generic/empty names that should stay in the General thread.
+ */
+export function normalizeProjectThreadKey(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw
+    .trim()
+    .replace(/^#+\s*/, "")
+    .replace(/[\\/]+$/, "");
+  if (!trimmed) return null;
+  const leaf = trimmed.includes("/") || trimmed.includes("\\")
+    ? trimmed.split(/[\\/]/).filter(Boolean).pop() ?? trimmed
+    : trimmed;
+  const key = leaf
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, "-")
+    .replace(/[^a-z0-9._\u4e00-\u9fff-]/g, "");
+  if (!key || GENERIC_PROJECT_KEYS.has(key)) return null;
+  return key;
 }
 
 export const SUBAGENT_CALLBACK_GRACE_MS = 45_000;
@@ -234,6 +277,8 @@ export const HubWorkerItemSchema = z.object({
   agentId: z.string(),
   workspaceId: z.string(),
   workspaceName: z.string(),
+  projectName: z.string().nullable().optional(),
+  botAgentId: z.string().nullable().optional(),
   taskTitle: z.string(),
   provider: z.string(),
   status: DispatchCardStatusSchema,
@@ -292,6 +337,9 @@ export const BotChatThreadSchema = z.object({
   status: z.string(),
   provider: z.string(),
   updatedAt: z.string(),
+  threadKind: BotThreadKindSchema.default("general"),
+  projectKey: z.string().nullable().optional(),
+  projectName: z.string().nullable().optional(),
 });
 export type BotChatThread = z.infer<typeof BotChatThreadSchema>;
 
@@ -353,11 +401,18 @@ export const newBotChatRpc = defineRpc({
     thinkingOptionId: z.string().optional(),
     replaceEmptyAgentId: z.string().optional(),
     carryContext: z.boolean().optional(),
+    mode: z.enum(["reset", "thread"]).optional(),
+    threadKind: BotThreadKindSchema.optional(),
+    projectName: z.string().optional(),
   }),
   output: z.object({
     ok: z.boolean(),
     workspaceId: z.string().optional(),
     agentId: z.string().optional(),
+    title: z.string().optional(),
+    threadKind: BotThreadKindSchema.optional(),
+    projectKey: z.string().nullable().optional(),
+    created: z.boolean().optional(),
     error: z.string().optional(),
   }),
 });

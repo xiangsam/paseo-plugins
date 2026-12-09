@@ -59,6 +59,7 @@ export interface TrackedRemoteWorker {
   hostLabel: string;
   workspaceId: string;
   workspaceName: string;
+  projectName?: string | null;
   agentId: string;
   botAgentId: string;
   taskTitle: string;
@@ -95,6 +96,7 @@ export interface TrackRemoteWorkerInput {
   hostLabel?: string;
   workspaceId?: string;
   workspaceName?: string;
+  projectName?: string | null;
   agentId: string;
   botAgentId: string;
   taskTitle?: string;
@@ -118,6 +120,7 @@ export interface ObservedRemoteWorker {
   hostLabel: string;
   workspaceId: string;
   workspaceName: string;
+  projectName?: string | null;
   agentId: string;
   botAgentId: string;
   taskTitle: string;
@@ -140,6 +143,12 @@ export interface RemoteWorkerMonitorOptions {
   inspectWorker?: typeof inspectWorkerAcrossHosts;
   appendCard?: typeof appendDispatchCard;
   reconcileRunning?: (paseo: PaseoApi) => Promise<ObservedRemoteWorker[]>;
+  resolveReportBotAgentId?: (
+    paseo: PaseoApi,
+    settings: PersonalBotSettings,
+    entry: TrackedRemoteWorker,
+    cwd?: string | null,
+  ) => Promise<string | null>;
   clearAttention?: (input: {
     hostId: string;
     hostLabel: string;
@@ -183,6 +192,14 @@ export class RemoteWorkerMonitor {
   private loadPromise: Promise<void> | null = null;
   private persistChain: Promise<void> = Promise.resolve();
   private reconcileRunningFn: ((paseo: PaseoApi) => Promise<ObservedRemoteWorker[]>) | null;
+  private resolveReportBotAgentIdFn:
+    | ((
+        paseo: PaseoApi,
+        settings: PersonalBotSettings,
+        entry: TrackedRemoteWorker,
+        cwd?: string | null,
+      ) => Promise<string | null>)
+    | null;
 
   private readonly storagePath: string;
   private readonly managedStoragePath: string;
@@ -223,11 +240,25 @@ export class RemoteWorkerMonitor {
     this.inspectWorkerFn = options?.inspectWorker ?? inspectWorkerAcrossHosts;
     this.appendCardFn = options?.appendCard ?? appendDispatchCard;
     this.reconcileRunningFn = options?.reconcileRunning ?? null;
+    this.resolveReportBotAgentIdFn = options?.resolveReportBotAgentId ?? null;
     this.clearAttentionFn = options?.clearAttention ?? null;
   }
 
   setReconcileRunning(fn: ((paseo: PaseoApi) => Promise<ObservedRemoteWorker[]>) | null): void {
     this.reconcileRunningFn = fn;
+  }
+
+  setResolveReportBotAgentId(
+    fn:
+      | ((
+          paseo: PaseoApi,
+          settings: PersonalBotSettings,
+          entry: TrackedRemoteWorker,
+          cwd?: string | null,
+        ) => Promise<string | null>)
+      | null,
+  ): void {
+    this.resolveReportBotAgentIdFn = fn;
   }
 
   listTracked(): TrackedRemoteWorker[] {
@@ -701,6 +732,7 @@ export class RemoteWorkerMonitor {
               hostLabel: entry.hostLabel || entry.hostId,
               workspaceId: entry.workspaceId || "",
               workspaceName: entry.workspaceName || entry.workspaceId || "workspace",
+              projectName: entry.projectName ?? null,
               agentId: entry.agentId,
               botAgentId: entry.botAgentId,
               taskTitle: entry.taskTitle || `Task ${entry.agentId.slice(0, 7)}`,
@@ -907,6 +939,7 @@ export class RemoteWorkerMonitor {
       workspaceId: worker.workspaceId || prev?.workspaceId || "",
       workspaceName:
         worker.workspaceName || prev?.workspaceName || worker.workspaceId || "workspace",
+      projectName: worker.projectName ?? prev?.projectName ?? null,
       agentId: worker.agentId,
       botAgentId: worker.botAgentId || prev?.botAgentId || "",
       taskTitle: worker.taskTitle || prev?.taskTitle || `Task ${worker.agentId.slice(0, 7)}`,
@@ -980,6 +1013,7 @@ export class RemoteWorkerMonitor {
         hostLabel: w.hostLabel || w.hostId,
         workspaceId: w.workspaceId || "",
         workspaceName: w.workspaceName || w.workspaceId || "workspace",
+        projectName: w.projectName ?? null,
         agentId: w.agentId,
         botAgentId: w.botAgentId,
         taskTitle: w.taskTitle || `Task ${w.agentId.slice(0, 7)}`,
@@ -1282,6 +1316,21 @@ export class RemoteWorkerMonitor {
         const eventKey = `${entry.roundId}:${remoteUpdatedAt ?? nextStatus}:${pendingPermissions}`;
 
         const isExternal = entry.source === "external";
+
+        // Auto-route managed worker reports into their project's dedicated Vesper thread
+        // (creating the project thread on demand when needed).
+        if (!isExternal && this.resolveReportBotAgentIdFn) {
+          const routedBotId = await this.resolveReportBotAgentIdFn(
+            this.livePaseo,
+            settings,
+            entry,
+            typeof record.cwd === "string" ? record.cwd : null,
+          ).catch(() => null);
+          if (routedBotId && routedBotId !== entry.botAgentId) {
+            entry.botAgentId = routedBotId;
+            mutated = true;
+          }
+        }
 
         if (nextStatus === "needs_input") {
           const statusChanged = nextStatus !== entry.lastStatus;

@@ -1,0 +1,321 @@
+import assert from "node:assert/strict";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import {
+  BOT_ROLE_COMMANDER,
+  BOT_ROLE_LABEL,
+  BOT_THREAD_KIND_LABEL,
+  BOT_THREAD_PROJECT_LABEL,
+  DEFAULT_PERSONAL_BOT_SETTINGS,
+  normalizeProjectThreadKey,
+  type DispatchCardData,
+  type PersonalBotSettings,
+} from "../shared/contracts";
+import {
+  createCommanderChat,
+  ensureProjectThread,
+  getCommanderThreadMeta,
+  listCommanderAgents,
+  resolveCommanderThreadForProject,
+} from "../server/bot-manager";
+import { CommanderWaker } from "../server/commander-wake";
+import { MultiHostBridge } from "../server/host-bridge";
+import { RemoteWorkerMonitor } from "../server/worker-monitor";
+
+type PaseoApi = PluginHandlerContext["paseo"];
+
+interface FakeAgent {
+  id: string;
+  workspaceId: string;
+  title: string;
+  provider: string;
+  model?: string;
+  thinkingOptionId?: string;
+  status: string;
+  updatedAt: string;
+  archivedAt: string | null;
+  background?: boolean;
+  labels: Record<string, string>;
+}
+
+function makeFakeMultiThreadPaseo(initialAgents: FakeAgent[]) {
+  const agents = [...initialAgents];
+  let seq = 1;
+  const sentByAgent: Array<{ agentId: string; prompt: string }> = [];
+
+  const paseo = {
+    hosts: {
+      list: async () => ({
+        self: { serverId: "srv_local", label: "Mac", status: "online" },
+        hosts: [],
+      }),
+    },
+    providers: {
+      snapshot: async () => ({ entries: [{ provider: "pi", models: [] }] }),
+    },
+    workspaces: {
+      list: async () => ({
+        entries: [
+          {
+            id: "wks_bot_bg",
+            title: "Vesper",
+            background: true,
+            workspaceDirectory: path.join(os.homedir(), ".paseo", "personal-bot"),
+            projectRootPath: path.join(os.homedir(), ".paseo", "personal-bot"),
+          },
+        ],
+      }),
+      ref: () => ({
+        id: "wks_bot_bg",
+        setTitle: async () => undefined,
+        agents: {
+          create: async (opts: {
+            title?: string;
+            config?: { provider?: string; thinkingOptionId?: string };
+            labels?: Record<string, string>;
+          }) => {
+            const id = `thread-${seq++}`;
+            const rawProv = opts.config?.provider || "pi/opus-5.5";
+            const slash = rawProv.indexOf("/");
+            const created: FakeAgent = {
+              id,
+              workspaceId: "wks_bot_bg",
+              title: opts.title || "Vesper",
+              provider: slash > 0 ? rawProv.slice(0, slash) : rawProv,
+              model: slash > 0 ? rawProv.slice(slash + 1) : undefined,
+              thinkingOptionId: opts.config?.thinkingOptionId,
+              status: "idle",
+              updatedAt: new Date(Date.parse("2026-12-09T11:00:00Z") + seq * 1_000).toISOString(),
+              archivedAt: null,
+              background: true,
+              labels: { ...(opts.labels ?? {}) },
+            };
+            agents.push(created);
+            return created;
+          },
+        },
+      }),
+      create: async () => {
+        throw new Error("Should reuse existing background workspace");
+      },
+    },
+    agents: {
+      list: async () => ({
+        entries: agents.map((a) => ({ agent: a })),
+      }),
+      ref: (id: string) => ({
+        refresh: async () => ({
+          agent: agents.find((a) => a.id === id) ?? null,
+        }),
+        archive: async () => {
+          const hit = agents.find((a) => a.id === id);
+          if (hit) hit.archivedAt = new Date().toISOString();
+        },
+        send: async (prompt: string) => {
+          sentByAgent.push({ agentId: id, prompt });
+        },
+        timeline: {
+          refetch: async () => ({ entries: [] }),
+          append: async () => undefined,
+        },
+      }),
+    },
+  } as unknown as PaseoApi;
+
+  return { paseo, agents, sentByAgent };
+}
+
+describe("Project Threads & Auto-Routing", () => {
+  it("normalizes project thread keys cleanly and rejects generic folder names", () => {
+    assert.equal(normalizeProjectThreadKey("hot_graphv3"), "hot_graphv3");
+    assert.equal(normalizeProjectThreadKey(" #Anime_Director "), "anime_director");
+    assert.equal(
+      normalizeProjectThreadKey("/cfs/cfs-5bc2db4be/samtihuang/event_relation/"),
+      "event_relation",
+    );
+    assert.equal(normalizeProjectThreadKey("General"), null);
+    assert.equal(normalizeProjectThreadKey("/tmp"), null);
+    assert.equal(normalizeProjectThreadKey("~/.paseo/personal-bot"), null);
+  });
+
+  it("auto-creates and reuses per-project threads without archiving General or sibling threads", async () => {
+    const settings: PersonalBotSettings = {
+      ...DEFAULT_PERSONAL_BOT_SETTINGS,
+      provider: "pi/opus-5.5",
+      thinkingOptionId: "medium",
+    };
+    const { paseo, agents } = makeFakeMultiThreadPaseo([
+      {
+        id: "bot-general",
+        workspaceId: "wks_bot_bg",
+        title: "Vesper",
+        provider: "pi",
+        model: "opus-5.5",
+        thinkingOptionId: "medium",
+        status: "idle",
+        updatedAt: "2026-12-09T10:00:00Z",
+        archivedAt: null,
+        background: true,
+        labels: { [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER },
+      },
+    ]);
+
+    const t1 = await ensureProjectThread(paseo, settings, "hot_graphv3");
+    assert.ok(t1);
+    assert.equal(t1.created, true);
+    assert.equal(t1.projectKey, "hot_graphv3");
+    assert.equal(t1.title, "hot_graphv3");
+
+    // Second call with path form reuses the exact same thread!
+    const t1Again = await ensureProjectThread(
+      paseo,
+      settings,
+      "/cfs/cfs-5bc2db4be/samtihuang/hot_graphv3",
+    );
+    assert.ok(t1Again);
+    assert.equal(t1Again.created, false);
+    assert.equal(t1Again.agentId, t1.agentId);
+
+    // Create sibling project thread -> General & hot_graphv3 remain unarchived!
+    const t2 = await ensureProjectThread(paseo, settings, "anime_director");
+    assert.ok(t2);
+    assert.equal(t2.created, true);
+    assert.notEqual(t2.agentId, t1.agentId);
+
+    const active = await listCommanderAgents(paseo);
+    assert.equal(active.length, 3);
+    // General is ALWAYS pinned first, followed by project threads newest-first
+    assert.equal(active[0]!.id, "bot-general");
+    assert.equal(getCommanderThreadMeta(active[0]!).threadKind, "general");
+    assert.equal(active[1]!.id, t2.agentId);
+    assert.equal(active[2]!.id, t1.agentId);
+
+    // Resetting ONLY hot_graphv3 preserves General and anime_director and keeps project label!
+    const resetRes = await createCommanderChat(paseo, settings, {
+      mode: "reset",
+      replaceEmptyAgentId: t1.agentId,
+    });
+    assert.equal(resetRes.threadKind, "project");
+    assert.equal(resetRes.projectKey, "hot_graphv3");
+    const activeAfterReset = await listCommanderAgents(paseo);
+    assert.equal(activeAfterReset.length, 3);
+    assert.ok(activeAfterReset.some((a) => a.id === "bot-general"));
+    assert.ok(activeAfterReset.some((a) => a.id === t2.agentId));
+    assert.ok(activeAfterReset.some((a) => a.id === resetRes.agentId));
+    assert.equal(agents.find((a) => a.id === t1.agentId)?.archivedAt !== null, true);
+  });
+
+  it("auto-routes managed worker completion cards & wakes into the worker's project thread", async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "pb-thread-route-"));
+    const storagePath = path.join(dir, "tracked-workers.json");
+    const settings: PersonalBotSettings = {
+      ...DEFAULT_PERSONAL_BOT_SETTINGS,
+      provider: "pi/opus-5.5",
+    };
+    const { paseo, sentByAgent } = makeFakeMultiThreadPaseo([
+      {
+        id: "bot-general",
+        workspaceId: "wks_bot_bg",
+        title: "Vesper",
+        provider: "pi",
+        model: "opus-5.5",
+        status: "idle",
+        updatedAt: "2026-12-09T10:00:00Z",
+        archivedAt: null,
+        background: true,
+        labels: {
+          [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
+          [BOT_THREAD_KIND_LABEL]: "general",
+        },
+      },
+    ]);
+
+    const cardsByBot: Array<{ botAgentId: string; card: DispatchCardData }> = [];
+    const bridge = new MultiHostBridge();
+    const waker = new CommanderWaker({ coalesceMs: 0 });
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      { send: async () => ({ delivered: true, id: "n1" }) as never },
+      waker,
+      {
+        storagePath,
+        pollIntervalMs: 60_000,
+        inspectWorker: async () => ({
+          hostId: "srv_dev",
+          hostLabel: "VM-8-247-tencentos",
+          agentId: "worker-anime-1",
+          workspaceId: "wks_anime",
+          cwd: "/cfs/samtihuang/anime_director",
+          provider: "claude",
+          model: "opus-5.5",
+          title: "Fix portrait mismatch",
+          labels: {},
+          archivedAt: null,
+          status: "idle",
+          requiresAttention: false,
+          attentionReason: null,
+          pendingPermissions: 0,
+          activeSubagentCount: 0,
+          backgroundWorkCount: 0,
+          updatedAt: "2026-12-09T11:15:00Z",
+          recentMessages: [
+            { type: "user_message", text: "Fix the 2 portrait mismatches" },
+            { type: "assistant_message", text: "Fixed both portrait bindings and verified." },
+          ],
+        }),
+        appendCard: async (_p, botAgentId, card) => {
+          cardsByBot.push({ botAgentId, card });
+        },
+        resolveReportBotAgentId: async (p, s, entry) => {
+          const routed = await resolveCommanderThreadForProject(
+            p,
+            s,
+            entry.projectName,
+            entry.botAgentId,
+          );
+          return routed?.agentId ?? null;
+        },
+      },
+    );
+
+    try {
+      monitor.attachPaseo(paseo);
+      // Dispatched initially from General with projectName="anime_director"
+      monitor.track({
+        hostId: "srv_dev",
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: "wks_anime",
+        workspaceName: "mvp-vlm",
+        projectName: "anime_director",
+        agentId: "worker-anime-1",
+        botAgentId: "bot-general",
+        taskTitle: "Fix portrait mismatch",
+        provider: "claude/opus-5.5",
+        observedRunning: true,
+        dispatchedPrompt: "Fix the 2 portrait mismatches",
+      });
+
+      await monitor.pollNow();
+
+      // Auto-created anime_director project thread and routed BOTH card & wake there (NOT bot-general!)
+      assert.equal(cardsByBot.length, 1);
+      assert.notEqual(cardsByBot[0]!.botAgentId, "bot-general");
+      assert.equal(sentByAgent.length, 1);
+      assert.equal(sentByAgent[0]!.agentId, cardsByBot[0]!.botAgentId);
+
+      const active = await listCommanderAgents(paseo);
+      const animeThread = active.find((a) => a.id === cardsByBot[0]!.botAgentId);
+      assert.ok(animeThread);
+      assert.equal(animeThread.labels[BOT_THREAD_PROJECT_LABEL], "anime_director");
+    } finally {
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+});

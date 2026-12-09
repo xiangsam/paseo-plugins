@@ -9,16 +9,19 @@ import {
 } from "@getpaseo/plugin/client";
 import { Icon, ProviderIcon, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { Component, type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Platform, Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, useWindowDimensions, View } from "react-native";
 import {
   archiveAgentRpc,
+  archiveBotChatRpc,
   archiveWorkspaceRpc,
   type BotChatThread,
   getHubStateRpc,
   type HubHostItem,
+  type HubProjectItem,
   type HubWorkerItem,
   type HubWorkspaceItem,
   newBotChatRpc,
+  normalizeProjectThreadKey,
   personalBotSettings,
   registerAppHostsRpc,
   sendToBotRpc,
@@ -33,6 +36,11 @@ import type { MarkdownEntityIndex } from "./markdown";
 import { MemoryTab } from "./memory-tab";
 import type { ModelChoice, ThinkingChoice } from "./model-picker";
 import { RoutinesTab } from "./routines-tab";
+import {
+  computeThreadMetrics,
+  ThreadsCardContent,
+  ThreadsSheetModal,
+} from "./threads-panel";
 import { messages } from "./translations";
 import { usePaseoTypography } from "./typography";
 import { seedEmptyBotChatCache, useBotChat } from "./use-bot-chat";
@@ -62,6 +70,7 @@ interface HubData {
   };
   dispatchedWorkers: HubWorkerItem[];
   workspaces: HubWorkspaceItem[];
+  projects: HubProjectItem[];
 }
 
 function formatAge(iso: string | null): string {
@@ -77,6 +86,47 @@ function formatAge(iso: string | null): string {
 // Module-level warm cache so switching back into Personal Bot never flashes empty or re-scrolls from top
 const hubStateCache = new Map<string, HubData>();
 const selectedBotCache = new Map<string, string>();
+const THREAD_READ_STORAGE_KEY = "paseo-personal-bot:thread-read-at";
+const threadReadMemoryCache = new Map<string, number>();
+
+function loadPersistedThreadReadAt(): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [k, v] of threadReadMemoryCache.entries()) out[k] = v;
+  if (Platform.OS === "web") {
+    try {
+      const storage = (globalThis as { localStorage?: Storage }).localStorage;
+      const raw = storage?.getItem(THREAD_READ_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object") {
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof v === "number" && Number.isFinite(v)) {
+              out[k] = Math.max(out[k] ?? 0, v);
+              threadReadMemoryCache.set(k, out[k]!);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore storage failures
+    }
+  }
+  return out;
+}
+
+function savePersistedThreadReadAt(map: Record<string, number>): void {
+  for (const [k, v] of Object.entries(map)) {
+    threadReadMemoryCache.set(k, v);
+  }
+  if (Platform.OS === "web") {
+    try {
+      const storage = (globalThis as { localStorage?: Storage }).localStorage;
+      storage?.setItem(THREAD_READ_STORAGE_KEY, JSON.stringify(map));
+    } catch {
+      // Ignore storage failures
+    }
+  }
+}
 
 function withColorAlpha(color: string, alpha: number): string {
   const trimmed = color.trim();
@@ -179,11 +229,13 @@ export function PersonalBotHubScreen({
 }: PluginScreenProps) {
   const { t } = useTranslation(messages);
   const typography = usePaseoTypography(layout.compact);
+  const { width: windowWidth } = useWindowDimensions();
   const toast = useToast();
   const appHosts = useHosts();
   const registerAppHosts = useRpc(registerAppHostsRpc);
   const fetchHub = useRpc(getHubStateRpc);
   const createNewChat = useRpc(newBotChatRpc);
+  const archiveBotChat = useRpc(archiveBotChatRpc);
   const sendToBot = useRpc(sendToBotRpc);
   const archiveWorkspace = useRpc(archiveWorkspaceRpc);
   const archiveAgent = useRpc(archiveAgentRpc);
@@ -196,6 +248,12 @@ export function PersonalBotHubScreen({
 
   const [tab, setTab] = useState<HubTab>("chat");
   const [confirmReset, setConfirmReset] = useState(false);
+  const [threadsCollapsed, setThreadsCollapsed] = useState(false);
+  const [threadsSheetOpen, setThreadsSheetOpen] = useState(false);
+  const [lastReadAtByThread, setLastReadAtByThread] = useState<Record<string, number>>(() =>
+    loadPersistedThreadReadAt(),
+  );
+  const canFloatThreadsRight = !layout.compact && windowWidth >= 1120;
   const [selectedHostId, setSelectedHostId] = useState<string>("all");
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
   const [filePreviewTarget, setFilePreviewTarget] = useState<FilePreviewRequest | null>(null);
@@ -241,9 +299,33 @@ export function PersonalBotHubScreen({
         summary: res.summary,
         dispatchedWorkers: res.dispatchedWorkers,
         workspaces: res.workspaces,
+        projects: res.projects ?? [],
       };
       hubStateCache.set(host.id, nextHub);
       setData(nextHub);
+      // Seed read baseline for threads observed on first load so historical threads don't
+      // falsely show unread dots, while newly created/updated threads DO light up!
+      setLastReadAtByThread((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const th of res.botChats) {
+          if (next[th.agentId] === undefined) {
+            const updatedMs = Date.parse(th.updatedAt);
+            const baseline =
+              Object.keys(prev).length === 0
+                ? Number.isFinite(updatedMs)
+                  ? updatedMs
+                  : Date.now()
+                : Number.isFinite(updatedMs)
+                  ? Math.max(0, updatedMs - 2_000)
+                  : 1;
+            next[th.agentId] = baseline;
+            changed = true;
+          }
+        }
+        if (changed) savePersistedThreadReadAt(next);
+        return changed ? next : prev;
+      });
       setSelectedBotAgentId((prev) => {
         const chosen =
           prev && res.botChats.some((c) => c.agentId === prev)
@@ -261,8 +343,72 @@ export function PersonalBotHubScreen({
     void loadHub();
   }, [appHostsSig, loadHub]);
 
+  // Keep thread list, unread dots, and running worker badges fresh while viewing Chat
+  useEffect(() => {
+    if (tab !== "chat") return;
+    const timer = setInterval(() => {
+      void loadHub();
+    }, 12_000);
+    return () => clearInterval(timer);
+  }, [loadHub, tab]);
+
   const activeBotAgentId = selectedBotAgentId ?? data?.bot?.agentId ?? null;
+  const botThreads = data?.botChats ?? [];
+  const activeThread = useMemo(
+    () => botThreads.find((th) => th.agentId === activeBotAgentId) ?? botThreads[0] ?? null,
+    [activeBotAgentId, botThreads],
+  );
   const chat = useBotChat(host.id, activeBotAgentId);
+
+  // Mark active thread as read whenever selected or receiving new messages while open
+  useEffect(() => {
+    if (!activeBotAgentId || tab !== "chat") return;
+    const now = Date.now();
+    const threadUpdatedMs = activeThread ? Date.parse(activeThread.updatedAt) : now;
+    const targetMs = Math.max(now, Number.isFinite(threadUpdatedMs) ? threadUpdatedMs : now);
+    setLastReadAtByThread((prev) => {
+      if ((prev[activeBotAgentId] ?? 0) >= targetMs - 500) return prev;
+      const next = { ...prev, [activeBotAgentId]: targetMs };
+      savePersistedThreadReadAt(next);
+      return next;
+    });
+  }, [activeBotAgentId, activeThread, chat.entries.length, tab]);
+
+  const threadMetricsMap = useMemo(
+    () =>
+      computeThreadMetrics(
+        botThreads,
+        data?.dispatchedWorkers ?? [],
+        activeBotAgentId,
+        lastReadAtByThread,
+      ),
+    [activeBotAgentId, botThreads, data?.dispatchedWorkers, lastReadAtByThread],
+  );
+
+  const otherThreadsUnreadCount = useMemo(() => {
+    let count = 0;
+    for (const [id, m] of threadMetricsMap.entries()) {
+      if (id !== activeBotAgentId && (m.hasUnread || m.needsInputWorkers > 0)) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [activeBotAgentId, threadMetricsMap]);
+
+  // Show only workers belonging to the active project thread when inside a project thread;
+  // in General (or custom) thread, show all active workers across projects.
+  const scopedDispatchedWorkers = useMemo(() => {
+    const all = data?.dispatchedWorkers ?? [];
+    if (!activeThread || activeThread.threadKind !== "project" || !activeThread.projectKey) {
+      return all;
+    }
+    const key = activeThread.projectKey;
+    return all.filter(
+      (w) =>
+        w.botAgentId === activeThread.agentId ||
+        normalizeProjectThreadKey(w.projectName) === key,
+    );
+  }, [activeThread, data?.dispatchedWorkers]);
 
   // Refresh hub state whenever the commander transitions running -> idle (e.g. after dispatching
   // or messaging a worker, or after an auto-report finishes) so LiveWorkerStrip stays current.
@@ -429,6 +575,87 @@ export function PersonalBotHubScreen({
       workspacesById,
     };
   }, [data?.dispatchedWorkers, data?.workspaces, host.id]);
+
+  const handleSelectThread = useCallback(
+    (agentId: string) => {
+      setConfirmReset(false);
+      setPendingUserText(null);
+      setFailedSend(null);
+      selectedBotCache.set(host.id, agentId);
+      setSelectedBotAgentId(agentId);
+      setTab("chat");
+      setLastReadAtByThread((prev) => {
+        const next = { ...prev, [agentId]: Date.now() };
+        savePersistedThreadReadAt(next);
+        return next;
+      });
+    },
+    [host.id],
+  );
+
+  const handleCreateProjectThread = useCallback(
+    async (input: { title: string; projectName?: string }) => {
+      setBusy(true);
+      try {
+        const res = await createNewChat({
+          mode: "thread",
+          title: input.title,
+          ...(input.projectName
+            ? { projectName: input.projectName, threadKind: "project" as const }
+            : { threadKind: "custom" as const }),
+        });
+        if (!res.ok || !res.agentId) {
+          toast.error(res.error ?? "Failed to create thread");
+          return;
+        }
+        if (res.created) {
+          seedEmptyBotChatCache(host.id, res.agentId);
+        }
+        selectedBotCache.set(host.id, res.agentId);
+        setSelectedBotAgentId(res.agentId);
+        setPendingUserText(null);
+        setTab("chat");
+        setLastReadAtByThread((prev) => {
+          const next = { ...prev, [res.agentId!]: Date.now() };
+          savePersistedThreadReadAt(next);
+          return next;
+        });
+        toast.show(`${t("threadCreatedToast" as never)}: ${res.title || input.title}`, {
+          variant: "success",
+        });
+        await loadHub();
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [createNewChat, host.id, loadHub, t, toast],
+  );
+
+  const handleArchiveThread = useCallback(
+    async (agentId: string) => {
+      setBusy(true);
+      try {
+        const res = await archiveBotChat({ agentId });
+        if (!res.ok) {
+          toast.error(res.error ?? "Failed to archive thread");
+          return;
+        }
+        if (res.nextAgentId) {
+          selectedBotCache.set(host.id, res.nextAgentId);
+          setSelectedBotAgentId(res.nextAgentId);
+        }
+        toast.show(t("threadArchivedToast" as never), { variant: "success" });
+        await loadHub();
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : String(error));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [archiveBotChat, host.id, loadHub, t, toast],
+  );
 
   const handleNewThread = useCallback(async () => {
     if (chat.entries.length === 0 && !pendingUserText) {
@@ -709,42 +936,88 @@ export function PersonalBotHubScreen({
         </ComposerBridgeBoundary>
       ) : null}
 
-      {/* Tab 1: Full-height embedded chat */}
+      {/* Tab 1: Full-height embedded chat + optional floating top-right Threads card */}
       {tab === "chat" ? (
-        <BotChatView
-          theme={theme}
-          compact={layout.compact}
-          hubLoading={data === null}
-          botName={botName}
-          botHostId={host.id}
-          activeBotAgentId={activeBotAgentId}
-          configuredProvider={
-            settingsState.status === "ready" ? settingsState.values.provider : ""
-          }
-          configuredThinkingOptionId={
-            settingsState.status === "ready" ? settingsState.values.thinkingOptionId : ""
-          }
-          pendingUserText={pendingUserText}
-          hosts={hosts}
-          dispatchedWorkers={data?.dispatchedWorkers ?? []}
-          chat={chat}
-          busy={busy}
-          onSend={handleSendPrompt}
-          entityIndex={markdownEntityIndex}
-          insertRequest={composerInsert}
-          failedSend={failedSend}
-          onRetryFailedSend={() => {
-            if (failedSend) {
-              void handleSendPrompt(failedSend.text);
+        <View style={{ flex: 1, position: "relative" }}>
+          <BotChatView
+            theme={theme}
+            compact={layout.compact}
+            hubLoading={data === null}
+            botName={botName}
+            botHostId={host.id}
+            activeBotAgentId={activeBotAgentId}
+            configuredProvider={
+              settingsState.status === "ready" ? settingsState.values.provider : ""
             }
-          }}
-          onDismissFailedSend={() => setFailedSend(null)}
-          onSelectModel={(choice) => void handleSelectModel(choice)}
-          onSelectThinking={(choice) => void handleSelectThinking(choice)}
-          onOpenWorker={openWorkerPreservingSidebar}
-          onOpenWorkspace={openWorkspacePreservingSidebar}
-          onOpenFile={(target) => setFilePreviewTarget(target)}
-        />
+            configuredThinkingOptionId={
+              settingsState.status === "ready" ? settingsState.values.thinkingOptionId : ""
+            }
+            pendingUserText={pendingUserText}
+            hosts={hosts}
+            dispatchedWorkers={scopedDispatchedWorkers}
+            chat={chat}
+            busy={busy}
+            onSend={handleSendPrompt}
+            entityIndex={markdownEntityIndex}
+            insertRequest={composerInsert}
+            failedSend={failedSend}
+            onRetryFailedSend={() => {
+              if (failedSend) {
+                void handleSendPrompt(failedSend.text);
+              }
+            }}
+            onDismissFailedSend={() => setFailedSend(null)}
+            onSelectModel={(choice) => void handleSelectModel(choice)}
+            onSelectThinking={(choice) => void handleSelectThinking(choice)}
+            onOpenWorker={openWorkerPreservingSidebar}
+            onOpenWorkspace={openWorkspacePreservingSidebar}
+            onOpenFile={(target) => setFilePreviewTarget(target)}
+          />
+
+          {canFloatThreadsRight && !threadsCollapsed && botThreads.length > 0 ? (
+            <View
+              style={[
+                {
+                  position: "absolute",
+                  top: 56,
+                  right: 20,
+                  width: 232,
+                  zIndex: 20,
+                  borderRadius: 12,
+                  borderWidth: 1,
+                  borderColor: withColorAlpha(theme.colors.border, 0.78),
+                  backgroundColor: withColorAlpha(theme.colors.surface1, 0.84),
+                  shadowColor: "#000",
+                  shadowOpacity: 0.24,
+                  shadowRadius: 16,
+                  shadowOffset: { width: 0, height: 6 },
+                  overflow: "hidden",
+                },
+                Platform.OS === "web"
+                  ? ({
+                      backdropFilter: "blur(18px) saturate(140%)",
+                      WebkitBackdropFilter: "blur(18px) saturate(140%)",
+                    } as never)
+                  : null,
+              ]}
+            >
+              <ThreadsCardContent
+                theme={theme}
+                t={t as unknown as (key: never) => string}
+                threads={botThreads}
+                activeThreadId={activeBotAgentId}
+                workers={data?.dispatchedWorkers ?? []}
+                projects={data?.projects ?? []}
+                lastReadAtByThread={lastReadAtByThread}
+                busy={busy}
+                onSelectThread={handleSelectThread}
+                onCreateThread={handleCreateProjectThread}
+                onArchiveThread={handleArchiveThread}
+                onCollapse={() => setThreadsCollapsed(true)}
+              />
+            </View>
+          ) : null}
+        </View>
       ) : null}
 
       {/* Tab 2: Today / Multi-Host Workspace Lifecycle Dashboard */}
@@ -1413,52 +1686,123 @@ export function PersonalBotHubScreen({
               }
             >
               {tab === "chat" ? (
-                <Pressable
-                  disabled={busy}
-                  onPress={() => void handleNewThread()}
-                  style={({ pressed }) => [
-                    {
-                      flexDirection: "row",
-                      alignItems: "center",
-                      justifyContent: "center",
-                      gap: 5,
-                      minWidth: 32,
-                      height: 32,
-                      paddingHorizontal: confirmReset ? 11 : layout.compact ? 0 : 12,
-                      borderRadius: 999,
-                      borderWidth: 1,
-                      borderColor: confirmReset ? theme.colors.statusWarning : glassBorder,
-                      backgroundColor: confirmReset || pressed ? activePillBg : glassTrackBg,
-                      opacity: busy ? 0.5 : 1,
-                      shadowColor: "#000",
-                      shadowOpacity: 0.28,
-                      shadowRadius: 12,
-                      shadowOffset: { width: 0, height: 4 },
-                    },
-                    webGlassChrome,
-                  ]}
-                >
-                  <Icon
-                    name="SquarePen"
-                    size={13.5}
-                    color={confirmReset ? theme.colors.statusWarning : theme.colors.foreground}
-                  />
-                  {confirmReset ? (
-                    <Text
-                      style={{
-                        color: theme.colors.statusWarning,
-                        fontSize: 12,
-                        fontWeight: "600",
+                <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                  {(!canFloatThreadsRight || threadsCollapsed) && botThreads.length > 0 ? (
+                    <Pressable
+                      onPress={() => {
+                        if (canFloatThreadsRight) {
+                          setThreadsCollapsed(false);
+                        } else {
+                          setThreadsSheetOpen(true);
+                        }
                       }}
+                      accessibilityLabel="Toggle threads"
+                      style={({ pressed }) => [
+                        {
+                          flexDirection: "row",
+                          alignItems: "center",
+                          justifyContent: "center",
+                          gap: 5,
+                          minWidth: 32,
+                          height: 32,
+                          paddingHorizontal: layout.compact ? 8 : 11,
+                          borderRadius: 999,
+                          borderWidth: 1,
+                          borderColor:
+                            otherThreadsUnreadCount > 0 ? theme.colors.accent : glassBorder,
+                          backgroundColor: pressed ? activePillBg : glassTrackBg,
+                          shadowColor: "#000",
+                          shadowOpacity: 0.28,
+                          shadowRadius: 12,
+                          shadowOffset: { width: 0, height: 4 },
+                        },
+                        webGlassChrome,
+                      ]}
                     >
-                      {t("confirmResetChat")}
-                    </Text>
-                  ) : !layout.compact ? (
-                    <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>
-                      {t("newChat")}
-                    </Text>
+                      <Icon
+                        name={
+                          activeThread?.threadKind === "project"
+                            ? "Hash"
+                            : "PanelRightOpen"
+                        }
+                        size={13}
+                        color={theme.colors.foreground}
+                      />
+                      {!layout.compact ? (
+                        <Text
+                          numberOfLines={1}
+                          style={{
+                            maxWidth: 112,
+                            color: theme.colors.foreground,
+                            fontSize: 12.5,
+                            fontWeight: "500",
+                          }}
+                        >
+                          {activeThread?.threadKind === "general"
+                            ? t("threadGeneralLabel" as never)
+                            : activeThread?.title || t("threadsPanelTitle" as never)}
+                        </Text>
+                      ) : null}
+                      {otherThreadsUnreadCount > 0 ? (
+                        <View
+                          style={{
+                            width: 6.5,
+                            height: 6.5,
+                            borderRadius: 999,
+                            backgroundColor: theme.colors.accent,
+                          }}
+                        />
+                      ) : null}
+                    </Pressable>
                   ) : null}
-                </Pressable>
+
+                  <Pressable
+                    disabled={busy}
+                    onPress={() => void handleNewThread()}
+                    style={({ pressed }) => [
+                      {
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "center",
+                        gap: 5,
+                        minWidth: 32,
+                        height: 32,
+                        paddingHorizontal: confirmReset ? 11 : layout.compact ? 0 : 12,
+                        borderRadius: 999,
+                        borderWidth: 1,
+                        borderColor: confirmReset ? theme.colors.statusWarning : glassBorder,
+                        backgroundColor: confirmReset || pressed ? activePillBg : glassTrackBg,
+                        opacity: busy ? 0.5 : 1,
+                        shadowColor: "#000",
+                        shadowOpacity: 0.28,
+                        shadowRadius: 12,
+                        shadowOffset: { width: 0, height: 4 },
+                      },
+                      webGlassChrome,
+                    ]}
+                  >
+                    <Icon
+                      name="SquarePen"
+                      size={13.5}
+                      color={confirmReset ? theme.colors.statusWarning : theme.colors.foreground}
+                    />
+                    {confirmReset ? (
+                      <Text
+                        style={{
+                          color: theme.colors.statusWarning,
+                          fontSize: 12,
+                          fontWeight: "600",
+                        }}
+                      >
+                        {t("confirmResetChat")}
+                      </Text>
+                    ) : !layout.compact ? (
+                      <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}>
+                        {t("newChat")}
+                      </Text>
+                    ) : null}
+                  </Pressable>
+                </View>
               ) : (
                 <Pressable
                   onPress={() => void loadHub()}
@@ -1487,6 +1831,22 @@ export function PersonalBotHubScreen({
           </View>
         );
       })()}
+
+      <ThreadsSheetModal
+        visible={threadsSheetOpen}
+        onClose={() => setThreadsSheetOpen(false)}
+        theme={theme}
+        t={t as unknown as (key: never) => string}
+        threads={botThreads}
+        activeThreadId={activeBotAgentId}
+        workers={data?.dispatchedWorkers ?? []}
+        projects={data?.projects ?? []}
+        lastReadAtByThread={lastReadAtByThread}
+        busy={busy}
+        onSelectThread={handleSelectThread}
+        onCreateThread={handleCreateProjectThread}
+        onArchiveThread={handleArchiveThread}
+      />
 
       <FilePreviewModal
         target={filePreviewTarget}

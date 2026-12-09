@@ -1,15 +1,21 @@
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import type { PersonalBotSettings } from "../shared/contracts";
+import type { BotThreadKind, PersonalBotSettings } from "../shared/contracts";
 import {
   approveWorkerAcrossHosts,
   archiveAgentAcrossHosts,
   archiveWorkspaceAcrossHosts,
   buildMultiHostHubState,
+  createCommanderChat,
   dispatchWorkerAcrossHosts,
   enrichHubWorkspacesWithLastReplies,
+  ensureProjectThread,
+  getCommanderThreadMeta,
   inspectWorkerAcrossHosts,
+  listCommanderAgents,
   messageWorkerAcrossHosts,
+  resolveCommanderThreadForProject,
+  resolveProjectNameForWorker,
 } from "./bot-manager";
 import type { MultiHostBridge } from "./host-bridge";
 import {
@@ -30,9 +36,22 @@ export function buildPersonalBotSystemPrompt(
   projectsContent?: string,
   recentDirectActivity?: readonly RecentDirectActivity[],
   hostLabelsById?: Readonly<Record<string, string>>,
+  currentThread?: {
+    title: string;
+    threadKind: BotThreadKind;
+    projectName?: string | null;
+  } | null,
 ): string {
+  const threadScopeLine =
+    currentThread?.threadKind === "project" && currentThread.projectName
+      ? `Current Thread Scope: Project thread "#${currentThread.projectName}". Keep replies focused on "${currentThread.projectName}" unless the user explicitly asks about another project or global overview; worker updates for this project automatically land here. If the user casually mentions another project here, handle it directly without nagging them to switch threads (its worker updates will auto-route to that project's thread).`
+      : currentThread?.threadKind === "custom"
+        ? `Current Thread Scope: Custom topic thread "${currentThread.title}". Handle requests directly; project-specific worker completions automatically route to their respective project thread.`
+        : "Current Thread Scope: General Inbox (default cross-project entry). Handle ANY project request directly here without ever asking the user to switch threads; project-specific worker completions automatically route to their respective project thread (mention the destination `#project` briefly in 1 phrase when dispatching from General).";
+
   const base = [
     `You are "${settings.botName || "Vesper"}", the user's single persistent personal engineering Chief of Staff & commander across ALL connected Paseo hosts.`,
+    threadScopeLine,
     "Your job is to orchestrate the full lifecycle of workspaces and worker agent sessions across every host (local Mac, remote dev machines, etc.):",
     "1. Unified Ownership & Proactive Autonomy (ZERO mental split between 'Bot sessions' and 'user/CLI-imported sessions'):",
     "   - You own and track ALL active projects and sessions across ALL connected hosts — including sessions created manually before Personal Bot existed or imported from CLI. Never treat pre-existing or CLI-imported sessions as outside your responsibility.",
@@ -277,11 +296,38 @@ export function createPersonalBotTools(
       }
       workerMonitor?.attachPaseo(paseo);
       const settings = await readSettings();
+      let routedProjectName: string | null = null;
+      let routedThreadTitle: string | null = null;
+      let routedThreadAgentId: string = agent.id;
+
+      const resolvedExplicitProject = await resolveProjectNameForWorker(
+        paseo,
+        bridge,
+        settings,
+        {
+          hostId: input.host,
+          workspaceId: input.workspaceId,
+          explicitProject: input.project,
+        },
+      ).catch(() => null);
+
+      const preRouted = await resolveCommanderThreadForProject(
+        paseo,
+        settings,
+        resolvedExplicitProject,
+        agent.id,
+      ).catch(() => null);
+      if (preRouted) {
+        routedThreadAgentId = preRouted.agentId;
+        routedThreadTitle = preRouted.title;
+        routedProjectName = preRouted.projectKey ? preRouted.title : resolvedExplicitProject;
+      }
+
       const result = await dispatchWorkerAcrossHosts({
         paseo,
         bridge,
         settings,
-        botAgentId: agent.id,
+        botAgentId: routedThreadAgentId,
         hostQuery: input.host,
         workspaceId: input.workspaceId,
         projectPathOrId: input.project,
@@ -297,14 +343,41 @@ export function createPersonalBotTools(
         providerOverride: input.provider,
         thinkingOptionIdOverride: input.thinkingOptionId,
         modeIdOverride: input.modeId,
-        onRemoteDispatched: (w) => workerMonitor?.track(w),
-        onLocalDispatched: ({ hostId, agentId: workerId, botAgentId }) =>
-          workerMonitor?.markLocalBotTurn(workerId, botAgentId, {
+        onRemoteDispatched: (w) =>
+          workerMonitor?.track({
+            ...w,
+            projectName: routedProjectName,
+            botAgentId: routedThreadAgentId,
+          }),
+        onLocalDispatched: ({ hostId, agentId: workerId }) =>
+          workerMonitor?.markLocalBotTurn(workerId, routedThreadAgentId, {
             localHostId: hostId,
             dispatchedPrompt: input.prompt,
           }),
         onLocalDispatchFailed: (workerId) => workerMonitor?.clearLocalBotTurn(workerId),
       });
+
+      if (!routedProjectName) {
+        const postProject = await resolveProjectNameForWorker(paseo, bridge, settings, {
+          hostId: result.hostId,
+          workspaceId: result.workspaceId,
+          cwd: result.workspaceDirectory,
+        }).catch(() => null);
+        if (postProject) {
+          const postRouted = await resolveCommanderThreadForProject(
+            paseo,
+            settings,
+            postProject,
+            routedThreadAgentId,
+          ).catch(() => null);
+          if (postRouted) {
+            routedProjectName = postProject;
+            routedThreadTitle = postRouted.title;
+            routedThreadAgentId = postRouted.agentId;
+          }
+        }
+      }
+
       return {
         text: JSON.stringify(
           {
@@ -318,6 +391,10 @@ export function createPersonalBotTools(
             branchName: result.branchName,
             workerAgentId: result.agentId,
             provider: result.provider,
+            ...(routedProjectName ? { projectName: routedProjectName } : {}),
+            ...(routedThreadTitle && routedThreadAgentId !== agent.id
+              ? { routedThreadTitle, routedThreadAgentId }
+              : {}),
             ...(result.thinkingOptionId ? { thinkingOptionId: result.thinkingOptionId } : {}),
             ...(result.profileId ? { profileId: result.profileId } : {}),
             ...(result.profileName ? { profileName: result.profileName } : {}),
@@ -403,11 +480,43 @@ export function createPersonalBotTools(
     }),
     async execute({ host, agentId, prompt, force }, { agent, paseo }) {
       workerMonitor?.attachPaseo(paseo);
+      const settings = await readSettings();
+      let routedThreadAgentId = agent.id;
+      let routedThreadTitle: string | null = null;
+      let routedProjectName: string | null = null;
+
+      const preDetail = await inspectWorkerAcrossHosts(paseo, bridge, {
+        hostQuery: host,
+        agentId,
+        messageLimit: 1,
+        maxChars: 200,
+      }).catch(() => null);
+      if (preDetail) {
+        const rec = preDetail as Record<string, unknown>;
+        routedProjectName = await resolveProjectNameForWorker(paseo, bridge, settings, {
+          hostId: preDetail.hostId,
+          workspaceId: typeof rec.workspaceId === "string" ? rec.workspaceId : null,
+          cwd: typeof rec.cwd === "string" ? rec.cwd : null,
+        }).catch(() => null);
+        if (routedProjectName) {
+          const routed = await resolveCommanderThreadForProject(
+            paseo,
+            settings,
+            routedProjectName,
+            agent.id,
+          ).catch(() => null);
+          if (routed) {
+            routedThreadAgentId = routed.agentId;
+            routedThreadTitle = routed.title;
+          }
+        }
+      }
+
       const res = await messageWorkerAcrossHosts(paseo, bridge, {
         hostQuery: host,
         agentId,
         prompt,
-        botAgentId: agent.id,
+        botAgentId: routedThreadAgentId,
         force,
         getUnseenDirectActivity: (hostId, workerId) =>
           workerMonitor?.getUnseenDirectActivity(hostId, workerId) ?? null,
@@ -415,10 +524,15 @@ export function createPersonalBotTools(
           workerMonitor?.markInspected(hostId, workerId);
           workerMonitor?.clearDirectActivity(hostId, workerId);
         },
-        onRemoteMessaged: (w) => workerMonitor?.track(w),
+        onRemoteMessaged: (w) =>
+          workerMonitor?.track({
+            ...w,
+            projectName: routedProjectName,
+            botAgentId: routedThreadAgentId,
+          }),
         onRemoteMessageFailed: (hostId, workerId) => workerMonitor?.untrack(hostId, workerId),
-        onLocalMessaged: ({ hostId, agentId: workerId, botAgentId }) =>
-          workerMonitor?.markLocalBotTurn(workerId, botAgentId, {
+        onLocalMessaged: ({ hostId, agentId: workerId }) =>
+          workerMonitor?.markLocalBotTurn(workerId, routedThreadAgentId, {
             localHostId: hostId,
             dispatchedPrompt: prompt,
           }),
@@ -427,7 +541,18 @@ export function createPersonalBotTools(
       if (!res.ok) {
         return { isError: true, text: res.error ?? "Failed to message worker agent." };
       }
-      return { text: JSON.stringify({ sent: true, hostId: res.hostId, hostLabel: res.hostLabel, agentId }) };
+      return {
+        text: JSON.stringify({
+          sent: true,
+          hostId: res.hostId,
+          hostLabel: res.hostLabel,
+          agentId,
+          ...(routedProjectName ? { projectName: routedProjectName } : {}),
+          ...(routedThreadTitle && routedThreadAgentId !== agent.id
+            ? { routedThreadTitle, routedThreadAgentId }
+            : {}),
+        }),
+      };
     },
   });
 
@@ -613,6 +738,94 @@ export function createPersonalBotTools(
     },
   });
 
+  const threadsListTool = defineAgentTool({
+    name: "personal_bot_threads_list",
+    title: "List Vesper project & topic threads",
+    description:
+      "Lists all active Vesper conversation threads (General inbox + per-project & custom topic threads) so you can see where project updates are organized.",
+    input: z.object({}),
+    async execute(_input, { paseo }) {
+      const commanders = await listCommanderAgents(paseo);
+      const threads = commanders.map((a) => {
+        const meta = getCommanderThreadMeta(a);
+        return {
+          agentId: a.id,
+          title: a.title,
+          threadKind: meta.threadKind,
+          projectKey: meta.projectKey,
+          status: a.status,
+          updatedAt: a.updatedAt,
+        };
+      });
+      return { text: JSON.stringify({ threads }, null, 2) };
+    },
+  });
+
+  const threadRouteTool = defineAgentTool({
+    name: "personal_bot_thread_route",
+    title: "Create or route a note into a project/topic thread",
+    description:
+      "Finds or creates a dedicated Vesper thread for a project or custom topic, and optionally posts a concise note/summary into it so project discussions stay cleanly separated.",
+    input: z.object({
+      projectName: z
+        .string()
+        .optional()
+        .describe("Project name (e.g. 'hot_graphv3', 'anime_director') to find or create its project thread."),
+      title: z
+        .string()
+        .optional()
+        .describe("Custom topic title when not tied to a single repo project."),
+      note: z
+        .string()
+        .optional()
+        .describe("Optional concise message/context to post into the destination thread."),
+    }),
+    async execute({ projectName, title, note }, { paseo }) {
+      const settings = await readSettings();
+      let target: { agentId: string; title: string; threadKind: BotThreadKind; created: boolean } | null = null;
+      if (projectName?.trim()) {
+        const proj = await ensureProjectThread(paseo, settings, projectName.trim());
+        if (proj) {
+          target = {
+            agentId: proj.agentId,
+            title: proj.title,
+            threadKind: "project",
+            created: proj.created,
+          };
+        }
+      }
+      if (!target) {
+        const cleanTitle = title?.trim() || projectName?.trim() || "New Thread";
+        const created = await createCommanderChat(paseo, settings, {
+          mode: "thread",
+          threadKind: "custom",
+          title: cleanTitle,
+        });
+        target = {
+          agentId: created.agentId,
+          title: created.title,
+          threadKind: created.threadKind,
+          created: true,
+        };
+      }
+      if (note?.trim()) {
+        await paseo.agents
+          .ref(target.agentId)
+          .send(`[Thread Note · Routed by ${settings.botName || "Vesper"}]\n${note.trim()}`);
+      }
+      return {
+        text: JSON.stringify({
+          ok: true,
+          agentId: target.agentId,
+          title: target.title,
+          threadKind: target.threadKind,
+          created: target.created,
+          postedNote: Boolean(note?.trim()),
+        }),
+      };
+    },
+  });
+
   return [
     overviewTool,
     dispatchTool,
@@ -621,6 +834,8 @@ export function createPersonalBotTools(
     approveWorkerTool,
     archiveAgentTool,
     archiveWorkspaceTool,
+    threadsListTool,
+    threadRouteTool,
     projectsReadTool,
     projectsUpdateTool,
     memoryReadTool,

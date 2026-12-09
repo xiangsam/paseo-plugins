@@ -5,6 +5,8 @@ import {
 import {
   BOT_DISPATCHED_BY_LABEL,
   BOT_RISK_LEVEL_LABEL,
+  BOT_ROLE_COMMANDER,
+  BOT_ROLE_LABEL,
   BOT_TASK_TITLE_LABEL,
   getDelegatedParentAgentId,
   hasPendingSubagentCallback,
@@ -124,7 +126,13 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
 
     const activeAgents = agentResult.entries
       .map((e) => e.agent)
-      .filter((a) => !a.archivedAt && !a.background && !isDelegatedSubagent(a));
+      .filter(
+        (a) =>
+          !a.archivedAt &&
+          !a.background &&
+          a.labels?.[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER &&
+          !isDelegatedSubagent(a),
+      );
 
     const isAgentEffectivelyRunning = (a: (typeof activeAgents)[number]): boolean =>
       a.status === "running" ||
@@ -141,11 +149,15 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
     };
 
     const wsNameById = new Map<string, string>();
+    const wsProjectById = new Map<string, string>();
     for (const ws of wsResult.entries) {
       wsNameById.set(
         ws.id,
         ws.title || ws.projectDisplayName || basenameLike(ws.workspaceDirectory),
       );
+      if (ws.projectDisplayName) {
+        wsProjectById.set(ws.id, ws.projectDisplayName);
+      }
     }
 
     const agentsByWorkspace = new Map<string, typeof activeAgents>();
@@ -219,6 +231,8 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
         agentId: a.id,
         workspaceId: a.workspaceId!,
         workspaceName: wsNameById.get(a.workspaceId!) ?? basenameLike(a.cwd),
+        projectName: wsProjectById.get(a.workspaceId!) ?? null,
+        botAgentId: a.labels?.[BOT_DISPATCHED_BY_LABEL] ?? null,
         taskTitle: a.labels?.[BOT_TASK_TITLE_LABEL] || a.title || `Task ${a.id.slice(0, 7)}`,
         provider: a.model ? `${a.provider}/${a.model}` : a.provider,
         status: effectiveStatus(a),
