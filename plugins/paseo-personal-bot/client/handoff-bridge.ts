@@ -42,6 +42,7 @@ export interface PersonalBotHandoffBridge {
 }
 
 export const HANDOFF_BRIDGE_GLOBAL_KEY = "__paseoPersonalBotHandoffBridge";
+const HANDOFF_BRIDGE_LAST_HOST_KEY = "__paseoPersonalBotLastHostId";
 export const HANDOFF_BRIDGE_EVENT = "paseo-personal-bot:handoff-bridge-changed";
 
 function notifyBridgeAvailability(): void {
@@ -67,8 +68,12 @@ export function getPersonalBotHandoffBridge(): PersonalBotHandoffBridge | null {
 }
 
 export function installPersonalBotHandoffBridge(client: PluginClientContext): () => void {
+  const g = globalThis as Record<string, unknown>;
   let disposed = false;
-  let botHostId = "";
+  let botHostId =
+    typeof g[HANDOFF_BRIDGE_LAST_HOST_KEY] === "string"
+      ? (g[HANDOFF_BRIDGE_LAST_HOST_KEY] as string)
+      : "";
   let botName = "Vesper";
   let managedKeys = new Set<string>();
   let inflightRefresh: Promise<void> | null = null;
@@ -92,6 +97,7 @@ export function installPersonalBotHandoffBridge(client: PluginClientContext): ()
       try {
         const res = await client.rpc(getManagedSessionsRpc, {});
         if (disposed) return;
+        const prevHostId = botHostId;
         const nextHostId = res.botHostId || botHostId;
         const nextBotName = res.botName?.trim() || botName;
         const nextSet = new Set(res.managedKeys ?? []);
@@ -101,8 +107,14 @@ export function installPersonalBotHandoffBridge(client: PluginClientContext): ()
           nextSet.size !== managedKeys.size ||
           [...nextSet].some((k) => !managedKeys.has(k));
         botHostId = nextHostId;
+        if (nextHostId) {
+          g[HANDOFF_BRIDGE_LAST_HOST_KEY] = nextHostId;
+        }
         botName = nextBotName;
         managedKeys = nextSet;
+        if (nextHostId && nextHostId !== prevHostId) {
+          notifyBridgeAvailability();
+        }
         if (changed) emit();
       } catch {
         // Best-effort refresh
@@ -201,7 +213,6 @@ export function installPersonalBotHandoffBridge(client: PluginClientContext): ()
     },
   };
 
-  const g = globalThis as Record<string, unknown>;
   g[HANDOFF_BRIDGE_GLOBAL_KEY] = bridge;
   void refresh();
   notifyBridgeAvailability();
