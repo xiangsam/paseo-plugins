@@ -348,8 +348,44 @@ export function PersonalBotHubScreen({
   );
 
   const markdownEntityIndex = useMemo<MarkdownEntityIndex>(() => {
-    const agentsByKey = new Map<string, { agentId: string; hostId: string; title?: string }>();
+    const agentsByKey = new Map<
+      string,
+      {
+        agentId: string;
+        hostId: string;
+        title?: string;
+        workspaceName?: string;
+        provider?: string;
+        status?: string;
+      }
+    >();
     const workspacesById = new Map<string, { workspaceId: string; hostId: string; title?: string }>();
+
+    const indexAgent = (entry: {
+      agentId: string;
+      hostId: string;
+      title?: string;
+      workspaceName?: string;
+      provider?: string;
+      status?: string;
+    }) => {
+      const prev = agentsByKey.get(entry.agentId);
+      const merged = {
+        agentId: entry.agentId,
+        hostId: entry.hostId || prev?.hostId || host.id,
+        title: entry.title || prev?.title,
+        workspaceName: entry.workspaceName || prev?.workspaceName,
+        provider: entry.provider || prev?.provider,
+        status: entry.status || prev?.status,
+      };
+      agentsByKey.set(merged.agentId, merged);
+      if (merged.agentId.length >= 8) {
+        agentsByKey.set(merged.agentId.slice(0, 8), merged);
+      }
+      if (merged.agentId.length >= 7) {
+        agentsByKey.set(merged.agentId.slice(0, 7), merged);
+      }
+    };
 
     for (const ws of data?.workspaces ?? []) {
       workspacesById.set(ws.id, {
@@ -358,27 +394,33 @@ export function PersonalBotHubScreen({
         title: ws.title,
       });
       if (ws.primaryAgentId) {
-        const entry = { agentId: ws.primaryAgentId, hostId: ws.hostId, title: ws.title };
-        agentsByKey.set(ws.primaryAgentId, entry);
-        if (ws.primaryAgentId.length >= 8) {
-          agentsByKey.set(ws.primaryAgentId.slice(0, 8), entry);
-        }
+        indexAgent({
+          agentId: ws.primaryAgentId,
+          hostId: ws.hostId,
+          workspaceName: ws.title,
+        });
       }
       for (const ag of ws.agents ?? []) {
-        const entry = { agentId: ag.agentId, hostId: ws.hostId, title: ag.title };
-        agentsByKey.set(ag.agentId, entry);
-        if (ag.agentId.length >= 8) {
-          agentsByKey.set(ag.agentId.slice(0, 8), entry);
-        }
+        indexAgent({
+          agentId: ag.agentId,
+          hostId: ws.hostId,
+          title: ag.title,
+          workspaceName: ws.title,
+          provider: ag.provider,
+          status: ag.status,
+        });
       }
     }
 
     for (const w of data?.dispatchedWorkers ?? []) {
-      const entry = { agentId: w.agentId, hostId: w.hostId, title: w.taskTitle };
-      agentsByKey.set(w.agentId, entry);
-      if (w.agentId.length >= 8) {
-        agentsByKey.set(w.agentId.slice(0, 8), entry);
-      }
+      indexAgent({
+        agentId: w.agentId,
+        hostId: w.hostId,
+        title: w.taskTitle,
+        workspaceName: w.workspaceName,
+        provider: w.provider,
+        status: w.status,
+      });
     }
 
     return {

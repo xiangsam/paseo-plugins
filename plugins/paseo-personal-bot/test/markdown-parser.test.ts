@@ -7,6 +7,7 @@ import {
   parseMarkdownInline,
   parsePaseoDeepLink,
   parseSystemWakeBanner,
+  resolveAgentMentionDisplay,
   shouldFoldSystemWakeIntoDispatch,
   stripLeadingRouteEchoLine,
   stripMarkdownForPreview,
@@ -224,6 +225,55 @@ describe("Markdown parser & auto-report readability", () => {
     assert.equal(
       stripLeadingRouteEchoLine("- 已下发处理：正常回复不误伤"),
       "- 已下发处理：正常回复不误伤",
+    );
+  });
+
+  it("unifies long worker titles and short hex IDs into one canonical member mention pill with harness provider", () => {
+    const entity = {
+      agentId: "987799f1-2a3b-4c5d-8e9f-001122334455",
+      entityTitle: "Pi 接力同步 run_phase5_v1.sh 并重拉作业 817970774",
+      workspaceName: "sft",
+      provider: "pi/magpie/group/opus-5.5",
+    };
+
+    const fromLongLink = resolveAgentMentionDisplay({
+      ...entity,
+      fallbackText: "Pi 接力同步 run_phase5_v1.sh 并重拉作业 817970774",
+    });
+    const fromShortHex = resolveAgentMentionDisplay({
+      ...entity,
+      fallbackText: "987799f1",
+    });
+
+    assert.equal(fromLongLink.providerBase, "pi");
+    assert.equal(fromShortHex.providerBase, "pi");
+    assert.equal(
+      fromLongLink.label,
+      fromShortHex.label,
+      "long title link and short hex ID pointing to the same worker must unify to the exact same pill label",
+    );
+    assert.ok(
+      !fromLongLink.label.startsWith("Pi "),
+      "redundant leading harness name should be stripped since the harness icon sits inside the pill",
+    );
+    assert.ok(fromLongLink.label.length <= 22);
+
+    // Resume-session boilerplate falls back cleanly to workspaceName + short id
+    const resumed = resolveAgentMentionDisplay({
+      agentId: "01a1d3e1-447e-750f-aeed-173db33508f4",
+      entityTitle: "接续这个pi session任务: 01a1d3e1-447e-750f-aeed-173db33508f4",
+      workspaceName: "master流程接入easygraph",
+      provider: "pi/magpie/group/opus-5.5",
+      fallbackText: "接续这个pi session任务: 01a1d3e1-447e-750f-aeed-173db33508f4",
+    });
+    assert.equal(resumed.providerBase, "pi");
+    assert.match(resumed.label, /master流程/);
+    assert.match(resumed.label, /01a1/);
+
+    // Takeover banner folds cleanly into sync kind
+    assert.deepEqual(
+      parseSystemWakeBanner("[Session Handed Off by User · Takeover] SFT Training"),
+      { kind: "sync", summary: "SFT Training" },
     );
   });
 });

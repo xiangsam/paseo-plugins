@@ -1935,6 +1935,38 @@ export function BotChatView({
 
   const blocks = useMemo(() => groupTimelineEntries(chat.entries), [chat.entries]);
 
+  // Augment live entityIndex with historical DispatchCards in this conversation so archived
+  // or older worker mentions still resolve their exact harness icon and unified member name.
+  const effectiveEntityIndex = useMemo<MarkdownEntityIndex | undefined>(() => {
+    const mergedAgents = new Map(entityIndex?.agentsByKey ?? []);
+    let added = false;
+    for (const block of blocks) {
+      if (block.kind !== "dispatch" || !block.data?.agentId) continue;
+      const d = block.data;
+      const prev = mergedAgents.get(d.agentId);
+      const next = {
+        agentId: d.agentId,
+        hostId: prev?.hostId || d.hostId || botHostId,
+        title: prev?.title || d.taskTitle,
+        workspaceName: prev?.workspaceName || d.workspaceName,
+        provider: prev?.provider || d.provider,
+        status: prev?.status,
+      };
+      if (!prev || !prev.provider || !prev.title) {
+        mergedAgents.set(d.agentId, next);
+        if (d.agentId.length >= 8) mergedAgents.set(d.agentId.slice(0, 8), next);
+        if (d.agentId.length >= 7) mergedAgents.set(d.agentId.slice(0, 7), next);
+        added = true;
+      }
+    }
+    if (!added) return entityIndex;
+    return {
+      defaultHostId: entityIndex?.defaultHostId ?? botHostId,
+      agentsByKey: mergedAgents,
+      workspacesById: entityIndex?.workspacesById ?? new Map(),
+    };
+  }, [blocks, botHostId, entityIndex]);
+
   const activeProvider =
     chat.agent?.provider ||
     (configuredProvider.includes("/")
@@ -2581,7 +2613,7 @@ export function BotChatView({
                   typography={typography}
                   t={t}
                   compact={compact}
-                  entityIndex={entityIndex}
+                  entityIndex={effectiveEntityIndex}
                   onOpenAgent={onOpenWorker}
                   onOpenWorkspace={onOpenWorkspace}
                   onOpenFile={onOpenFile}

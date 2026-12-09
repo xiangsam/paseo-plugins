@@ -442,3 +442,120 @@ export function parseSystemWakeBanner(rawText: string): ParsedSystemWakeBanner |
   }
   return null;
 }
+
+const BARE_HEX_ID_RE = /^[0-9a-f]{6,12}(?:-[0-9a-f]{4,}){0,4}$/i;
+const SLASH_ONLY_RE = /^\/[a-z0-9_-]+(?:\s+.*)?$/i;
+const RESUME_SESSION_PREFIX_RE =
+  /^(?:resume\s+(?:pi|claude(?:\s*code)?|codex|opencode|gemini|antigravity)?\s*session\s*[:：]?\s*|接续(?:这个)?\s*(?:pi|claude(?:\s*code)?|codex|opencode|gemini|antigravity)?\s*session\s*(?:任务)?\s*[:：]?\s*)/i;
+const LEADING_HARNESS_RE =
+  /^(?:pi|claude(?:\s*code)?|codex|opencode|gemini|antigravity)\s*[:：·\-—\s]+/i;
+
+function inferProviderFromText(text: string | undefined): string | undefined {
+  if (!text) return undefined;
+  const trimmed = text.trim();
+  if (/^(?:pi\b|resume\s+pi\b|接续(?:这个)?\s*pi\b)/i.test(trimmed)) return "pi";
+  if (/^(?:claude\b|resume\s+claude\b|接续(?:这个)?\s*claude\b)/i.test(trimmed)) return "claude";
+  if (/^(?:codex\b|resume\s+codex\b|接续(?:这个)?\s*codex\b)/i.test(trimmed)) return "codex";
+  if (/^(?:opencode\b|resume\s+opencode\b)/i.test(trimmed)) return "opencode";
+  if (/^(?:gemini\b|resume\s+gemini\b)/i.test(trimmed)) return "gemini";
+  return undefined;
+}
+
+function truncateVisual(input: string, maxUnits: number): string {
+  let units = 0;
+  let out = "";
+  for (const ch of input) {
+    const w = /[\u3000-\u9fff\uac00-\ud7af\uff00-\uffef]/.test(ch) ? 1.45 : 1;
+    if (units + w > maxUnits) {
+      return `${out.trimEnd()}…`;
+    }
+    out += ch;
+    units += w;
+  }
+  return out;
+}
+
+export interface AgentMentionDisplayInput {
+  agentId: string;
+  entityTitle?: string;
+  workspaceName?: string;
+  provider?: string;
+  fallbackText?: string;
+}
+
+export interface AgentMentionDisplay {
+  label: string;
+  providerBase?: string;
+  tooltip: string;
+}
+
+/**
+ * Resolves a unified, compact chat-member pill label & harness provider for any worker
+ * mention (`paseo://agent/...` or inline agent ID), so long task titles and short hex IDs
+ * pointing to the same worker render as one consistent member capsule.
+ */
+export function resolveAgentMentionDisplay(
+  input: AgentMentionDisplayInput,
+): AgentMentionDisplay {
+  const shortId = input.agentId.slice(0, 7);
+  const rawProvider = (input.provider ?? "").trim();
+  const providerBase =
+    (rawProvider ? rawProvider.split("/")[0]?.trim().toLowerCase() : undefined) ||
+    inferProviderFromText(input.entityTitle) ||
+    inferProviderFromText(input.fallbackText);
+
+  const isUsableTitle = (s: string | undefined): s is string => {
+    const t = (s ?? "").trim();
+    if (!t) return false;
+    if (BARE_HEX_ID_RE.test(t)) return false;
+    if (SLASH_ONLY_RE.test(t) && t.length <= 24) return false;
+    return true;
+  };
+
+  let base = isUsableTitle(input.entityTitle)
+    ? input.entityTitle.trim()
+    : isUsableTitle(input.fallbackText)
+      ? input.fallbackText.trim()
+      : "";
+
+  // Strip "Resume pi session ..." / "接续这个pi session任务: ..." boilerplate
+  if (base && RESUME_SESSION_PREFIX_RE.test(base)) {
+    const remainder = base.replace(RESUME_SESSION_PREFIX_RE, "").trim();
+    if (!remainder || BARE_HEX_ID_RE.test(remainder)) {
+      base = "";
+    } else {
+      base = remainder;
+    }
+  }
+
+  // Strip leading redundant harness name since the harness icon sits inside the pill
+  if (base && providerBase) {
+    const stripped = base.replace(LEADING_HARNESS_RE, "").trim();
+    if (stripped.length >= 2 && !BARE_HEX_ID_RE.test(stripped)) {
+      base = stripped;
+    }
+  }
+
+  const wsName = (input.workspaceName ?? "").trim();
+  let label: string;
+  if (base) {
+    label = truncateVisual(base, 20);
+  } else if (wsName) {
+    label = `${truncateVisual(wsName, 14)} · ${input.agentId.slice(0, 4)}`;
+  } else {
+    label = shortId;
+  }
+
+  const tooltipParts = [
+    providerBase ? providerBase : null,
+    wsName || null,
+    input.entityTitle?.trim() || input.fallbackText?.trim() || null,
+    `(${input.agentId.slice(0, 8)})`,
+  ].filter((p): p is string => Boolean(p));
+
+  return {
+    label,
+    providerBase,
+    tooltip: tooltipParts.join(" · "),
+  };
+}

@@ -2,8 +2,8 @@ import {
   openExternalUrl,
   type PluginScreenProps,
 } from "@getpaseo/plugin/client";
-import { copyText, Icon, useToast } from "@getpaseo/plugin/client/ui";
-import { Fragment, memo, useMemo, type ReactNode } from "react";
+import { copyText, Icon, ProviderIcon, useToast } from "@getpaseo/plugin/client/ui";
+import { Fragment, memo, useMemo, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
   fileUrlToDisplayPath,
@@ -11,9 +11,11 @@ import {
   parseMarkdownBlocks,
   parseMarkdownInline,
   parsePaseoDeepLink,
+  resolveAgentMentionDisplay,
   type MarkdownInlineNode,
   type ParsedFileUrlTarget,
 } from "../shared/markdown-parser";
+import { PASEO_BUTTERFLY_ICON } from "./butterfly-icon";
 import {
   resolvePaseoTypography,
   type PaseoTypography,
@@ -22,9 +24,18 @@ import {
 
 type PluginTheme = PluginScreenProps["theme"];
 
+export interface MarkdownAgentEntity {
+  agentId: string;
+  hostId: string;
+  title?: string;
+  workspaceName?: string;
+  provider?: string;
+  status?: string;
+}
+
 export interface MarkdownEntityIndex {
   defaultHostId?: string;
-  agentsByKey: ReadonlyMap<string, { agentId: string; hostId: string; title?: string }>;
+  agentsByKey: ReadonlyMap<string, MarkdownAgentEntity>;
   workspacesById: ReadonlyMap<string, { workspaceId: string; hostId: string; title?: string }>;
 }
 
@@ -83,6 +94,152 @@ function hasNonAscii(text: string): boolean {
   return /[^\x00-\x7F]/.test(text);
 }
 
+function harnessPillTint(providerBase: string | undefined, dark: boolean, fallback: string): string {
+  const lower = (providerBase ?? "").trim().toLowerCase();
+  if (lower.includes("claude")) return dark ? "#DE7356" : "#C85A38";
+  if (lower.includes("codex") || lower === "openai") return dark ? "#CBD5E1" : "#334155";
+  if (lower === "pi" || lower.startsWith("pi-") || lower === "pi_agent") {
+    return dark ? "#9B9EFF" : "#4F46E5";
+  }
+  if (lower.includes("opencode")) return dark ? "#7CC4FA" : "#2563EB";
+  if (lower.includes("gemini")) return dark ? "#60A5FA" : "#2563EB";
+  if (lower.includes("antigravity") || lower === "agy") return dark ? "#B096FF" : "#6D28D9";
+  return fallback;
+}
+
+const AgentMentionPill = memo(function AgentMentionPill({
+  hostId,
+  agentId,
+  entity,
+  fallbackText,
+  theme,
+  typo,
+  onPress,
+}: {
+  hostId?: string;
+  agentId: string;
+  entity?: MarkdownAgentEntity;
+  fallbackText?: string;
+  theme: PluginTheme;
+  typo: PaseoTypography;
+  onPress?: () => void;
+}) {
+  const [hovered, setHovered] = useState(false);
+  const dark = isDarkSurface(theme.colors.surface0);
+  const display = useMemo(
+    () =>
+      resolveAgentMentionDisplay({
+        agentId,
+        entityTitle: entity?.title,
+        workspaceName: entity?.workspaceName,
+        provider: entity?.provider,
+        fallbackText,
+      }),
+    [agentId, entity?.provider, entity?.title, entity?.workspaceName, fallbackText],
+  );
+
+  const tint = harnessPillTint(display.providerBase, dark, theme.colors.accent);
+  const textInk = tintInlineCodeInk(tint, dark);
+  const statusDotColor =
+    entity?.status === "running"
+      ? theme.colors.accent
+      : entity?.status === "needs_input"
+        ? theme.colors.statusWarning
+        : entity?.status === "failed"
+          ? theme.colors.statusDanger
+          : null;
+
+  // On native iOS/Android, inline <Text> keeps Yoga baseline alignment rock-solid without clipping.
+  if (Platform.OS !== "web") {
+    return (
+      <Text
+        onPress={onPress}
+        style={{
+          fontSize: Math.max(12, typo.content - 1),
+          fontWeight: "600",
+          color: textInk,
+          backgroundColor: withAlpha(tint, dark ? 0.16 : 0.11),
+          paddingHorizontal: 5,
+          borderRadius: 6,
+        }}
+      >
+        {` @${display.label} `}
+      </Text>
+    );
+  }
+
+  return (
+    <Pressable
+      onPress={onPress}
+      onHoverIn={() => setHovered(true)}
+      onHoverOut={() => setHovered(false)}
+      accessibilityRole="link"
+      accessibilityLabel={display.tooltip}
+      style={({ pressed }) => ({
+        display: "inline-flex" as unknown as "flex",
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 4,
+        paddingHorizontal: 6,
+        paddingVertical: 1.5,
+        marginHorizontal: 2,
+        borderRadius: 999,
+        borderWidth: 1,
+        borderColor: withAlpha(tint, hovered || pressed ? (dark ? 0.48 : 0.42) : dark ? 0.28 : 0.22),
+        backgroundColor: withAlpha(
+          tint,
+          pressed ? (dark ? 0.24 : 0.18) : hovered ? (dark ? 0.19 : 0.14) : dark ? 0.12 : 0.085,
+        ),
+        verticalAlign: "middle" as unknown as undefined,
+        cursor: onPress ? ("pointer" as unknown as undefined) : undefined,
+        maxWidth: 230,
+        ...(Platform.OS === "web"
+          ? ({
+              transitionProperty: "background-color, border-color",
+              transitionDuration: "120ms",
+              transform: "translateY(-1px)",
+            } as Record<string, unknown>)
+          : {}),
+      })}
+      {...(Platform.OS === "web" ? ({ title: display.tooltip } as Record<string, unknown>) : {})}
+    >
+      {display.providerBase && ProviderIcon ? (
+        <ProviderIcon
+          provider={display.providerBase}
+          hostId={hostId}
+          size={12}
+          color={tint}
+        />
+      ) : (
+        <Icon icon={PASEO_BUTTERFLY_ICON} size={11.5} color={tint} />
+      )}
+      <Text
+        numberOfLines={1}
+        style={{
+          color: textInk,
+          fontSize: Math.max(11.5, typo.content - 1.5),
+          lineHeight: Math.max(15, typo.content + 1),
+          fontWeight: "600",
+          flexShrink: 1,
+        }}
+      >
+        {display.label}
+      </Text>
+      {statusDotColor ? (
+        <View
+          style={{
+            width: 5,
+            height: 5,
+            borderRadius: 999,
+            backgroundColor: statusDotColor,
+            flexShrink: 0,
+          }}
+        />
+      ) : null}
+    </Pressable>
+  );
+});
+
 function extractPlainText(nodes: readonly MarkdownInlineNode[]): string {
   return nodes
     .map((n) => (n.type === "text" || n.type === "code" ? n.text : extractPlainText(n.children)))
@@ -103,24 +260,21 @@ function renderInlineNodes(
     }
     if (node.type === "code") {
       const token = node.text.trim();
-      const matchedAgent = handlers.entityIndex?.agentsByKey.get(token);
+      const matchedAgent =
+        handlers.entityIndex?.agentsByKey.get(token) ??
+        (token.length >= 8 ? handlers.entityIndex?.agentsByKey.get(token.slice(0, 8)) : undefined);
       if (matchedAgent && handlers.onOpenAgent) {
         return (
-          <Text
+          <AgentMentionPill
             key={key}
+            hostId={matchedAgent.hostId}
+            agentId={matchedAgent.agentId}
+            entity={matchedAgent}
+            fallbackText={token}
+            theme={theme}
+            typo={typo}
             onPress={() => handlers.onOpenAgent!(matchedAgent.hostId, matchedAgent.agentId)}
-            style={{
-              fontFamily: typo.monoFontFamily,
-              fontSize: typo.code,
-              backgroundColor: theme.colors.surface2,
-              color: theme.colors.accent,
-              paddingHorizontal: 5,
-              borderRadius: 5,
-              textDecorationLine: "underline",
-            }}
-          >
-            {`${token} ↗`}
-          </Text>
+          />
         );
       }
       const matchedWs = handlers.entityIndex?.workspacesById.get(token);
@@ -214,23 +368,44 @@ function renderInlineNodes(
     // Link: paseo:// deep link, file:// preview link, or external http(s)/mailto
     const paseoTarget = parsePaseoDeepLink(node.url);
     if (paseoTarget) {
+      if (paseoTarget.kind === "agent") {
+        const resolved =
+          handlers.entityIndex?.agentsByKey.get(paseoTarget.agentId) ??
+          (paseoTarget.agentId.length >= 8
+            ? handlers.entityIndex?.agentsByKey.get(paseoTarget.agentId.slice(0, 8))
+            : undefined);
+        const rawHost =
+          paseoTarget.hostId && paseoTarget.hostId !== "local"
+            ? paseoTarget.hostId
+            : undefined;
+        const targetHostId =
+          rawHost ?? resolved?.hostId ?? handlers.entityIndex?.defaultHostId;
+        const targetAgentId = resolved?.agentId ?? paseoTarget.agentId;
+        const linkText = extractPlainText(node.children);
+
+        return (
+          <AgentMentionPill
+            key={key}
+            hostId={targetHostId}
+            agentId={targetAgentId}
+            entity={resolved}
+            fallbackText={linkText}
+            theme={theme}
+            typo={typo}
+            onPress={
+              targetHostId && handlers.onOpenAgent
+                ? () => handlers.onOpenAgent!(targetHostId, targetAgentId)
+                : undefined
+            }
+          />
+        );
+      }
+
       return (
         <Text
           key={key}
           onPress={() => {
-            if (paseoTarget.kind === "agent" && handlers.onOpenAgent) {
-              const resolved = handlers.entityIndex?.agentsByKey.get(paseoTarget.agentId);
-              const rawHost =
-                paseoTarget.hostId && paseoTarget.hostId !== "local"
-                  ? paseoTarget.hostId
-                  : undefined;
-              const targetHostId =
-                rawHost ?? resolved?.hostId ?? handlers.entityIndex?.defaultHostId;
-              const targetAgentId = resolved?.agentId ?? paseoTarget.agentId;
-              if (targetHostId) {
-                handlers.onOpenAgent(targetHostId, targetAgentId);
-              }
-            } else if (paseoTarget.kind === "workspace" && handlers.onOpenWorkspace) {
+            if (paseoTarget.kind === "workspace" && handlers.onOpenWorkspace) {
               const resolved = handlers.entityIndex?.workspacesById.get(paseoTarget.workspaceId);
               const rawHost =
                 paseoTarget.hostId && paseoTarget.hostId !== "local"
