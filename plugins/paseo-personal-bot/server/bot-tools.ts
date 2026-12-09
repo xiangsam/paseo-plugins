@@ -298,8 +298,11 @@ export function createPersonalBotTools(
         thinkingOptionIdOverride: input.thinkingOptionId,
         modeIdOverride: input.modeId,
         onRemoteDispatched: (w) => workerMonitor?.track(w),
-        onLocalDispatched: ({ agentId: workerId, botAgentId }) =>
-          workerMonitor?.markLocalBotTurn(workerId, botAgentId, { dispatchedPrompt: input.prompt }),
+        onLocalDispatched: ({ hostId, agentId: workerId, botAgentId }) =>
+          workerMonitor?.markLocalBotTurn(workerId, botAgentId, {
+            localHostId: hostId,
+            dispatchedPrompt: input.prompt,
+          }),
         onLocalDispatchFailed: (workerId) => workerMonitor?.clearLocalBotTurn(workerId),
       });
       return {
@@ -413,8 +416,12 @@ export function createPersonalBotTools(
           workerMonitor?.clearDirectActivity(hostId, workerId);
         },
         onRemoteMessaged: (w) => workerMonitor?.track(w),
-        onLocalMessaged: ({ agentId: workerId, botAgentId }) =>
-          workerMonitor?.markLocalBotTurn(workerId, botAgentId, { dispatchedPrompt: prompt }),
+        onRemoteMessageFailed: (hostId, workerId) => workerMonitor?.untrack(hostId, workerId),
+        onLocalMessaged: ({ hostId, agentId: workerId, botAgentId }) =>
+          workerMonitor?.markLocalBotTurn(workerId, botAgentId, {
+            localHostId: hostId,
+            dispatchedPrompt: prompt,
+          }),
         onLocalMessageFailed: (workerId) => workerMonitor?.clearLocalBotTurn(workerId),
       });
       if (!res.ok) {

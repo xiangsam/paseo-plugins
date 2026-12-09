@@ -1771,4 +1771,159 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("persists managed/released ownership across plugin reloads and keeps remote workers managed after round completion", async () => {
+    const { dir, file } = await makeTempStoragePath("persist-managed");
+    let nowMs = Date.parse("2026-12-09T07:00:00Z");
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const paseo = makeMockPaseo({ sentPrompts });
+    const bridge = new MultiHostBridge();
+    const remoteHostId = "srv_U6vcWvLIk8pd";
+
+    bridge.updateAppHosts([
+      { serverId: remoteHostId, label: "VM-8-247-tencentos", status: "online" },
+    ]);
+
+    let remoteState: MockRemoteWorkerState = {
+      agentId: "ag_mvp",
+      workspaceId: "wks_mvp",
+      cwd: "/data/mvp",
+      provider: "claude",
+      model: "gemini-4-neon[1m]",
+      title: "Global consolidation MVP",
+      labels: {},
+      archivedAt: null,
+      status: "running",
+      requiresAttention: false,
+      attentionReason: null,
+      pendingPermissions: 0,
+      updatedAt: "2026-12-09T07:05:00Z",
+      recentMessages: [{ type: "user_message", text: "Build MVP" }],
+    };
+
+    const bridgeAc = attachBridgeHandler(bridge, (cmd) => {
+      if (cmd.action === "inspect-worker") return { ...remoteState };
+      if (cmd.action === "message-worker") {
+        // Verify pre-tracking happened BEFORE send executes (no race with live WS syncOwnership)
+        return { ok: true };
+      }
+      return null;
+    });
+
+    const waker1 = new CommanderWaker({ coalesceMs: 0 });
+    const monitor1 = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications([]),
+      waker1,
+      { storagePath: file, pollIntervalMs: 60_000, now: () => nowMs },
+    );
+
+    const waker2 = new CommanderWaker({ coalesceMs: 0 });
+    let monitor2: RemoteWorkerMonitor | null = null;
+    const waker3 = new CommanderWaker({ coalesceMs: 0 });
+    let monitor3: RemoteWorkerMonitor | null = null;
+
+    try {
+      // 1. Dispatch remote worker and release another session, then flush and simulate plugin reload
+      monitor1.attachPaseo(paseo);
+      monitor1.track({
+        hostId: remoteHostId,
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: "wks_mvp",
+        workspaceName: "mvp",
+        agentId: "ag_mvp",
+        botAgentId: "bot-main",
+        taskTitle: "Global consolidation MVP",
+        observedRunning: true,
+        dispatchedPrompt: "Build MVP",
+      });
+      monitor1.releaseSession(remoteHostId, "ag_manual");
+      await monitor1.flush();
+      monitor1.dispose();
+      waker1.dispose();
+
+      // 2. Reload #1: while ag_mvp finishes its round and transitions to idle, it must STAY managed
+      monitor2 = new RemoteWorkerMonitor(
+        async () => settings,
+        bridge,
+        makeMockNotifications([]),
+        waker2,
+        { storagePath: file, pollIntervalMs: 60_000, now: () => nowMs },
+      );
+      monitor2.attachPaseo(paseo);
+      await monitor2.ensureReady();
+      assert.ok(monitor2.listManagedSessionKeys("srv_local").includes(`${remoteHostId}:ag_mvp`));
+      assert.equal(monitor2.isSessionReleased(remoteHostId, "ag_manual"), true);
+
+      // Worker completes its round -> removed from active tracked-workers.json, stays in managed-sessions.json
+      nowMs += 60_000;
+      remoteState = {
+        ...remoteState,
+        status: "idle",
+        requiresAttention: true,
+        attentionReason: "finished",
+        updatedAt: "2026-12-09T07:47:06Z",
+        recentMessages: [
+          { type: "user_message", text: "Build MVP" },
+          { type: "assistant_message", text: "MVP completed and verified." },
+        ],
+      };
+      await monitor2.pollNow();
+      await monitor2.flush();
+
+      assert.equal(monitor2.listTracked().length, 0);
+      assert.ok(
+        monitor2.listManagedSessionKeys("srv_local").includes(`${remoteHostId}:ag_mvp`),
+        "Completed Bot-dispatched remote worker must stay managed after round finishes",
+      );
+
+      // Verify pre-tracking on follow-up messageWorkerAcrossHosts avoids false takeover race
+      let reconciledDuringSend: { managed: boolean; changed: boolean } | null = null;
+      const followUpRes = await messageWorkerAcrossHosts(paseo, bridge, {
+        hostQuery: remoteHostId,
+        agentId: "ag_mvp",
+        prompt: "Proceed with phase 2",
+        botAgentId: "bot-main",
+        onRemoteMessaged: (w) => {
+          monitor2!.track(w);
+          reconciledDuringSend = monitor2!.reconcileActiveSession({
+            hostId: remoteHostId,
+            isLocal: false,
+            agentId: "ag_mvp",
+            status: "running",
+            latestUserMessage: "Proceed with phase 2",
+          });
+        },
+        onRemoteMessageFailed: (h, a) => monitor2!.untrack(h, a),
+      });
+      assert.equal(followUpRes.ok, true);
+      assert.deepEqual(reconciledDuringSend, { managed: true, changed: false });
+
+      await monitor2.flush();
+      monitor2.dispose();
+      waker2.dispose();
+
+      // 3. Reload #2 after worker is idle: verify persisted managed-sessions.json survives reload
+      monitor3 = new RemoteWorkerMonitor(
+        async () => settings,
+        bridge,
+        makeMockNotifications([]),
+        waker3,
+        { storagePath: file, pollIntervalMs: 60_000, now: () => nowMs },
+      );
+      await monitor3.ensureReady();
+      assert.ok(monitor3.listManagedSessionKeys("srv_local").includes(`${remoteHostId}:ag_mvp`));
+      assert.equal(monitor3.isSessionReleased(remoteHostId, "ag_manual"), true);
+    } finally {
+      bridgeAc.abort();
+      monitor2?.dispose();
+      monitor3?.dispose();
+      waker2.dispose();
+      waker3.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

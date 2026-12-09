@@ -939,7 +939,7 @@ export async function dispatchWorkerAcrossHosts(input: {
     provider: string;
     dispatchedPrompt?: string;
   }) => void;
-  onLocalDispatched?: (worker: { agentId: string; botAgentId: string }) => void;
+  onLocalDispatched?: (worker: { hostId: string; agentId: string; botAgentId: string }) => void;
   onLocalDispatchFailed?: (agentId: string) => void;
 }): Promise<{
   hostId: string;
@@ -1059,7 +1059,8 @@ export async function dispatchWorkerAcrossHosts(input: {
       providerOverride: effectiveProviderOverride,
       thinkingOptionIdOverride: effectiveThinkingOptionId,
       modeIdOverride,
-      onBeforeSend: (agentId) => input.onLocalDispatched?.({ agentId, botAgentId }),
+      onBeforeSend: (agentId) =>
+        input.onLocalDispatched?.({ hostId: targetHost.serverId, agentId, botAgentId }),
       onSendFailed: (agentId) => input.onLocalDispatchFailed?.(agentId),
     });
   } else if (targetHost.transport === "daemon") {
@@ -1700,7 +1701,8 @@ export async function messageWorkerAcrossHosts(
       baselineUserText?: string | null;
       dispatchedPrompt?: string | null;
     }) => void;
-    onLocalMessaged?: (worker: { agentId: string; botAgentId: string }) => void;
+    onRemoteMessageFailed?: (hostId: string, agentId: string) => void;
+    onLocalMessaged?: (worker: { hostId: string; agentId: string; botAgentId: string }) => void;
     onLocalMessageFailed?: (agentId: string) => void;
   },
 ): Promise<{
@@ -1790,92 +1792,105 @@ export async function messageWorkerAcrossHosts(
   }
 
   let markedLocalTurn = false;
+  let markedRemoteTurn = false;
   try {
     if (host.transport === "self") {
       if (input.botAgentId && input.onLocalMessaged) {
-        input.onLocalMessaged({ agentId: input.agentId, botAgentId: input.botAgentId });
+        input.onLocalMessaged({
+          hostId: host.serverId,
+          agentId: input.agentId,
+          botAgentId: input.botAgentId,
+        });
         markedLocalTurn = true;
       }
       await paseo.agents.ref(input.agentId).send(input.prompt);
-    } else if (host.transport === "daemon") {
-      const remoteApi = await paseo.hosts.client(host.serverId);
-      await remoteApi.agents.ref(input.agentId).send(input.prompt);
     } else {
-      await bridge.callClientBridge(host.serverId, "message-worker", {
-        agentId: input.agentId,
-        prompt: input.prompt,
-      });
+      // Pre-register remote Bot-initiated round BEFORE send() so real-time client
+      // ownership sync (syncSessionOwnershipRpc) never races ahead of workerMonitor.track().
+      if (!host.isSelf && input.botAgentId && input.onRemoteMessaged) {
+        const labels =
+          preDetail?.labels && typeof preDetail.labels === "object"
+            ? (preDetail.labels as Record<string, unknown>)
+            : {};
+        const recentMessages = Array.isArray(preDetail?.recentMessages)
+          ? (preDetail.recentMessages as Array<{ type?: string; text?: string }>)
+          : [];
+        const baselineAssistantText =
+          [...recentMessages]
+            .reverse()
+            .find(
+              (m) =>
+                m.type === "assistant_message" && typeof m.text === "string" && m.text.trim(),
+            )
+            ?.text?.trim() ?? null;
+        const baselineUserText =
+          [...recentMessages]
+            .reverse()
+            .find((m) => m.type === "user_message" && typeof m.text === "string" && m.text.trim())
+            ?.text?.trim() ?? null;
+        const baselineUpdatedAt =
+          typeof preDetail?.updatedAt === "string" ? preDetail.updatedAt : null;
+        const workspaceId =
+          typeof preDetail?.workspaceId === "string" ? preDetail.workspaceId : undefined;
+        const cwd = typeof preDetail?.cwd === "string" ? preDetail.cwd : "";
+        const workspaceName = cwd ? path.basename(cwd) : workspaceId;
+        const taskTitle =
+          (typeof labels[BOT_TASK_TITLE_LABEL] === "string"
+            ? labels[BOT_TASK_TITLE_LABEL]
+            : typeof preDetail?.title === "string"
+              ? preDetail.title
+              : undefined) || undefined;
+        const rawRisk = labels[BOT_RISK_LEVEL_LABEL];
+        const riskLevel: TaskRiskLevel | undefined =
+          rawRisk === "low" || rawRisk === "medium" || rawRisk === "high"
+            ? rawRisk
+            : undefined;
+        const provider =
+          typeof preDetail?.provider === "string" && preDetail.provider
+            ? typeof preDetail?.model === "string" && preDetail.model
+              ? `${preDetail.provider}/${preDetail.model}`
+              : preDetail.provider
+            : undefined;
+
+        input.onRemoteMessaged({
+          hostId: host.serverId,
+          hostLabel: host.label,
+          workspaceId,
+          workspaceName,
+          agentId: input.agentId,
+          botAgentId: input.botAgentId,
+          taskTitle,
+          riskLevel,
+          provider,
+          observedRunning: false,
+          baselineUpdatedAt,
+          baselineAssistantText,
+          baselineUserText,
+          dispatchedPrompt: input.prompt,
+        });
+        markedRemoteTurn = true;
+      }
+
+      if (host.transport === "daemon") {
+        const remoteApi = await paseo.hosts.client(host.serverId);
+        await remoteApi.agents.ref(input.agentId).send(input.prompt);
+      } else {
+        await bridge.callClientBridge(host.serverId, "message-worker", {
+          agentId: input.agentId,
+          prompt: input.prompt,
+        });
+      }
     }
 
     input.onSent?.(host.serverId, input.agentId);
-
-    if (!host.isSelf && input.botAgentId && input.onRemoteMessaged) {
-      const labels =
-        preDetail?.labels && typeof preDetail.labels === "object"
-          ? (preDetail.labels as Record<string, unknown>)
-          : {};
-      const recentMessages = Array.isArray(preDetail?.recentMessages)
-        ? (preDetail.recentMessages as Array<{ type?: string; text?: string }>)
-        : [];
-      const baselineAssistantText =
-        [...recentMessages]
-          .reverse()
-          .find(
-            (m) =>
-              m.type === "assistant_message" && typeof m.text === "string" && m.text.trim(),
-          )
-          ?.text?.trim() ?? null;
-      const baselineUserText =
-        [...recentMessages]
-          .reverse()
-          .find((m) => m.type === "user_message" && typeof m.text === "string" && m.text.trim())
-          ?.text?.trim() ?? null;
-      const baselineUpdatedAt =
-        typeof preDetail?.updatedAt === "string" ? preDetail.updatedAt : null;
-      const workspaceId =
-        typeof preDetail?.workspaceId === "string" ? preDetail.workspaceId : undefined;
-      const cwd = typeof preDetail?.cwd === "string" ? preDetail.cwd : "";
-      const workspaceName = cwd ? path.basename(cwd) : workspaceId;
-      const taskTitle =
-        (typeof labels[BOT_TASK_TITLE_LABEL] === "string"
-          ? labels[BOT_TASK_TITLE_LABEL]
-          : typeof preDetail?.title === "string"
-            ? preDetail.title
-            : undefined) || undefined;
-      const rawRisk = labels[BOT_RISK_LEVEL_LABEL];
-      const riskLevel: TaskRiskLevel | undefined =
-        rawRisk === "low" || rawRisk === "medium" || rawRisk === "high"
-          ? rawRisk
-          : undefined;
-      const provider =
-        typeof preDetail?.provider === "string" && preDetail.provider
-          ? typeof preDetail?.model === "string" && preDetail.model
-            ? `${preDetail.provider}/${preDetail.model}`
-            : preDetail.provider
-          : undefined;
-
-      input.onRemoteMessaged({
-        hostId: host.serverId,
-        hostLabel: host.label,
-        workspaceId,
-        workspaceName,
-        agentId: input.agentId,
-        botAgentId: input.botAgentId,
-        taskTitle,
-        riskLevel,
-        provider,
-        observedRunning: false,
-        baselineUpdatedAt,
-        baselineAssistantText,
-        baselineUserText,
-        dispatchedPrompt: input.prompt,
-      });
-    }
 
     return { ok: true, hostId: host.serverId, hostLabel: host.label, isSelf: host.isSelf };
   } catch (error) {
     if (markedLocalTurn) {
       input.onLocalMessageFailed?.(input.agentId);
+    }
+    if (markedRemoteTurn) {
+      input.onRemoteMessageFailed?.(host.serverId, input.agentId);
     }
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }

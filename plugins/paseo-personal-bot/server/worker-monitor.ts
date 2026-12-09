@@ -22,6 +22,8 @@ const DEFAULT_TRACKED_WORKERS_PATH = path.join(
   "personal-bot",
   "tracked-workers.json",
 );
+const MANAGED_SESSIONS_FILENAME = "managed-sessions.json";
+const MAX_MANAGED_SESSION_ENTRIES = 200;
 const TRACK_EXPIRE_MS = 12 * 3_600_000;
 const DIRECT_ACTIVITY_EXPIRE_MS = 24 * 3_600_000;
 const MAX_DIRECT_ACTIVITY_ENTRIES = 16;
@@ -152,6 +154,7 @@ export class RemoteWorkerMonitor {
   >();
   private handedOffSessions = new Set<string>();
   private releasedSessions = new Set<string>();
+  private mutatedManagedKeys = new Set<string>();
   private livePaseo: PaseoApi | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private ambientTimer: ReturnType<typeof setInterval> | null = null;
@@ -164,6 +167,7 @@ export class RemoteWorkerMonitor {
   private reconcileRunningFn: ((paseo: PaseoApi) => Promise<ObservedRemoteWorker[]>) | null;
 
   private readonly storagePath: string;
+  private readonly managedStoragePath: string;
   private readonly pollIntervalMs: number;
   private readonly ambientReconcileIntervalMs: number;
   private readonly startupGraceMs: number;
@@ -183,6 +187,10 @@ export class RemoteWorkerMonitor {
     options?: RemoteWorkerMonitorOptions,
   ) {
     this.storagePath = options?.storagePath ?? DEFAULT_TRACKED_WORKERS_PATH;
+    this.managedStoragePath = path.join(
+      path.dirname(this.storagePath),
+      MANAGED_SESSIONS_FILENAME,
+    );
     this.pollIntervalMs = options?.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
     this.ambientReconcileIntervalMs = options?.ambientReconcileIntervalMs ?? 0;
     this.startupGraceMs = options?.startupGraceMs ?? DEFAULT_STARTUP_GRACE_MS;
@@ -202,21 +210,62 @@ export class RemoteWorkerMonitor {
     return [...this.tracked.values()];
   }
 
+  private capSet(set: Set<string>, limit = MAX_MANAGED_SESSION_ENTRIES): void {
+    while (set.size > limit) {
+      const oldest = set.values().next().value;
+      if (oldest === undefined) break;
+      set.delete(oldest);
+    }
+  }
+
+  private addManagedKey(key: string): boolean {
+    const removedReleased = this.releasedSessions.delete(key);
+    const hadManaged = this.handedOffSessions.has(key);
+    if (hadManaged) {
+      this.handedOffSessions.delete(key);
+    }
+    this.handedOffSessions.add(key);
+    this.capSet(this.handedOffSessions);
+    this.mutatedManagedKeys.add(key);
+    return !hadManaged || removedReleased;
+  }
+
+  private markReleasedKey(key: string): boolean {
+    const removedManaged = this.handedOffSessions.delete(key);
+    const hadReleased = this.releasedSessions.has(key);
+    if (hadReleased) {
+      this.releasedSessions.delete(key);
+    }
+    this.releasedSessions.add(key);
+    this.capSet(this.releasedSessions);
+    this.mutatedManagedKeys.add(key);
+    return removedManaged || !hadReleased;
+  }
+
   markHandedOff(hostId: string, agentId: string): void {
     if (this.disposed || !hostId || !agentId) return;
     const key = `${hostId}:${agentId}`;
-    this.releasedSessions.delete(key);
-    this.handedOffSessions.add(key);
+    if (this.addManagedKey(key)) {
+      void this.persistManaged();
+    }
   }
 
   unmarkHandedOff(hostId: string, agentId: string): void {
     if (!hostId || !agentId) return;
-    this.handedOffSessions.delete(`${hostId}:${agentId}`);
+    const key = `${hostId}:${agentId}`;
+    this.mutatedManagedKeys.add(key);
+    if (this.handedOffSessions.delete(key)) {
+      void this.persistManaged();
+    }
   }
 
   isSessionReleased(hostId: string, agentId: string): boolean {
     if (!hostId || !agentId) return false;
     return this.releasedSessions.has(`${hostId}:${agentId}`);
+  }
+
+  async ensureReady(): Promise<void> {
+    await this.ensureLoaded();
   }
 
   /**
@@ -227,13 +276,14 @@ export class RemoteWorkerMonitor {
   releaseSession(hostId: string, agentId: string): void {
     if (!agentId) return;
     const key = `${hostId}:${agentId}`;
-    this.handedOffSessions.delete(key);
-    this.releasedSessions.add(key);
+    const managedChanged = this.markReleasedKey(key);
     this.activeLocalBotTurns.delete(agentId);
     const existing = this.tracked.get(key);
     if (existing && existing.source !== "external") {
       existing.source = "external";
       void this.persist();
+    } else if (managedChanged) {
+      void this.persistManaged();
     }
   }
 
@@ -340,8 +390,9 @@ export class RemoteWorkerMonitor {
     });
     if (opts?.localHostId) {
       const key = `${opts.localHostId}:${agentId}`;
-      this.releasedSessions.delete(key);
-      this.handedOffSessions.add(key);
+      if (this.addManagedKey(key)) {
+        void this.persistManaged();
+      }
     }
   }
 
@@ -380,8 +431,9 @@ export class RemoteWorkerMonitor {
     const now = this.nowFn();
     const key = `${item.hostId || "local"}:${item.agentId}`;
     // User completed a direct turn in this session -> yield managed state back to manual
-    this.handedOffSessions.delete(key);
-    this.releasedSessions.add(key);
+    if (this.markReleasedKey(key)) {
+      void this.persistManaged();
+    }
     this.recentDirectActivity.set(key, {
       item: {
         ...item,
@@ -457,6 +509,38 @@ export class RemoteWorkerMonitor {
   private ensureLoaded(): Promise<void> {
     if (this.loadPromise) return this.loadPromise;
     this.loadPromise = (async () => {
+      // 1. Load persisted managed/released session ownership first so plugin reloads
+      //    never drop idle Bot-dispatched or explicitly handed-off sessions (and never
+      //    re-adopt manually released sessions).
+      try {
+        const rawManaged = await fs.readFile(this.managedStoragePath, "utf8");
+        const parsedManaged = JSON.parse(rawManaged) as unknown;
+        if (parsedManaged && typeof parsedManaged === "object" && !Array.isArray(parsedManaged)) {
+          const rec = parsedManaged as { managed?: unknown; released?: unknown };
+          if (Array.isArray(rec.released)) {
+            for (const item of rec.released) {
+              if (typeof item !== "string" || !item.trim()) continue;
+              if (!this.mutatedManagedKeys.has(item)) {
+                this.releasedSessions.add(item);
+              }
+            }
+            this.capSet(this.releasedSessions);
+          }
+          if (Array.isArray(rec.managed)) {
+            for (const item of rec.managed) {
+              if (typeof item !== "string" || !item.trim()) continue;
+              if (!this.mutatedManagedKeys.has(item) && !this.releasedSessions.has(item)) {
+                this.handedOffSessions.add(item);
+              }
+            }
+            this.capSet(this.handedOffSessions);
+          }
+        }
+      } catch {
+        // No persisted managed-sessions.json yet
+      }
+
+      // 2. Load active tracked remote worker rounds.
       try {
         const raw = await fs.readFile(this.storagePath, "utf8");
         const parsed = JSON.parse(raw) as unknown;
@@ -468,6 +552,7 @@ export class RemoteWorkerMonitor {
           if (!entry.hostId || !entry.agentId || !entry.botAgentId) continue;
           if (entry.startedAt && now - entry.startedAt > TRACK_EXPIRE_MS) continue;
           const key = `${entry.hostId}:${entry.agentId}`;
+          const source = entry.source === "external" ? "external" : "dispatched";
           // Preserve fresher in-memory entries (e.g. track() called right after boot).
           if (!this.tracked.has(key)) {
             this.tracked.set(key, {
@@ -480,7 +565,7 @@ export class RemoteWorkerMonitor {
               taskTitle: entry.taskTitle || `Task ${entry.agentId.slice(0, 7)}`,
               riskLevel: entry.riskLevel ?? "medium",
               provider: entry.provider || "",
-              source: entry.source === "external" ? "external" : "dispatched",
+              source,
               lastStatus: entry.lastStatus || "running",
               lastPermissionCount: entry.lastPermissionCount ?? 0,
               startedAt: entry.startedAt || now,
@@ -496,7 +581,17 @@ export class RemoteWorkerMonitor {
               pendingNeedsInputWakeKey: entry.pendingNeedsInputWakeKey ?? null,
             });
           }
+          // Ensure restored in-flight Bot-dispatched rounds stay in handedOffSessions so
+          // finishing the round does not drop Vesper management after a plugin reload.
+          if (
+            source !== "external" &&
+            !this.mutatedManagedKeys.has(key) &&
+            !this.releasedSessions.has(key)
+          ) {
+            this.handedOffSessions.add(key);
+          }
         }
+        this.capSet(this.handedOffSessions);
         if (!this.disposed && this.tracked.size > 0) {
           this.ensureTimer();
         }
@@ -505,6 +600,36 @@ export class RemoteWorkerMonitor {
       }
     })();
     return this.loadPromise;
+  }
+
+  private async writeManagedFile(): Promise<void> {
+    await fs.mkdir(path.dirname(this.managedStoragePath), { recursive: true });
+    const payload = JSON.stringify(
+      {
+        managed: [...this.handedOffSessions],
+        released: [...this.releasedSessions],
+      },
+      null,
+      2,
+    );
+    const tmp = `${this.managedStoragePath}.${crypto.randomUUID()}.tmp`;
+    await fs.writeFile(tmp, payload, "utf8");
+    await fs.rename(tmp, this.managedStoragePath);
+  }
+
+  private persistManaged(): Promise<void> {
+    if (this.disposed) return Promise.resolve();
+    const run = async () => {
+      await this.ensureLoaded();
+      if (this.disposed) return;
+      try {
+        await this.writeManagedFile();
+      } catch {
+        // Best-effort persistence
+      }
+    };
+    this.persistChain = this.persistChain.catch(() => undefined).then(run);
+    return this.persistChain;
   }
 
   private persist(): Promise<void> {
@@ -518,6 +643,7 @@ export class RemoteWorkerMonitor {
         const tmp = `${this.storagePath}.${crypto.randomUUID()}.tmp`;
         await fs.writeFile(tmp, data, "utf8");
         await fs.rename(tmp, this.storagePath);
+        await this.writeManagedFile();
       } catch {
         // Best-effort persistence
       }
@@ -612,8 +738,7 @@ export class RemoteWorkerMonitor {
     const key = `${worker.hostId}:${worker.agentId}`;
     const prev = this.tracked.get(key);
     const now = this.nowFn();
-    this.releasedSessions.delete(key);
-    this.handedOffSessions.add(key);
+    this.addManagedKey(key);
     this.tracked.set(key, {
       hostId: worker.hostId,
       hostLabel: worker.hostLabel || prev?.hostLabel || worker.hostId,
@@ -644,6 +769,15 @@ export class RemoteWorkerMonitor {
     void this.persist();
   }
 
+  untrack(hostId: string, agentId: string): void {
+    if (!hostId || !agentId) return;
+    const key = `${hostId}:${agentId}`;
+    if (this.tracked.delete(key)) {
+      this.stopTimerIfEmpty();
+      void this.persist();
+    }
+  }
+
   /**
    * Self-healing adoption: if an overview/reconcile discovers an active running or
    * needs_input remote worker labeled as dispatched by Personal Bot that is missing
@@ -663,8 +797,9 @@ export class RemoteWorkerMonitor {
       if (adoptedSource === "external") {
         // Untracked running session discovered ambiently -> user started a direct turn;
         // immediately clear any stale handed-off badge instead of waiting for turn end.
-        this.handedOffSessions.delete(key);
-        this.releasedSessions.add(key);
+        this.markReleasedKey(key);
+      } else {
+        this.addManagedKey(key);
       }
       this.tracked.set(key, {
         hostId: w.hostId,
@@ -748,6 +883,8 @@ export class RemoteWorkerMonitor {
         const record = detail as Record<string, unknown>;
         if (record.archivedAt) {
           this.tracked.delete(key);
+          this.handedOffSessions.delete(key);
+          this.mutatedManagedKeys.add(key);
           mutated = true;
           continue;
         }
@@ -832,8 +969,7 @@ export class RemoteWorkerMonitor {
           (!entry.baselineUserText || latestUserPrefix !== entry.baselineUserText)
         ) {
           entry.source = "external";
-          this.handedOffSessions.delete(key);
-          this.releasedSessions.add(key);
+          this.markReleasedKey(key);
           mutated = true;
         }
         const latestAssistant = [...recentMessages]
@@ -1143,6 +1279,7 @@ export class RemoteWorkerMonitor {
     this.activeLocalBotTurns.clear();
     this.handedOffSessions.clear();
     this.releasedSessions.clear();
+    this.mutatedManagedKeys.clear();
     this.livePaseo = null;
   }
 }

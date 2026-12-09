@@ -645,6 +645,7 @@ export default function contribute(server: PluginServerContext) {
     const [settings, dir] = await Promise.all([
       readSettings(),
       paseo.hosts.list().catch(() => null),
+      workerMonitor.ensureReady(),
     ]);
     const selfId = dir?.self.serverId ?? "";
     const managedKeys = new Set(workerMonitor.listManagedSessionKeys(selfId));
@@ -672,7 +673,10 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(syncSessionOwnershipRpc, async (input, { paseo }) => {
     workerMonitor.attachPaseo(paseo);
-    const dir = await paseo.hosts.list().catch(() => null);
+    const [dir] = await Promise.all([
+      paseo.hosts.list().catch(() => null),
+      workerMonitor.ensureReady(),
+    ]);
     const selfId = dir?.self.serverId ?? "";
     const isLocal = !selfId || input.hostId === selfId;
     return workerMonitor.reconcileActiveSession({
