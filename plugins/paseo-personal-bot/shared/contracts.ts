@@ -26,7 +26,7 @@ export const WorktreeActionSchema = z.enum(["branch-off", "checkout"]);
 export type WorktreeAction = z.infer<typeof WorktreeActionSchema>;
 
 export const PersonalBotSettingsSchema = z.object({
-  botName: z.string().default("Personal Bot"),
+  botName: z.string().default("Vesper"),
   provider: z.string().default(""),
   thinkingOptionId: z.string().default(""),
   workerProvider: z.string().default(""),
@@ -49,11 +49,15 @@ export const DEFAULT_PERSONAL_BOT_SETTINGS: PersonalBotSettings =
 export const personalBotSettings = defineSettings({
   id: "personal-bot-settings",
   scope: "host",
-  version: 1,
+  version: 2,
   schema: PersonalBotSettingsSchema,
   migrate(values) {
     if (!values || typeof values !== "object") return DEFAULT_PERSONAL_BOT_SETTINGS;
-    return PersonalBotSettingsSchema.parse(values);
+    const rec = { ...(values as Record<string, unknown>) };
+    if (!rec.botName || rec.botName === "Personal Bot") {
+      rec.botName = "Vesper";
+    }
+    return PersonalBotSettingsSchema.parse(rec);
   },
 });
 
@@ -497,7 +501,22 @@ export const getManagedSessionsRpc = defineRpc({
   input: z.object({}),
   output: z.object({
     botHostId: z.string(),
+    botName: z.string().optional(),
     managedKeys: z.array(z.string()),
+  }),
+});
+
+export const syncSessionOwnershipRpc = defineRpc({
+  name: "personal-bot.sync-session-ownership",
+  input: z.object({
+    hostId: z.string().min(1),
+    agentId: z.string().min(1),
+    status: z.string().optional(),
+    latestUserMessage: z.string().optional(),
+  }),
+  output: z.object({
+    managed: z.boolean(),
+    changed: z.boolean(),
   }),
 });
 

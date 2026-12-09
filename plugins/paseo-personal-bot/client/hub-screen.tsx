@@ -448,7 +448,7 @@ export function PersonalBotHubScreen({
         carryContext: false,
       });
       if (!res.ok || !res.agentId) {
-        toast.error(res.error ?? "Failed to reset Personal Bot conversation");
+        toast.error(res.error ?? "Failed to reset Vesper conversation");
         return;
       }
       seedEmptyBotChatCache(host.id, res.agentId);

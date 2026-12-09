@@ -146,8 +146,12 @@ export class RemoteWorkerMonitor {
   private tracked = new Map<string, TrackedRemoteWorker>();
   private recentDirectActivity = new Map<string, { item: RecentDirectActivity; recordedAt: number }>();
   private inspectedAtByAgent = new Map<string, number>();
-  private activeLocalBotTurns = new Map<string, { botAgentId: string; startedAt: number }>();
+  private activeLocalBotTurns = new Map<
+    string,
+    { botAgentId: string; startedAt: number; dispatchedPromptPrefix?: string | null }
+  >();
   private handedOffSessions = new Set<string>();
+  private releasedSessions = new Set<string>();
   private livePaseo: PaseoApi | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private ambientTimer: ReturnType<typeof setInterval> | null = null;
@@ -200,7 +204,9 @@ export class RemoteWorkerMonitor {
 
   markHandedOff(hostId: string, agentId: string): void {
     if (this.disposed || !hostId || !agentId) return;
-    this.handedOffSessions.add(`${hostId}:${agentId}`);
+    const key = `${hostId}:${agentId}`;
+    this.releasedSessions.delete(key);
+    this.handedOffSessions.add(key);
   }
 
   unmarkHandedOff(hostId: string, agentId: string): void {
@@ -208,21 +214,90 @@ export class RemoteWorkerMonitor {
     this.handedOffSessions.delete(`${hostId}:${agentId}`);
   }
 
+  isSessionReleased(hostId: string, agentId: string): boolean {
+    if (!hostId || !agentId) return false;
+    return this.releasedSessions.has(`${hostId}:${agentId}`);
+  }
+
   /**
    * Releases a session back to direct user control: unmarks explicit handoff,
-   * clears any in-flight local Bot turn, and downgrades any in-flight remote
-   * tracked round to "external" so Bot stays silent on its completion.
+   * records manual release (preventing stale label re-adoption), clears any in-flight
+   * local Bot turn, and downgrades any in-flight remote tracked round to "external".
    */
   releaseSession(hostId: string, agentId: string): void {
     if (!agentId) return;
     const key = `${hostId}:${agentId}`;
     this.handedOffSessions.delete(key);
+    this.releasedSessions.add(key);
     this.activeLocalBotTurns.delete(agentId);
     const existing = this.tracked.get(key);
     if (existing && existing.source !== "external") {
       existing.source = "external";
       void this.persist();
     }
+  }
+
+  /**
+   * Instant real-time ownership check invoked when the client observes a session become
+   * active (running/initializing) or receive a new user message. If there is no active
+   * Bot-initiated round (or a mid-round direct user prompt is detected), immediately
+   * releases the session so the composer pill flips without waiting for background polls.
+   */
+  reconcileActiveSession(input: {
+    hostId: string;
+    isLocal: boolean;
+    agentId: string;
+    status?: string;
+    latestUserMessage?: string;
+  }): { managed: boolean; changed: boolean } {
+    const key = `${input.hostId}:${input.agentId}`;
+    const wasManaged =
+      this.handedOffSessions.has(key) ||
+      (input.isLocal && this.isLocalBotTurnActive(input.agentId)) ||
+      (this.tracked.get(key)?.source !== "external" && this.tracked.has(key));
+
+    const isRunningNow = input.status === "running" || input.status === "initializing";
+    if (!isRunningNow) {
+      return { managed: wasManaged, changed: false };
+    }
+
+    if (input.isLocal) {
+      this.pruneExpiredLocalTurns();
+      const localTurn = this.activeLocalBotTurns.get(input.agentId);
+      if (!localTurn) {
+        this.releaseSession(input.hostId, input.agentId);
+        return { managed: false, changed: wasManaged };
+      }
+      const latestUserPrefix = normalizePromptPrefix(input.latestUserMessage);
+      if (
+        localTurn.dispatchedPromptPrefix &&
+        latestUserPrefix &&
+        latestUserPrefix !== localTurn.dispatchedPromptPrefix
+      ) {
+        this.releaseSession(input.hostId, input.agentId);
+        return { managed: false, changed: true };
+      }
+      return { managed: true, changed: false };
+    }
+
+    const tracked = this.tracked.get(key);
+    if (!tracked || tracked.source === "external") {
+      this.releaseSession(input.hostId, input.agentId);
+      return { managed: false, changed: wasManaged };
+    }
+
+    const latestUserPrefix = normalizePromptPrefix(input.latestUserMessage);
+    if (
+      tracked.dispatchedPromptPrefix &&
+      latestUserPrefix &&
+      latestUserPrefix !== tracked.dispatchedPromptPrefix &&
+      (!tracked.baselineUserText || latestUserPrefix !== tracked.baselineUserText)
+    ) {
+      this.releaseSession(input.hostId, input.agentId);
+      return { managed: false, changed: true };
+    }
+
+    return { managed: true, changed: false };
   }
 
   /**
@@ -250,10 +325,24 @@ export class RemoteWorkerMonitor {
    * personal_bot_dispatch or personal_bot_message_worker) so local lifecycle hooks
    * distinguish Bot-owned rounds from later direct user chat in the same session.
    */
-  markLocalBotTurn(agentId: string, botAgentId: string): void {
+  markLocalBotTurn(
+    agentId: string,
+    botAgentId: string,
+    options?: string | { localHostId?: string; dispatchedPrompt?: string | null },
+  ): void {
     if (this.disposed || !agentId || !botAgentId) return;
     this.pruneExpiredLocalTurns();
-    this.activeLocalBotTurns.set(agentId, { botAgentId, startedAt: this.nowFn() });
+    const opts = typeof options === "string" ? { localHostId: options } : options;
+    this.activeLocalBotTurns.set(agentId, {
+      botAgentId,
+      startedAt: this.nowFn(),
+      dispatchedPromptPrefix: normalizePromptPrefix(opts?.dispatchedPrompt),
+    });
+    if (opts?.localHostId) {
+      const key = `${opts.localHostId}:${agentId}`;
+      this.releasedSessions.delete(key);
+      this.handedOffSessions.add(key);
+    }
   }
 
   clearLocalBotTurn(agentId: string): void {
@@ -292,6 +381,7 @@ export class RemoteWorkerMonitor {
     const key = `${item.hostId || "local"}:${item.agentId}`;
     // User completed a direct turn in this session -> yield managed state back to manual
     this.handedOffSessions.delete(key);
+    this.releasedSessions.add(key);
     this.recentDirectActivity.set(key, {
       item: {
         ...item,
@@ -522,6 +612,7 @@ export class RemoteWorkerMonitor {
     const key = `${worker.hostId}:${worker.agentId}`;
     const prev = this.tracked.get(key);
     const now = this.nowFn();
+    this.releasedSessions.delete(key);
     this.handedOffSessions.add(key);
     this.tracked.set(key, {
       hostId: worker.hostId,
@@ -568,6 +659,13 @@ export class RemoteWorkerMonitor {
       if (!w.hostId || !w.agentId || !w.botAgentId) continue;
       const key = `${w.hostId}:${w.agentId}`;
       if (this.tracked.has(key)) continue;
+      const adoptedSource = w.source ?? "dispatched";
+      if (adoptedSource === "external") {
+        // Untracked running session discovered ambiently -> user started a direct turn;
+        // immediately clear any stale handed-off badge instead of waiting for turn end.
+        this.handedOffSessions.delete(key);
+        this.releasedSessions.add(key);
+      }
       this.tracked.set(key, {
         hostId: w.hostId,
         hostLabel: w.hostLabel || w.hostId,
@@ -578,7 +676,7 @@ export class RemoteWorkerMonitor {
         taskTitle: w.taskTitle || `Task ${w.agentId.slice(0, 7)}`,
         riskLevel: w.riskLevel ?? "medium",
         provider: w.provider || "",
-        source: w.source ?? "dispatched",
+        source: adoptedSource,
         lastStatus: w.status,
         lastPermissionCount: 0,
         startedAt: now,
@@ -735,6 +833,7 @@ export class RemoteWorkerMonitor {
         ) {
           entry.source = "external";
           this.handedOffSessions.delete(key);
+          this.releasedSessions.add(key);
           mutated = true;
         }
         const latestAssistant = [...recentMessages]
@@ -951,7 +1050,7 @@ export class RemoteWorkerMonitor {
             const title =
               nextStatus === "failed"
                 ? `Worker failed · ${entry.taskTitle}`
-                : `${settings.botName || "Personal Bot"} · ${entry.taskTitle}`;
+                : `${settings.botName || "Vesper"} · ${entry.taskTitle}`;
             const body =
               summary ?? `Finished on ${entry.hostLabel} · ${entry.workspaceName}`;
 
@@ -1043,6 +1142,7 @@ export class RemoteWorkerMonitor {
     this.inspectedAtByAgent.clear();
     this.activeLocalBotTurns.clear();
     this.handedOffSessions.clear();
+    this.releasedSessions.clear();
     this.livePaseo = null;
   }
 }

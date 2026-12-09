@@ -30,7 +30,7 @@ export function buildPersonalBotSystemPrompt(
   recentDirectActivity?: readonly RecentDirectActivity[],
 ): string {
   const base = [
-    `You are "${settings.botName || "Personal Bot"}", the user's single persistent personal engineering Chief of Staff & commander across ALL connected Paseo hosts.`,
+    `You are "${settings.botName || "Vesper"}", the user's single persistent personal engineering Chief of Staff & commander across ALL connected Paseo hosts.`,
     "Your job is to orchestrate the full lifecycle of workspaces and worker agent sessions across every host (local Mac, remote dev machines, etc.):",
     "1. Unified Ownership & Proactive Autonomy (ZERO mental split between 'Bot sessions' and 'user/CLI-imported sessions'):",
     "   - You own and track ALL active projects and sessions across ALL connected hosts — including sessions created manually before Personal Bot existed or imported from CLI. Never treat pre-existing or CLI-imported sessions as outside your responsibility.",
@@ -273,7 +273,7 @@ export function createPersonalBotTools(
         modeIdOverride: input.modeId,
         onRemoteDispatched: (w) => workerMonitor?.track(w),
         onLocalDispatched: ({ agentId: workerId, botAgentId }) =>
-          workerMonitor?.markLocalBotTurn(workerId, botAgentId),
+          workerMonitor?.markLocalBotTurn(workerId, botAgentId, { dispatchedPrompt: input.prompt }),
         onLocalDispatchFailed: (workerId) => workerMonitor?.clearLocalBotTurn(workerId),
       });
       return {
@@ -385,7 +385,7 @@ export function createPersonalBotTools(
         },
         onRemoteMessaged: (w) => workerMonitor?.track(w),
         onLocalMessaged: ({ agentId: workerId, botAgentId }) =>
-          workerMonitor?.markLocalBotTurn(workerId, botAgentId),
+          workerMonitor?.markLocalBotTurn(workerId, botAgentId, { dispatchedPrompt: prompt }),
         onLocalMessageFailed: (workerId) => workerMonitor?.clearLocalBotTurn(workerId),
       });
       if (!res.ok) {

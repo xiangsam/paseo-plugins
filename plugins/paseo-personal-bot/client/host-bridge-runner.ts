@@ -443,7 +443,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
           : {
               behavior: "deny",
               interrupt: false,
-              message: message || "Denied by Personal Bot.",
+              message: message || "Denied by Vesper.",
             },
       });
     }

@@ -28,6 +28,7 @@ import {
   runRoutineNowRpc,
   saveMemoryRpc,
   sendToBotRpc,
+  syncSessionOwnershipRpc,
   undoMemoryRpc,
   toggleRoutineRpc,
   upsertRoutineRpc,
@@ -270,7 +271,7 @@ export default function contribute(server: PluginServerContext) {
       ) {
         await server.notifications
           .send({
-            title: `${settings.botName || "Personal Bot"} · ${taskTitle}`,
+            title: `${settings.botName || "Vesper"} · ${taskTitle}`,
             body:
               outcome.kind === "failed"
                 ? `Failed: ${outcome.error.message}`
@@ -635,17 +636,21 @@ export default function contribute(server: PluginServerContext) {
 
   server.handle(getManagedSessionsRpc, async (_input, { paseo }) => {
     workerMonitor.attachPaseo(paseo);
-    const dir = await paseo.hosts.list().catch(() => null);
+    const [settings, dir] = await Promise.all([
+      readSettings(),
+      paseo.hosts.list().catch(() => null),
+    ]);
     const selfId = dir?.self.serverId ?? "";
     const managedKeys = new Set(workerMonitor.listManagedSessionKeys(selfId));
-    // Also surface currently active local Bot-dispatched agents (when they haven't had
-    // direct user activity overriding them) so managed badges stay accurate after reload.
+    // Also surface currently active local Bot-dispatched agents (when they haven't been
+    // released or taken over by direct user chat) so managed badges stay accurate after reload.
     try {
       const localAgents = await paseo.agents.list({ scope: "active" });
       for (const entry of localAgents.entries) {
         const a = entry.agent;
         if (a.archivedAt || a.background) continue;
         if (!a.labels?.[BOT_DISPATCHED_BY_LABEL]) continue;
+        if (selfId && workerMonitor.isSessionReleased(selfId, a.id)) continue;
         if (workerMonitor.getUnseenDirectActivity(selfId, a.id)) continue;
         if (selfId) managedKeys.add(`${selfId}:${a.id}`);
       }
@@ -654,8 +659,23 @@ export default function contribute(server: PluginServerContext) {
     }
     return {
       botHostId: selfId,
+      botName: settings.botName.trim() || "Vesper",
       managedKeys: [...managedKeys],
     };
+  });
+
+  server.handle(syncSessionOwnershipRpc, async (input, { paseo }) => {
+    workerMonitor.attachPaseo(paseo);
+    const dir = await paseo.hosts.list().catch(() => null);
+    const selfId = dir?.self.serverId ?? "";
+    const isLocal = !selfId || input.hostId === selfId;
+    return workerMonitor.reconcileActiveSession({
+      hostId: input.hostId,
+      isLocal,
+      agentId: input.agentId,
+      status: input.status,
+      latestUserMessage: input.latestUserMessage,
+    });
   });
 
   server.handle(handOffSessionRpc, async (input, { paseo }) => {
@@ -728,7 +748,10 @@ export default function contribute(server: PluginServerContext) {
 
       if (isActiveNow) {
         if (isLocal) {
-          workerMonitor.markLocalBotTurn(input.agentId, botAgentId);
+          workerMonitor.markLocalBotTurn(input.agentId, botAgentId, {
+            localHostId: input.hostId,
+            dispatchedPrompt: latestUser ?? null,
+          });
         } else {
           workerMonitor.track({
             hostId: input.hostId,
@@ -757,7 +780,7 @@ export default function contribute(server: PluginServerContext) {
         latestAssistant ? `- Latest Worker Output:\n${latestAssistant.slice(0, 700)}` : null,
         "",
         "Instructions:",
-        `1. The user explicitly handed this session back to Personal Bot. Inspect live tail via personal_bot_inspect_worker if the snippet above is incomplete, silently sync the latest progress into PROJECTS.md via personal_bot_projects_update, and confirm takeover in 2–3 crisp lines in the user's language linking ${workerLink} (bottom-line current state + whether any call is needed).`,
+        `1. The user explicitly handed this session back to ${settings.botName || "Vesper"}. Inspect live tail via personal_bot_inspect_worker if the snippet above is incomplete, silently sync the latest progress into PROJECTS.md via personal_bot_projects_update, and confirm takeover in 2–3 crisp lines in the user's language linking ${workerLink} (bottom-line current state + whether any call is needed).`,
       ]
         .filter((line): line is string => Boolean(line))
         .join("\n");

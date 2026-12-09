@@ -3,6 +3,7 @@ import {
   getManagedSessionsRpc,
   handOffSessionRpc,
   releaseSessionRpc,
+  syncSessionOwnershipRpc,
 } from "../shared/contracts";
 
 export interface HandOffSessionPayload {
@@ -22,11 +23,20 @@ export interface HandOffSessionResult {
   error?: string;
 }
 
+export interface SyncOwnershipPayload {
+  hostId: string;
+  agentId: string;
+  status?: string;
+  latestUserMessage?: string;
+}
+
 export interface PersonalBotHandoffBridge {
   readonly botHostId: string;
+  readonly botName: string;
   isManaged(hostId: string, agentId: string): boolean;
   subscribe(listener: () => void): () => void;
   refresh(): Promise<void>;
+  syncOwnership(input: SyncOwnershipPayload): Promise<boolean>;
   handOff(input: HandOffSessionPayload): Promise<HandOffSessionResult>;
   release(hostId: string, agentId: string): Promise<HandOffSessionResult>;
 }
@@ -59,6 +69,7 @@ export function getPersonalBotHandoffBridge(): PersonalBotHandoffBridge | null {
 export function installPersonalBotHandoffBridge(client: PluginClientContext): () => void {
   let disposed = false;
   let botHostId = "";
+  let botName = "Vesper";
   let managedKeys = new Set<string>();
   let inflightRefresh: Promise<void> | null = null;
   let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -82,12 +93,15 @@ export function installPersonalBotHandoffBridge(client: PluginClientContext): ()
         const res = await client.rpc(getManagedSessionsRpc, {});
         if (disposed) return;
         const nextHostId = res.botHostId || botHostId;
+        const nextBotName = res.botName?.trim() || botName;
         const nextSet = new Set(res.managedKeys ?? []);
         const changed =
           nextHostId !== botHostId ||
+          nextBotName !== botName ||
           nextSet.size !== managedKeys.size ||
           [...nextSet].some((k) => !managedKeys.has(k));
         botHostId = nextHostId;
+        botName = nextBotName;
         managedKeys = nextSet;
         if (changed) emit();
       } catch {
@@ -119,6 +133,9 @@ export function installPersonalBotHandoffBridge(client: PluginClientContext): ()
     get botHostId() {
       return botHostId;
     },
+    get botName() {
+      return botName;
+    },
     isManaged(hostId: string, agentId: string): boolean {
       if (!hostId || !agentId) return false;
       return managedKeys.has(`${hostId}:${agentId}`);
@@ -133,6 +150,23 @@ export function installPersonalBotHandoffBridge(client: PluginClientContext): ()
       };
     },
     refresh,
+    async syncOwnership(input: SyncOwnershipPayload): Promise<boolean> {
+      const key = `${input.hostId}:${input.agentId}`;
+      try {
+        const res = await client.rpc(syncSessionOwnershipRpc, input);
+        if (disposed) return res.managed;
+        const prev = managedKeys.has(key);
+        if (res.managed !== prev) {
+          managedKeys = new Set(managedKeys);
+          if (res.managed) managedKeys.add(key);
+          else managedKeys.delete(key);
+          emit();
+        }
+        return res.managed;
+      } catch {
+        return managedKeys.has(key);
+      }
+    },
     async handOff(input: HandOffSessionPayload): Promise<HandOffSessionResult> {
       try {
         const res = await client.rpc(handOffSessionRpc, input);

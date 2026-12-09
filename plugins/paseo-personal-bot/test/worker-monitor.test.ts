@@ -1688,6 +1688,82 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
       monitor.releaseSession("srv_local", "ag_local");
       assert.equal(monitor.isLocalBotTurnActive("ag_local"), false);
       assert.ok(!monitor.listManagedSessionKeys("srv_local").includes("srv_local:ag_local"));
+      assert.equal(monitor.isSessionReleased("srv_local", "ag_local"), true);
+
+      // Instant real-time ownership reconciliation when user sends directly in an idle handed-off session
+      monitor.markHandedOff("srv_remote", "ag_idle_handed");
+      assert.ok(monitor.listManagedSessionKeys("srv_local").includes("srv_remote:ag_idle_handed"));
+      const idleTakeover = monitor.reconcileActiveSession({
+        hostId: "srv_remote",
+        isLocal: false,
+        agentId: "ag_idle_handed",
+        status: "running",
+        latestUserMessage: "我直接在这里发一条新消息",
+      });
+      assert.deepEqual(idleTakeover, { managed: false, changed: true });
+      assert.ok(!monitor.listManagedSessionKeys("srv_local").includes("srv_remote:ag_idle_handed"));
+
+      // Genuine active Bot-dispatched remote round stays managed, until user sends a different prompt mid-round
+      monitor.track({
+        hostId: "srv_remote",
+        hostLabel: "dev",
+        workspaceId: "wks_2",
+        workspaceName: "proj",
+        agentId: "ag_bot_round",
+        botAgentId: "bot-main",
+        taskTitle: "Bot Round",
+        observedRunning: true,
+        dispatchedPrompt: "Vesper dispatched prompt",
+      });
+      assert.deepEqual(
+        monitor.reconcileActiveSession({
+          hostId: "srv_remote",
+          isLocal: false,
+          agentId: "ag_bot_round",
+          status: "running",
+          latestUserMessage: "Vesper dispatched prompt",
+        }),
+        { managed: true, changed: false },
+      );
+      assert.deepEqual(
+        monitor.reconcileActiveSession({
+          hostId: "srv_remote",
+          isLocal: false,
+          agentId: "ag_bot_round",
+          status: "running",
+          latestUserMessage: "我自己插一句接管这个任务",
+        }),
+        { managed: false, changed: true },
+      );
+      assert.ok(!monitor.listManagedSessionKeys("srv_local").includes("srv_remote:ag_bot_round"));
+
+      // Local active Bot turn stays managed for its own prompt, but flips immediately if user sends a different prompt
+      monitor.markLocalBotTurn("ag_local_round", "bot-main", {
+        localHostId: "srv_local",
+        dispatchedPrompt: "Vesper local prompt",
+      });
+      assert.deepEqual(
+        monitor.reconcileActiveSession({
+          hostId: "srv_local",
+          isLocal: true,
+          agentId: "ag_local_round",
+          status: "running",
+          latestUserMessage: "Vesper local prompt",
+        }),
+        { managed: true, changed: false },
+      );
+      assert.deepEqual(
+        monitor.reconcileActiveSession({
+          hostId: "srv_local",
+          isLocal: true,
+          agentId: "ag_local_round",
+          status: "running",
+          latestUserMessage: "本地对话我自己接管一下",
+        }),
+        { managed: false, changed: true },
+      );
+      assert.equal(monitor.isLocalBotTurnActive("ag_local_round"), false);
+      assert.ok(!monitor.listManagedSessionKeys("srv_local").includes("srv_local:ag_local_round"));
     } finally {
       monitor.dispose();
       waker.dispose();

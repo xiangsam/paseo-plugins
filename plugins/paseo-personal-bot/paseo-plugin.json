@@ -1,6 +1,6 @@
 {
   "id": "paseo-personal-bot",
-  "name": "Personal Bot",
+  "name": "Vesper",
   "media": [],
   "requirements": {
     "paseo": ">=0.19.0"

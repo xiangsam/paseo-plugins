@@ -161,7 +161,7 @@ async function ensureBotBackgroundWorkspace(
   const botDir = resolveBotDirectory(settings);
   await ensureDirectoryWithReadme(botDir);
   const targetNorm = normalizeDir(botDir);
-  const title = settings.botName || "Personal Bot";
+  const title = settings.botName || "Vesper";
 
   const { entries } = await paseo.workspaces.list({
     includeBackground: true,
@@ -298,7 +298,7 @@ export async function createCommanderChat(
       provider,
       ...(thinkingOptionId ? { thinkingOptionId } : {}),
     },
-    title: options?.title?.trim() || settings.botName || "Personal Bot",
+    title: options?.title?.trim() || settings.botName || "Vesper",
     labels: {
       [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
       ...(handoffId ? { [BOT_HANDOFF_ID_LABEL]: handoffId } : {}),
@@ -625,7 +625,7 @@ export async function buildMultiHostHubState(
     .map((a) => ({
       agentId: a.id,
       workspaceId: a.workspaceId!,
-      title: a.title || settings.botName || "Personal Bot",
+      title: a.title || settings.botName || "Vesper",
       status: a.status,
       provider: a.model ? `${a.provider}/${a.model}` : a.provider,
       updatedAt: a.updatedAt,
@@ -643,7 +643,7 @@ export async function buildMultiHostHubState(
             provider: botAgent.model
               ? `${botAgent.provider}/${botAgent.model}`
               : botAgent.provider,
-            title: botAgent.title || settings.botName || "Personal Bot",
+            title: botAgent.title || settings.botName || "Vesper",
           }
         : null,
     botChats,
@@ -1875,7 +1875,7 @@ export async function approveWorkerAcrossHosts(
           : {
               behavior: "deny",
               interrupt: false,
-              message: input.message || "Denied by Personal Bot.",
+              message: input.message || "Denied by Vesper.",
             },
       });
     }
