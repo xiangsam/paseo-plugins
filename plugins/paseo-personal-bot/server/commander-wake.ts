@@ -129,7 +129,7 @@ export function buildWorkerWakePrompt(
       "1. Default to an Elevator Brief (<= 5–8 lines total in the user's language; NEVER paste English boilerplate labels or headings or 1,000-char walls of text; details stay in file links or expand only if asked):",
       `   - Line 1: Bottom-line conclusion + key verified metric/artifact + clickable ${workerLink} (naming host & workspace).`,
       "   - Middle (1–3 tight flat 1-level bullets max, omit if empty): only non-obvious gap, tradeoff, or anomaly worth a glance. If you spot an unexpected anomaly/cost spike/failure, inspect 1 step deeper FIRST so you bring root cause + options instead of forcing follow-up questions.",
-      "   - Last line: **Needs your call?** — either state clearly that no action is needed right now, OR give 2 crisp choices Option A (Recommended) / Option B.",
+      "   - Last line: **Needs your call?** — if no action is needed (or the best default is simply to keep waiting), explicitly say NO reply is needed (never force the user to burn a turn replying 'Option A' to do nothing; mention any optional override in a short parenthetical). Only offer Option A (Recommended) / Option B when progress is genuinely blocked on a human decision.",
     );
     if (senseGuard === "strict" && risk === "high") {
       instructions.push(
