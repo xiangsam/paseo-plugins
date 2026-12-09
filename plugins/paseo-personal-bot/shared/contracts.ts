@@ -31,6 +31,7 @@ export const PersonalBotSettingsSchema = z.object({
   thinkingOptionId: z.string().default(""),
   workerProvider: z.string().default(""),
   workerPermissionMode: WorkerPermissionPolicySchema.default("auto"),
+  confirmWorkerDispatch: z.boolean().default(true),
   senseGuard: SenseGuardModeSchema.default("balanced"),
   botDirectory: z.string().default(""),
   autoReportWorkers: z.boolean().default(true),
@@ -548,6 +549,59 @@ export const releaseSessionRpc = defineRpc({
   output: z.object({
     ok: z.boolean(),
     managed: z.boolean().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const PendingDispatchApprovalSchema = z.object({
+  id: z.string(),
+  botAgentId: z.string(),
+  createdAt: z.number(),
+  hostId: z.string(),
+  hostLabel: z.string(),
+  workspaceId: z.string().optional(),
+  workspaceName: z.string().optional(),
+  project: z.string().optional(),
+  taskTitle: z.string(),
+  promptPreview: z.string(),
+  riskLevel: TaskRiskLevelSchema,
+  isolation: WorkspaceIsolationModeSchema,
+  branchName: z.string().optional(),
+  recommendedProvider: z.string(),
+  recommendedThinkingOptionId: z.string().optional(),
+});
+
+export type PendingDispatchApproval = z.infer<typeof PendingDispatchApprovalSchema>;
+
+export const pendingDispatchesSub = defineSubscription({
+  name: "personal-bot.pending-dispatches",
+  input: z.object({}),
+  event: z.object({
+    items: z.array(PendingDispatchApprovalSchema),
+  }),
+});
+
+export const listPendingDispatchesRpc = defineRpc({
+  name: "personal-bot.list-pending-dispatches",
+  input: z.object({
+    botAgentId: z.string().optional(),
+  }),
+  output: z.object({
+    items: z.array(PendingDispatchApprovalSchema),
+  }),
+});
+
+export const resolvePendingDispatchRpc = defineRpc({
+  name: "personal-bot.resolve-pending-dispatch",
+  input: z.object({
+    id: z.string().min(1),
+    approved: z.boolean(),
+    provider: z.string().optional(),
+    thinkingOptionId: z.string().optional(),
+    reason: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
     error: z.string().optional(),
   }),
 });

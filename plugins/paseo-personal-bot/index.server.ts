@@ -19,12 +19,15 @@ import {
   handOffSessionRpc,
   hostBridgeReplyRpc,
   hostBridgeSub,
+  listPendingDispatchesRpc,
   listRoutinesRpc,
   newBotChatRpc,
+  pendingDispatchesSub,
   personalBotSettings,
   readFilePreviewRpc,
   registerAppHostsRpc,
   releaseSessionRpc,
+  resolvePendingDispatchRpc,
   runRoutineNowRpc,
   saveMemoryRpc,
   sendToBotRpc,
@@ -55,6 +58,7 @@ import {
 } from "./server/bot-tools";
 import { clearWorkerAttention } from "./server/attention-cleaner";
 import { CommanderWaker, shouldSendWorkerNotification } from "./server/commander-wake";
+import { DispatchApprovalManager } from "./server/dispatch-approval";
 import { readFilePreview } from "./server/file-preview";
 import { MultiHostBridge } from "./server/host-bridge";
 import { readDoc, readMemory, readProjects, undoDoc, writeDoc } from "./server/memory-store";
@@ -93,7 +97,23 @@ export default function contribute(server: PluginServerContext) {
     },
   });
   const heartbeat = new ProactiveHeartbeat(readSettings, bridge);
-  const commanderTools = createPersonalBotTools(readSettings, bridge, workerMonitor);
+  const dispatchApproval = new DispatchApprovalManager();
+  const commanderTools = createPersonalBotTools(readSettings, bridge, workerMonitor, {
+    dispatchApproval,
+    notifyDispatchApproval: ({ taskTitle, hostLabel, workspaceName }) => {
+      void readSettings().then((settings) => {
+        const botName = settings.botName.trim() || "Vesper";
+        void server.notifications
+          .send({
+            title: `${botName} · ${taskTitle}`,
+            body: workspaceName
+              ? `确认新 Worker 配置（${hostLabel} / ${workspaceName}）`
+              : `确认新 Worker 配置（${hostLabel}）`,
+          })
+          .catch(() => undefined);
+      });
+    },
+  });
 
   cleanups.push(
     server.addHook("agent.open.before", async ({ request }) => {
@@ -137,7 +157,11 @@ export default function contribute(server: PluginServerContext) {
 
       const refreshed = await paseo.agents.ref(agent.id).refresh().catch(() => null);
       const snapshot = refreshed?.agent;
-      if (snapshot?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER || snapshot?.archivedAt) {
+      if (snapshot?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER) {
+        dispatchApproval.cancelForBot(agent.id);
+        return;
+      }
+      if (snapshot?.archivedAt) {
         return;
       }
       const dispatchedBy = snapshot?.labels?.[BOT_DISPATCHED_BY_LABEL];
@@ -415,6 +439,18 @@ export default function contribute(server: PluginServerContext) {
   server.handle(hostBridgeReplyRpc, async (reply) => {
     bridge.resolveReply(reply);
     return { ok: true };
+  });
+
+  server.handle(pendingDispatchesSub, async (_input, { push, signal }) => {
+    await dispatchApproval.addSubscriber(push, signal);
+  });
+
+  server.handle(listPendingDispatchesRpc, async (input) => {
+    return { items: dispatchApproval.list(input.botAgentId) };
+  });
+
+  server.handle(resolvePendingDispatchRpc, async (input) => {
+    return dispatchApproval.resolve(input);
   });
 
   server.handle(getHubStateRpc, async (_input, { paseo }) => {
@@ -802,6 +838,7 @@ export default function contribute(server: PluginServerContext) {
   });
 
   return () => {
+    dispatchApproval.dispose();
     heartbeat.dispose();
     waker.dispose();
     workerMonitor.dispose();

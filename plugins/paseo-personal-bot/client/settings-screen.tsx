@@ -183,6 +183,14 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
             onValueChange={(workerPermissionMode) => update({ workerPermissionMode })}
           />
 
+          <SettingsSwitch
+            label={t("settingConfirmDispatchLabel")}
+            hint={t("settingConfirmDispatchHint")}
+            value={values.confirmWorkerDispatch}
+            disabled={state.saving}
+            onValueChange={(confirmWorkerDispatch) => update({ confirmWorkerDispatch })}
+          />
+
           <SettingsInput
             label={t("settingCustomPromptLabel")}
             hint={t("settingCustomPromptHint")}

@@ -727,6 +727,7 @@ async function dispatchDirectOnApi(input: {
   baseBranch?: string;
   branchName?: string;
   providerOverride?: string;
+  thinkingOptionIdOverride?: string;
   modeIdOverride?: string;
   onBeforeSend?: (agentId: string) => void;
   onSendFailed?: (agentId: string) => void;
@@ -738,6 +739,7 @@ async function dispatchDirectOnApi(input: {
   branchName?: string;
   agentId: string;
   provider: string;
+  thinkingOptionId?: string;
   modeId?: string;
 }> {
   const {
@@ -755,6 +757,7 @@ async function dispatchDirectOnApi(input: {
     baseBranch,
     branchName,
     providerOverride,
+    thinkingOptionIdOverride,
     modeIdOverride,
     onBeforeSend,
     onSendFailed,
@@ -867,9 +870,11 @@ async function dispatchDirectOnApi(input: {
     modeIdOverride,
   );
 
+  const thinkingOptionId = thinkingOptionIdOverride?.trim() || undefined;
   const worker = await workspace.agents.create({
     config: {
       provider,
+      ...(thinkingOptionId ? { thinkingOptionId } : {}),
       ...(modeId ? { modeId } : {}),
     },
     title: taskTitle,
@@ -896,7 +901,127 @@ async function dispatchDirectOnApi(input: {
     branchName: resolvedBranchName,
     agentId: worker.id,
     provider,
+    ...(thinkingOptionId ? { thinkingOptionId } : {}),
     modeId,
+  };
+}
+
+export async function resolveDispatchTargetPreview(input: {
+  paseo: PaseoApi;
+  bridge: MultiHostBridge;
+  settings: PersonalBotSettings;
+  hostQuery?: string;
+  workspaceId?: string;
+  projectPathOrId?: string;
+  providerOverride?: string;
+  thinkingOptionIdOverride?: string;
+}): Promise<{
+  hostId: string;
+  hostLabel: string;
+  workspaceName?: string;
+  recommendedProvider: string;
+  recommendedThinkingOptionId?: string;
+}> {
+  const {
+    paseo,
+    bridge,
+    settings,
+    hostQuery,
+    workspaceId,
+    projectPathOrId,
+    providerOverride,
+    thinkingOptionIdOverride,
+  } = input;
+
+  let targetHost: HubHostItem | null = null;
+  let workspaceName: string | undefined;
+
+  const hub = await buildMultiHostHubState(paseo, bridge, settings).catch(() => null);
+  if (hostQuery?.trim()) {
+    targetHost = await bridge.resolveHost(paseo, hostQuery);
+  }
+  if (!targetHost && hub) {
+    if (workspaceId?.trim()) {
+      const matchedWs = hub.workspaces.find((w) => w.id === workspaceId.trim());
+      if (matchedWs) {
+        targetHost = hub.hosts.find((h) => h.serverId === matchedWs.hostId) ?? null;
+        workspaceName = matchedWs.title || matchedWs.projectName || undefined;
+      }
+    }
+    if (!targetHost && projectPathOrId?.trim()) {
+      const q = projectPathOrId.trim().toLowerCase();
+      const matchedProject = hub.projects.find(
+        (p) =>
+          p.id === projectPathOrId.trim() ||
+          p.displayName.toLowerCase() === q ||
+          p.rootPath === projectPathOrId.trim(),
+      );
+      if (matchedProject) {
+        targetHost = hub.hosts.find((h) => h.serverId === matchedProject.hostId) ?? null;
+        workspaceName = matchedProject.displayName || undefined;
+      }
+    }
+    if (!targetHost) {
+      targetHost = hub.hosts.find((h) => h.isSelf) ?? hub.hosts[0] ?? null;
+    }
+  } else if (targetHost && hub) {
+    if (workspaceId?.trim()) {
+      const matchedWs = hub.workspaces.find(
+        (w) => w.id === workspaceId.trim() && w.hostId === targetHost?.serverId,
+      );
+      workspaceName = matchedWs?.title || matchedWs?.projectName || undefined;
+    } else if (projectPathOrId?.trim()) {
+      const q = projectPathOrId.trim().toLowerCase();
+      workspaceName =
+        hub.projects.find(
+          (p) =>
+            p.hostId === targetHost?.serverId &&
+            (p.id === projectPathOrId.trim() ||
+              p.displayName.toLowerCase() === q ||
+              p.rootPath === projectPathOrId.trim()),
+        )?.displayName || path.basename(projectPathOrId.trim());
+    }
+  }
+
+  let resolvedHost: HubHostItem;
+  if (targetHost) {
+    resolvedHost = targetHost;
+  } else {
+    const dir = await paseo.hosts.list().catch(() => null);
+    resolvedHost = {
+      serverId: dir?.self.serverId ?? "",
+      label: dir?.self.label ?? "local",
+      status: "online",
+      isSelf: true,
+      transport: "self",
+    };
+  }
+
+  const configuredProvider =
+    providerOverride?.trim() || settings.workerProvider?.trim() || settings.provider?.trim() || "";
+  let recommendedProvider = configuredProvider;
+  if (!recommendedProvider && resolvedHost.isSelf) {
+    recommendedProvider = await resolvePreferredProvider(paseo, "").catch(() => "");
+  } else if (!recommendedProvider && hub) {
+    // Surface the most recently active provider on that host so the user sees what auto-pick would choose
+    const hostWorkers = hub.dispatchedWorkers
+      .filter((w) => w.hostId === resolvedHost.serverId && w.provider)
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+    if (hostWorkers[0]?.provider) {
+      recommendedProvider = hostWorkers[0].provider;
+    }
+  }
+
+  const recommendedThinkingOptionId =
+    thinkingOptionIdOverride?.trim() || settings.thinkingOptionId?.trim() || undefined;
+
+  return {
+    hostId: resolvedHost.serverId,
+    hostLabel: resolvedHost.label,
+    workspaceName:
+      workspaceName || (projectPathOrId?.trim() ? path.basename(projectPathOrId.trim()) : undefined),
+    recommendedProvider,
+    ...(recommendedThinkingOptionId ? { recommendedThinkingOptionId } : {}),
   };
 }
 
@@ -917,6 +1042,7 @@ export async function dispatchWorkerAcrossHosts(input: {
   baseBranch?: string;
   branchName?: string;
   providerOverride?: string;
+  thinkingOptionIdOverride?: string;
   modeIdOverride?: string;
   onRemoteDispatched?: (worker: {
     hostId: string;
@@ -942,6 +1068,7 @@ export async function dispatchWorkerAcrossHosts(input: {
   branchName?: string;
   agentId: string;
   provider: string;
+  thinkingOptionId?: string;
 }> {
   const {
     paseo,
@@ -959,6 +1086,7 @@ export async function dispatchWorkerAcrossHosts(input: {
     baseBranch,
     branchName,
     providerOverride,
+    thinkingOptionIdOverride,
     modeIdOverride,
   } = input;
   const riskLevel: TaskRiskLevel = input.riskLevel ?? "medium";
@@ -1010,6 +1138,7 @@ export async function dispatchWorkerAcrossHosts(input: {
     branchName?: string;
     agentId: string;
     provider: string;
+    thinkingOptionId?: string;
     modeId?: string;
   };
 
@@ -1031,6 +1160,7 @@ export async function dispatchWorkerAcrossHosts(input: {
       baseBranch,
       branchName,
       providerOverride,
+      thinkingOptionIdOverride,
       modeIdOverride,
       onBeforeSend: (agentId) => input.onLocalDispatched?.({ agentId, botAgentId }),
       onSendFailed: (agentId) => input.onLocalDispatchFailed?.(agentId),
@@ -1052,6 +1182,7 @@ export async function dispatchWorkerAcrossHosts(input: {
       baseBranch,
       branchName,
       providerOverride,
+      thinkingOptionIdOverride,
       modeIdOverride,
     });
   } else {
@@ -1067,6 +1198,9 @@ export async function dispatchWorkerAcrossHosts(input: {
       ...(baseBranch?.trim() ? { baseBranch: baseBranch.trim() } : {}),
       ...(branchName?.trim() ? { branchName: branchName.trim() } : {}),
       providerOverride: providerOverride?.trim() || settings.workerProvider || settings.provider,
+      ...(thinkingOptionIdOverride?.trim()
+        ? { thinkingOptionId: thinkingOptionIdOverride.trim() }
+        : {}),
       workerPermissionMode: settings.workerPermissionMode ?? "auto",
       ...(modeIdOverride?.trim() ? { modeIdOverride: modeIdOverride.trim() } : {}),
     });

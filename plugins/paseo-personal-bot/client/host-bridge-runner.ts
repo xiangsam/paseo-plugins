@@ -329,10 +329,15 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
 
     const riskLevel: TaskRiskLevel =
       p.riskLevel === "low" || p.riskLevel === "high" ? p.riskLevel : "medium";
+    const thinkingOptionId =
+      typeof p.thinkingOptionId === "string" && p.thinkingOptionId.trim()
+        ? p.thinkingOptionId.trim()
+        : undefined;
 
     const worker = await workspace.agents.create({
       config: {
         provider,
+        ...(thinkingOptionId ? { thinkingOptionId } : {}),
         ...(modeId ? { modeId } : {}),
       },
       title: taskTitle,
@@ -353,6 +358,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       ...(resolvedBranchName ? { branchName: resolvedBranchName } : {}),
       agentId: worker.id,
       provider,
+      ...(thinkingOptionId ? { thinkingOptionId } : {}),
       modeId,
     };
   }
