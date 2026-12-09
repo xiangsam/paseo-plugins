@@ -386,8 +386,6 @@ export const MarkdownView = memo(function MarkdownView({
                 borderRadius: 10,
                 borderWidth: 1,
                 borderColor: withAlpha(theme.colors.accent, dark ? 0.16 : 0.14),
-                borderLeftWidth: 2.5,
-                borderLeftColor: withAlpha(theme.colors.accent, 0.62),
                 backgroundColor: dark ? "#07080C" : theme.colors.surface0,
                 overflow: "hidden",
               }}
