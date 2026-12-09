@@ -1,7 +1,7 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon, Modal, ScrollView, TextInput } from "@getpaseo/plugin/client/ui";
 import { memo, useEffect, useMemo, useState } from "react";
-import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
+import { Platform, Pressable, Text, View } from "react-native";
 import {
   normalizeProjectThreadKey,
   type BotChatThread,
@@ -129,42 +129,6 @@ function ThreadStatusGlyph({
   isActive: boolean;
   theme: PluginTheme;
 }) {
-  const isBusy =
-    thread.status === "running" ||
-    thread.status === "initializing" ||
-    metrics.runningWorkers > 0;
-
-  if (isBusy) {
-    return (
-      <View
-        style={{
-          width: 14,
-          height: 14,
-          alignItems: "center",
-          justifyContent: "center",
-          flexShrink: 0,
-        }}
-      >
-        {Platform.OS === "web" ? (
-          <View
-            testID="pb-live-spinner"
-            style={{
-              width: 11,
-              height: 11,
-              borderRadius: 999,
-              borderWidth: 1.5,
-              borderColor: withColorAlpha(theme.colors.accent, 0.22),
-              borderTopColor: theme.colors.accent,
-              borderRightColor: withColorAlpha(theme.colors.accent, 0.62),
-            }}
-          />
-        ) : (
-          <ActivityIndicator size="small" color={theme.colors.accent} />
-        )}
-      </View>
-    );
-  }
-
   if (metrics.needsInputWorkers > 0) {
     return (
       <View

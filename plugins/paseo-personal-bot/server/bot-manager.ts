@@ -436,9 +436,22 @@ export async function createCommanderChat(
   };
 }
 
+const inFlightProjectThreads = new Map<
+  string,
+  Promise<{
+    workspaceId: string;
+    agentId: string;
+    title: string;
+    projectKey: string;
+    created: boolean;
+  } | null>
+>();
+
 /**
  * Finds or auto-creates a dedicated Vesper thread for a given project name
- * (e.g. `hot_graphv3`, `anime_director`). Never archives existing sibling threads.
+ * (e.g. `hot_graphv3`, `anime_director`). Never archives existing sibling threads,
+ * and serializes concurrent creation per projectKey so parallel dispatches never
+ * spawn duplicate threads.
  */
 export async function ensureProjectThread(
   paseo: PaseoApi,
@@ -454,34 +467,51 @@ export async function ensureProjectThread(
   const projectKey = normalizeProjectThreadKey(projectName);
   if (!projectKey) return null;
 
-  const commanders = await listCommanderAgents(paseo);
-  const existing = commanders.find(
-    (a) => getCommanderThreadMeta(a).projectKey === projectKey && Boolean(a.workspaceId),
-  );
-  if (existing && existing.workspaceId) {
-    return {
-      workspaceId: existing.workspaceId,
-      agentId: existing.id,
-      title: existing.title || projectName.trim() || projectKey,
-      projectKey,
-      created: false,
-    };
+  const existingInFlight = inFlightProjectThreads.get(projectKey);
+  if (existingInFlight) {
+    const awaited = await existingInFlight;
+    return awaited ? { ...awaited, created: false } : null;
   }
 
-  const displayTitle = projectName.trim().replace(/^#+\s*/, "") || projectKey;
-  const created = await createCommanderChat(paseo, settings, {
-    mode: "thread",
-    threadKind: "project",
-    projectName: displayTitle,
-    title: displayTitle,
-  });
-  return {
-    workspaceId: created.workspaceId,
-    agentId: created.agentId,
-    title: created.title,
-    projectKey,
-    created: true,
-  };
+  const run = (async () => {
+    const commanders = await listCommanderAgents(paseo);
+    const existing = commanders.find(
+      (a) => getCommanderThreadMeta(a).projectKey === projectKey && Boolean(a.workspaceId),
+    );
+    if (existing && existing.workspaceId) {
+      return {
+        workspaceId: existing.workspaceId,
+        agentId: existing.id,
+        title: existing.title || projectName.trim() || projectKey,
+        projectKey,
+        created: false,
+      };
+    }
+
+    const displayTitle = projectName.trim().replace(/^#+\s*/, "") || projectKey;
+    const created = await createCommanderChat(paseo, settings, {
+      mode: "thread",
+      threadKind: "project",
+      projectName: displayTitle,
+      title: displayTitle,
+    });
+    return {
+      workspaceId: created.workspaceId,
+      agentId: created.agentId,
+      title: created.title,
+      projectKey,
+      created: true,
+    };
+  })();
+
+  inFlightProjectThreads.set(projectKey, run);
+  try {
+    return await run;
+  } finally {
+    if (inFlightProjectThreads.get(projectKey) === run) {
+      inFlightProjectThreads.delete(projectKey);
+    }
+  }
 }
 
 /**
@@ -1948,23 +1978,56 @@ export async function resolveProjectNameForWorker(
     explicitProject?: string | null;
   },
 ): Promise<string | null> {
-  if (input.explicitProject && normalizeProjectThreadKey(input.explicitProject)) {
-    return input.explicitProject.trim().replace(/^#+\s*/, "");
+  const explicitTrimmed = input.explicitProject?.trim().replace(/^#+\s*/, "") ?? "";
+  if (explicitTrimmed && normalizeProjectThreadKey(explicitTrimmed)) {
+    return explicitTrimmed;
   }
-  if (input.hostId && input.workspaceId) {
+
+  // Resolve opaque project IDs (e.g. `prj_66f17605c479dfd9`) or workspaceId against
+  // online host metadata so threads always receive the human project displayName.
+  if (input.workspaceId || explicitTrimmed) {
     try {
       const { hosts } = await bridge.listKnownHosts(paseo);
-      const host = hosts.find((h) => h.serverId === input.hostId);
-      if (host && host.status === "online") {
+      const hostQuery = input.hostId?.trim().toLowerCase() ?? "";
+      const candidates = hostQuery
+        ? hosts.filter(
+            (h) =>
+              h.status === "online" &&
+              (h.serverId.toLowerCase() === hostQuery ||
+                h.label.toLowerCase() === hostQuery ||
+                h.label.toLowerCase().includes(hostQuery)),
+          )
+        : hosts.filter((h) => h.status === "online");
+      const targetHosts = candidates.length > 0 ? candidates : hosts.filter((h) => h.status === "online");
+
+      for (const host of targetHosts) {
         const collected = await collectFromTargetHost(
           paseo,
           bridge,
           host,
           settings.staleWorkspaceHours,
         );
-        const ws = collected?.workspaces.find((w) => w.id === input.workspaceId);
-        if (ws?.projectName && normalizeProjectThreadKey(ws.projectName)) {
-          return ws.projectName.trim();
+        if (!collected) continue;
+        if (explicitTrimmed) {
+          const matchedProj = collected.projects.find(
+            (p) =>
+              p.id === explicitTrimmed ||
+              p.rootPath === explicitTrimmed ||
+              p.displayName.toLowerCase() === explicitTrimmed.toLowerCase(),
+          );
+          if (matchedProj?.displayName && normalizeProjectThreadKey(matchedProj.displayName)) {
+            return matchedProj.displayName.trim();
+          }
+          const wsByProj = collected.workspaces.find((w) => w.projectId === explicitTrimmed);
+          if (wsByProj?.projectName && normalizeProjectThreadKey(wsByProj.projectName)) {
+            return wsByProj.projectName.trim();
+          }
+        }
+        if (input.workspaceId) {
+          const ws = collected.workspaces.find((w) => w.id === input.workspaceId);
+          if (ws?.projectName && normalizeProjectThreadKey(ws.projectName)) {
+            return ws.projectName.trim();
+          }
         }
       }
     } catch {

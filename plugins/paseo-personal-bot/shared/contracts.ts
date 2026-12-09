@@ -70,6 +70,8 @@ export type BotThreadKind = z.infer<typeof BotThreadKindSchema>;
 const GENERIC_PROJECT_KEYS = new Set([
   "",
   "general",
+  "inbox",
+  "收件箱",
   "tmp",
   "temp",
   "home",
@@ -81,10 +83,14 @@ const GENERIC_PROJECT_KEYS = new Set([
   ".paseo",
 ]);
 
+const OPAQUE_ID_RE =
+  /^(?:(?:prj|wks|srv|agt|usr|org)_[a-z0-9_-]{6,}|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|[0-9a-f]{12,})$/i;
+
 /**
  * Normalizes a project display name / repo basename into a stable lowercase thread key
  * (preserving underscores/hyphens so e.g. `hot_graphv3` and `anime_director` stay distinct).
- * Returns null for generic/empty names that should stay in the General thread.
+ * Returns null for generic/empty names or opaque internal IDs (e.g. `prj_*`, `wks_*`, UUIDs)
+ * that should be resolved to a real project name first or stay in the Inbox thread.
  */
 export function normalizeProjectThreadKey(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;
@@ -101,7 +107,7 @@ export function normalizeProjectThreadKey(raw: string | null | undefined): strin
     .toLowerCase()
     .replace(/\s+/g, "-")
     .replace(/[^a-z0-9._\u4e00-\u9fff-]/g, "");
-  if (!key || GENERIC_PROJECT_KEYS.has(key)) return null;
+  if (!key || GENERIC_PROJECT_KEYS.has(key) || OPAQUE_ID_RE.test(key)) return null;
   return key;
 }
 

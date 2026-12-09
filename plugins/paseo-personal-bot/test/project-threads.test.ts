@@ -143,8 +143,47 @@ describe("Project Threads & Auto-Routing", () => {
       "event_relation",
     );
     assert.equal(normalizeProjectThreadKey("General"), null);
+    assert.equal(normalizeProjectThreadKey("Inbox"), null);
+    assert.equal(normalizeProjectThreadKey("收件箱"), null);
+    assert.equal(normalizeProjectThreadKey("prj_66f17605c479dfd9"), null);
+    assert.equal(normalizeProjectThreadKey("wks_8fbec63c35ed9b3d"), null);
+    assert.equal(normalizeProjectThreadKey("978477cb-1b92-4ad4-b7a7-b0e4cefdf939"), null);
     assert.equal(normalizeProjectThreadKey("/tmp"), null);
     assert.equal(normalizeProjectThreadKey("~/.paseo/personal-bot"), null);
+  });
+
+  it("deduplicates concurrent ensureProjectThread calls so parallel dispatches never spawn duplicate threads", async () => {
+    const settings: PersonalBotSettings = {
+      ...DEFAULT_PERSONAL_BOT_SETTINGS,
+      provider: "pi/opus-5.5",
+      thinkingOptionId: "medium",
+    };
+    const { paseo, agents } = makeFakeMultiThreadPaseo([
+      {
+        id: "bot-general",
+        workspaceId: "wks_bot_bg",
+        title: "Vesper",
+        provider: "pi",
+        model: "opus-5.5",
+        thinkingOptionId: "medium",
+        status: "idle",
+        updatedAt: "2026-12-09T10:00:00Z",
+        archivedAt: null,
+        background: true,
+        labels: { [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER },
+      },
+    ]);
+
+    const [a, b] = await Promise.all([
+      ensureProjectThread(paseo, settings, "concurrent_demo_proj"),
+      ensureProjectThread(paseo, settings, "concurrent_demo_proj"),
+    ]);
+    assert.ok(a && b);
+    assert.equal(a.agentId, b.agentId);
+    assert.equal(
+      agents.filter((ag) => ag.labels[BOT_THREAD_PROJECT_LABEL] === "concurrent_demo_proj").length,
+      1,
+    );
   });
 
   it("auto-creates and reuses per-project threads without archiving General or sibling threads", async () => {
