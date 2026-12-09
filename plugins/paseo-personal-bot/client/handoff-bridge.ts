@@ -1,0 +1,187 @@
+import type { PluginClientContext } from "@getpaseo/plugin/client";
+import {
+  getManagedSessionsRpc,
+  handOffSessionRpc,
+  releaseSessionRpc,
+} from "../shared/contracts";
+
+export interface HandOffSessionPayload {
+  hostId: string;
+  hostLabel?: string;
+  workspaceId?: string;
+  workspaceName?: string;
+  agentId: string;
+  taskTitle?: string;
+  provider?: string;
+}
+
+export interface HandOffSessionResult {
+  ok: boolean;
+  managed?: boolean;
+  mode?: "watching_live" | "synced_idle";
+  error?: string;
+}
+
+export interface PersonalBotHandoffBridge {
+  readonly botHostId: string;
+  isManaged(hostId: string, agentId: string): boolean;
+  subscribe(listener: () => void): () => void;
+  refresh(): Promise<void>;
+  handOff(input: HandOffSessionPayload): Promise<HandOffSessionResult>;
+  release(hostId: string, agentId: string): Promise<HandOffSessionResult>;
+}
+
+export const HANDOFF_BRIDGE_GLOBAL_KEY = "__paseoPersonalBotHandoffBridge";
+export const HANDOFF_BRIDGE_EVENT = "paseo-personal-bot:handoff-bridge-changed";
+
+function notifyBridgeAvailability(): void {
+  try {
+    const g = globalThis as {
+      dispatchEvent?: (ev: Event) => boolean;
+      Event?: new (type: string) => Event;
+    };
+    if (typeof g.dispatchEvent === "function" && typeof g.Event === "function") {
+      g.dispatchEvent(new g.Event(HANDOFF_BRIDGE_EVENT));
+    }
+  } catch {
+    // Ignore on environments without EventTarget
+  }
+}
+
+export function getPersonalBotHandoffBridge(): PersonalBotHandoffBridge | null {
+  const g = globalThis as Record<string, unknown>;
+  const candidate = g[HANDOFF_BRIDGE_GLOBAL_KEY];
+  return candidate && typeof candidate === "object"
+    ? (candidate as PersonalBotHandoffBridge)
+    : null;
+}
+
+export function installPersonalBotHandoffBridge(client: PluginClientContext): () => void {
+  let disposed = false;
+  let botHostId = "";
+  let managedKeys = new Set<string>();
+  let inflightRefresh: Promise<void> | null = null;
+  let pollTimer: ReturnType<typeof setInterval> | null = null;
+  const listeners = new Set<() => void>();
+
+  const emit = () => {
+    for (const fn of [...listeners]) {
+      try {
+        fn();
+      } catch {
+        // Ignore subscriber errors
+      }
+    }
+  };
+
+  const refresh = async (): Promise<void> => {
+    if (disposed) return;
+    if (inflightRefresh) return inflightRefresh;
+    inflightRefresh = (async () => {
+      try {
+        const res = await client.rpc(getManagedSessionsRpc, {});
+        if (disposed) return;
+        const nextHostId = res.botHostId || botHostId;
+        const nextSet = new Set(res.managedKeys ?? []);
+        const changed =
+          nextHostId !== botHostId ||
+          nextSet.size !== managedKeys.size ||
+          [...nextSet].some((k) => !managedKeys.has(k));
+        botHostId = nextHostId;
+        managedKeys = nextSet;
+        if (changed) emit();
+      } catch {
+        // Best-effort refresh
+      } finally {
+        inflightRefresh = null;
+      }
+    })();
+    return inflightRefresh;
+  };
+
+  const ensurePolling = () => {
+    if (disposed || pollTimer || listeners.size === 0) return;
+    pollTimer = setInterval(() => {
+      if (!disposed && listeners.size > 0) {
+        void refresh();
+      }
+    }, 10_000);
+  };
+
+  const stopPollingIfIdle = () => {
+    if (listeners.size === 0 && pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+  };
+
+  const bridge: PersonalBotHandoffBridge = {
+    get botHostId() {
+      return botHostId;
+    },
+    isManaged(hostId: string, agentId: string): boolean {
+      if (!hostId || !agentId) return false;
+      return managedKeys.has(`${hostId}:${agentId}`);
+    },
+    subscribe(listener: () => void): () => void {
+      listeners.add(listener);
+      ensurePolling();
+      void refresh();
+      return () => {
+        listeners.delete(listener);
+        stopPollingIfIdle();
+      };
+    },
+    refresh,
+    async handOff(input: HandOffSessionPayload): Promise<HandOffSessionResult> {
+      try {
+        const res = await client.rpc(handOffSessionRpc, input);
+        if (res.ok) {
+          managedKeys = new Set(managedKeys);
+          managedKeys.add(`${input.hostId}:${input.agentId}`);
+          emit();
+        }
+        return res;
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+    async release(hostId: string, agentId: string): Promise<HandOffSessionResult> {
+      try {
+        const res = await client.rpc(releaseSessionRpc, { hostId, agentId });
+        if (res.ok) {
+          managedKeys = new Set(managedKeys);
+          managedKeys.delete(`${hostId}:${agentId}`);
+          emit();
+        }
+        return res;
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+  };
+
+  const g = globalThis as Record<string, unknown>;
+  g[HANDOFF_BRIDGE_GLOBAL_KEY] = bridge;
+  void refresh();
+  notifyBridgeAvailability();
+
+  return () => {
+    disposed = true;
+    if (pollTimer) {
+      clearInterval(pollTimer);
+      pollTimer = null;
+    }
+    listeners.clear();
+    if (g[HANDOFF_BRIDGE_GLOBAL_KEY] === bridge) {
+      delete g[HANDOFF_BRIDGE_GLOBAL_KEY];
+      notifyBridgeAvailability();
+    }
+  };
+}

@@ -491,3 +491,44 @@ export const undoMemoryRpc = defineRpc({
     error: z.string().optional(),
   }),
 });
+
+export const getManagedSessionsRpc = defineRpc({
+  name: "personal-bot.get-managed-sessions",
+  input: z.object({}),
+  output: z.object({
+    botHostId: z.string(),
+    managedKeys: z.array(z.string()),
+  }),
+});
+
+export const handOffSessionRpc = defineRpc({
+  name: "personal-bot.hand-off-session",
+  input: z.object({
+    hostId: z.string().min(1),
+    hostLabel: z.string().optional(),
+    workspaceId: z.string().optional(),
+    workspaceName: z.string().optional(),
+    agentId: z.string().min(1),
+    taskTitle: z.string().optional(),
+    provider: z.string().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    managed: z.boolean().optional(),
+    mode: z.enum(["watching_live", "synced_idle"]).optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const releaseSessionRpc = defineRpc({
+  name: "personal-bot.release-session",
+  input: z.object({
+    hostId: z.string().min(1),
+    agentId: z.string().min(1),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    managed: z.boolean().optional(),
+    error: z.string().optional(),
+  }),
+});

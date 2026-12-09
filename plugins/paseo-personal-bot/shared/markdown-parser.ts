@@ -417,6 +417,12 @@ export function parseSystemWakeBanner(rawText: string): ParsedSystemWakeBanner |
       summary: firstLine.slice("[Session Activity · Auto-Sync]".length).trim(),
     };
   }
+  if (firstLine.startsWith("[Session Handed Off by User · Takeover]")) {
+    return {
+      kind: "sync",
+      summary: firstLine.slice("[Session Handed Off by User · Takeover]".length).trim(),
+    };
+  }
   if (firstLine.startsWith("[Proactive Chief-of-Staff Heartbeat")) {
     const secondNonEmpty = trimmed
       .split("\n")

@@ -115,57 +115,106 @@ function classifyAgentSnapshot(
   };
 }
 
-function BotStatusSpinner({
+function SidebarButterflyEmblem({
+  flapping,
   color,
-  trackColor,
-  size = 14,
+  size = 19,
 }: {
+  flapping: boolean;
   color: string;
-  trackColor: string;
   size?: number;
 }) {
-  const spin = useRef(new Animated.Value(0)).current;
+  const flapAnim = useRef(new Animated.Value(0)).current;
 
   useEffect(() => {
     if (Platform.OS === "web") {
-      ensureWebButterflyStyles();
+      if (flapping) ensureWebButterflyStyles();
       return;
     }
-    spin.setValue(0);
+    if (!flapping) {
+      flapAnim.setValue(0);
+      return;
+    }
     const loop = Animated.loop(
-      Animated.timing(spin, {
-        toValue: 1,
-        duration: 900,
-        easing: Easing.linear,
-        useNativeDriver: true,
-      }),
+      Animated.sequence([
+        Animated.timing(flapAnim, {
+          toValue: 1,
+          duration: 380,
+          easing: Easing.inOut(Easing.sin),
+          useNativeDriver: true,
+        }),
+        Animated.timing(flapAnim, {
+          toValue: 0,
+          duration: 380,
+          easing: Easing.inOut(Easing.sin),
+          useNativeDriver: true,
+        }),
+      ]),
     );
     loop.start();
     return () => {
       loop.stop();
+      flapAnim.setValue(0);
     };
-  }, [spin]);
-
-  const ringStyle = {
-    width: size,
-    height: size,
-    borderRadius: 999,
-    borderWidth: 1.75,
-    borderColor: trackColor,
-    borderTopColor: color,
-    borderRightColor: withAlpha(color, 0.72),
-  };
+  }, [flapAnim, flapping]);
 
   if (Platform.OS === "web") {
-    return <View testID="pb-live-spinner" style={ringStyle} />;
+    return (
+      <View
+        testID={flapping ? "op-butterfly-flap" : "op-butterfly-rest"}
+        style={{
+          width: size,
+          height: size,
+          alignItems: "center",
+          justifyContent: "center",
+          flexShrink: 0,
+        }}
+      >
+        <Icon icon={PASEO_BUTTERFLY_ICON} size={size} color={color} />
+      </View>
+    );
   }
 
-  const rotate = spin.interpolate({
-    inputRange: [0, 1],
-    outputRange: ["0deg", "360deg"],
-  });
-
-  return <Animated.View style={[ringStyle, { transform: [{ rotate }] }]} />;
+  return (
+    <Animated.View
+      testID={flapping ? "op-butterfly-flap" : "op-butterfly-rest"}
+      style={{
+        width: size,
+        height: size,
+        alignItems: "center",
+        justifyContent: "center",
+        flexShrink: 0,
+        transform: [
+          {
+            scaleX: flapAnim.interpolate({
+              inputRange: [0, 1],
+              outputRange: [1, 0.72],
+            }),
+          },
+          {
+            scaleY: flapAnim.interpolate({
+              inputRange: [0, 1],
+              outputRange: [1, 1.07],
+            }),
+          },
+          {
+            rotate: flapAnim.interpolate({
+              inputRange: [0, 1],
+              outputRange: ["0deg", "-7deg"],
+            }),
+          },
+          {
+            translateY: flapAnim.interpolate({
+              inputRange: [0, 1],
+              outputRange: [0, -1.2],
+            }),
+          },
+        ],
+      }}
+    >
+      <Icon icon={PASEO_BUTTERFLY_ICON} size={size} color={color} />
+    </Animated.View>
+  );
 }
 
 export function PersonalBotSidebarItem({
@@ -616,10 +665,15 @@ export function PersonalBotSidebarItem({
             alignItems: "center",
             justifyContent: "center",
             flexShrink: 0,
+            ...(Platform.OS === "web" && botIsWorking
+              ? ({
+                  boxShadow: `0 0 12px ${withAlpha(theme.colors.accent, dark ? 0.34 : 0.24)}`,
+                } as Record<string, unknown>)
+              : {}),
           }}
         >
-          <Icon
-            icon={PASEO_BUTTERFLY_ICON}
+          <SidebarButterflyEmblem
+            flapping={botIsWorking}
             size={19}
             color={emblemIconColor}
           />
@@ -661,13 +715,7 @@ export function PersonalBotSidebarItem({
             paddingLeft: 2,
           }}
         >
-          {botIsWorking ? (
-            <BotStatusSpinner
-              color={theme.colors.accent}
-              trackColor={withAlpha(theme.colors.accent, dark ? 0.22 : 0.18)}
-              size={14}
-            />
-          ) : botNeedsInput || attentionWorkers > 0 ? (
+          {botNeedsInput || attentionWorkers > 0 ? (
             <View
               style={{
                 flexDirection: "row",

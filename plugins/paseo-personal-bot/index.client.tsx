@@ -8,6 +8,8 @@ import {
 } from "./shared/contracts";
 import { PASEO_BUTTERFLY_ICON } from "./client/butterfly-icon";
 import { DispatchCard } from "./client/dispatch-card";
+import { installPersonalBotHandoffBridge } from "./client/handoff-bridge";
+import { PersonalBotHandoffPill } from "./client/handoff-pill";
 import { handleHostBridgeCommand } from "./client/host-bridge-runner";
 import { PersonalBotHubScreen } from "./client/hub-screen";
 import { PersonalBotSettingsScreen } from "./client/settings-screen";
@@ -38,6 +40,8 @@ export default function contribute(client: PluginClientContext) {
     }),
   );
 
+  cleanups.push(installPersonalBotHandoffBridge(client));
+
   cleanups.push(
     client.addSidebarFooterItem({
       id: "personal-bot-sidebar",
@@ -45,6 +49,16 @@ export default function contribute(client: PluginClientContext) {
       Component: PersonalBotSidebarItem,
     }),
   );
+
+  if (typeof client.addComposerPillItem === "function") {
+    cleanups.push(
+      client.addComposerPillItem({
+        id: "personal-bot-handoff",
+        title: msg("handoffPillTitle"),
+        Component: PersonalBotHandoffPill,
+      }),
+    );
+  }
 
   cleanups.push(
     client.addTimelineRenderer({

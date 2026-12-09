@@ -1645,4 +1645,54 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("tracks explicit session handoff and release lifecycle across local and remote hosts", async () => {
+    const { dir, file } = await makeTempStoragePath("explicit-handoff");
+    const nowMs = Date.parse("2026-12-09T03:55:00Z");
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const bridge = new MultiHostBridge();
+    const waker = new CommanderWaker({ now: () => nowMs });
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications([]),
+      waker,
+      { storagePath: file, pollIntervalMs: 60_000, now: () => nowMs },
+    );
+
+    try {
+      // Hand off a running remote session -> appears in managed keys as dispatched
+      monitor.markHandedOff("srv_remote", "ag_remote");
+      monitor.track({
+        hostId: "srv_remote",
+        hostLabel: "dev",
+        workspaceId: "wks_1",
+        workspaceName: "proj",
+        agentId: "ag_remote",
+        botAgentId: "bot-main",
+        taskTitle: "Remote Job",
+        observedRunning: true,
+      });
+      monitor.markLocalBotTurn("ag_local", "bot-main");
+
+      const managed = monitor.listManagedSessionKeys("srv_local");
+      assert.ok(managed.includes("srv_remote:ag_remote"));
+      assert.ok(managed.includes("srv_local:ag_local"));
+
+      // Release remote session -> removed from managed keys and downgraded to external
+      monitor.releaseSession("srv_remote", "ag_remote");
+      assert.ok(!monitor.listManagedSessionKeys("srv_local").includes("srv_remote:ag_remote"));
+      assert.equal(monitor.listTracked()[0]?.source, "external");
+
+      // Release local session -> local Bot turn cleared too
+      monitor.releaseSession("srv_local", "ag_local");
+      assert.equal(monitor.isLocalBotTurnActive("ag_local"), false);
+      assert.ok(!monitor.listManagedSessionKeys("srv_local").includes("srv_local:ag_local"));
+    } finally {
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

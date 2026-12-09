@@ -14,7 +14,9 @@ import {
   deleteRoutineRpc,
   ensureBotRpc,
   getHubStateRpc,
+  getManagedSessionsRpc,
   getMemoryRpc,
+  handOffSessionRpc,
   hostBridgeReplyRpc,
   hostBridgeSub,
   listRoutinesRpc,
@@ -22,6 +24,7 @@ import {
   personalBotSettings,
   readFilePreviewRpc,
   registerAppHostsRpc,
+  releaseSessionRpc,
   runRoutineNowRpc,
   saveMemoryRpc,
   sendToBotRpc,
@@ -40,6 +43,7 @@ import {
   createCommanderChat,
   discoverRunningRemoteWorkers,
   ensureCommanderBot,
+  inspectWorkerAcrossHosts,
   listCommanderAgents,
   mergeTrackedWorkersIntoHub,
   getPendingHandoff,
@@ -627,6 +631,151 @@ export default function contribute(server: PluginServerContext) {
         error: error instanceof Error ? error.message : String(error),
       };
     }
+  });
+
+  server.handle(getManagedSessionsRpc, async (_input, { paseo }) => {
+    workerMonitor.attachPaseo(paseo);
+    const dir = await paseo.hosts.list().catch(() => null);
+    const selfId = dir?.self.serverId ?? "";
+    const managedKeys = new Set(workerMonitor.listManagedSessionKeys(selfId));
+    // Also surface currently active local Bot-dispatched agents (when they haven't had
+    // direct user activity overriding them) so managed badges stay accurate after reload.
+    try {
+      const localAgents = await paseo.agents.list({ scope: "active" });
+      for (const entry of localAgents.entries) {
+        const a = entry.agent;
+        if (a.archivedAt || a.background) continue;
+        if (!a.labels?.[BOT_DISPATCHED_BY_LABEL]) continue;
+        if (workerMonitor.getUnseenDirectActivity(selfId, a.id)) continue;
+        if (selfId) managedKeys.add(`${selfId}:${a.id}`);
+      }
+    } catch {
+      // Best-effort
+    }
+    return {
+      botHostId: selfId,
+      managedKeys: [...managedKeys],
+    };
+  });
+
+  server.handle(handOffSessionRpc, async (input, { paseo }) => {
+    workerMonitor.attachPaseo(paseo);
+    try {
+      const [settings, hostInfo] = await Promise.all([
+        readSettings(),
+        bridge.listKnownHosts(paseo),
+      ]);
+      const ensured = await ensureCommanderBot(paseo, settings);
+      const botAgentId = ensured.agentId;
+      const targetHost =
+        hostInfo.hosts.find((h) => h.serverId === input.hostId) ?? null;
+      const isLocal = targetHost ? targetHost.isSelf : input.hostId === hostInfo.selfId;
+      const hostLabel = input.hostLabel || targetHost?.label || input.hostId;
+
+      const detail = (await inspectWorkerAcrossHosts(paseo, bridge, {
+        hostQuery: input.hostId,
+        agentId: input.agentId,
+        maxChars: 1_000,
+        messageLimit: 6,
+      }).catch(() => null)) as Record<string, unknown> | null;
+
+      const rawStatus = String(detail?.status ?? "idle");
+      const pendingPermissions = Number(detail?.pendingPermissions ?? 0);
+      const requiresAttention = Boolean(detail?.requiresAttention);
+      const attentionReason = String(detail?.attentionReason ?? "");
+      const recentMessages = Array.isArray(detail?.recentMessages)
+        ? (detail.recentMessages as Array<{ type?: string; text?: string }>)
+        : [];
+      const latestUser = [...recentMessages]
+        .reverse()
+        .find((m) => m.type === "user_message" && typeof m.text === "string" && m.text.trim())
+        ?.text?.trim();
+      const latestAssistant = [...recentMessages]
+        .reverse()
+        .find(
+          (m) => m.type === "assistant_message" && typeof m.text === "string" && m.text.trim(),
+        )
+        ?.text?.trim();
+
+      const resolvedWorkspaceId =
+        input.workspaceId ||
+        (typeof detail?.workspaceId === "string" ? detail.workspaceId : "") ||
+        "";
+      const resolvedCwd = typeof detail?.cwd === "string" ? detail.cwd : "";
+      const resolvedWorkspaceName =
+        input.workspaceName || (resolvedCwd ? path.basename(resolvedCwd) : resolvedWorkspaceId) || "workspace";
+      const resolvedTaskTitle =
+        input.taskTitle ||
+        (typeof detail?.title === "string" && detail.title.trim() ? detail.title.trim() : "") ||
+        `Task ${input.agentId.slice(0, 7)}`;
+      const resolvedProvider =
+        input.provider ||
+        (typeof detail?.provider === "string" && detail.provider
+          ? typeof detail?.model === "string" && detail.model
+            ? `${detail.provider}/${detail.model}`
+            : detail.provider
+          : "");
+
+      const isActiveNow =
+        rawStatus === "running" ||
+        rawStatus === "initializing" ||
+        pendingPermissions > 0 ||
+        (requiresAttention && attentionReason === "permission");
+
+      workerMonitor.markHandedOff(input.hostId, input.agentId);
+      workerMonitor.markInspected(input.hostId, input.agentId);
+      workerMonitor.clearDirectActivity(input.hostId, input.agentId);
+
+      if (isActiveNow) {
+        if (isLocal) {
+          workerMonitor.markLocalBotTurn(input.agentId, botAgentId);
+        } else {
+          workerMonitor.track({
+            hostId: input.hostId,
+            hostLabel,
+            workspaceId: resolvedWorkspaceId,
+            workspaceName: resolvedWorkspaceName,
+            agentId: input.agentId,
+            botAgentId,
+            taskTitle: resolvedTaskTitle,
+            provider: resolvedProvider,
+            observedRunning: true,
+            dispatchedPrompt: latestUser ?? null,
+          });
+        }
+        return { ok: true, managed: true, mode: "watching_live" as const };
+      }
+
+      // Session is currently idle/error: wake Personal Bot once to ingest latest progress,
+      // update PROJECTS.md, and confirm takeover concisely.
+      const workerLink = `[${resolvedTaskTitle}](paseo://agent/${input.hostId}/${input.agentId})`;
+      const handoffPrompt = [
+        `[Session Handed Off by User · Takeover] ${resolvedTaskTitle}`,
+        `- Location: ${hostLabel} / ${resolvedWorkspaceName} (hostId: ${input.hostId}, workspaceId: ${resolvedWorkspaceId})`,
+        `- Worker Agent ID: ${input.agentId}${resolvedProvider ? ` · Provider: ${resolvedProvider}` : ""}`,
+        `- Clickable Worker Link: ${workerLink}`,
+        latestAssistant ? `- Latest Worker Output:\n${latestAssistant.slice(0, 700)}` : null,
+        "",
+        "Instructions:",
+        `1. The user explicitly handed this session back to Personal Bot. Inspect live tail via personal_bot_inspect_worker if the snippet above is incomplete, silently sync the latest progress into PROJECTS.md via personal_bot_projects_update, and confirm takeover in 2–3 crisp lines in the user's language linking ${workerLink} (bottom-line current state + whether any call is needed).`,
+      ]
+        .filter((line): line is string => Boolean(line))
+        .join("\n");
+
+      await paseo.agents.ref(botAgentId).send(handoffPrompt);
+      return { ok: true, managed: true, mode: "synced_idle" as const };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
+
+  server.handle(releaseSessionRpc, async ({ hostId, agentId }, { paseo }) => {
+    workerMonitor.attachPaseo(paseo);
+    workerMonitor.releaseSession(hostId, agentId);
+    return { ok: true, managed: false };
   });
 
   return () => {

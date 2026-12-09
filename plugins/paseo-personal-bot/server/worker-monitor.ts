@@ -147,6 +147,7 @@ export class RemoteWorkerMonitor {
   private recentDirectActivity = new Map<string, { item: RecentDirectActivity; recordedAt: number }>();
   private inspectedAtByAgent = new Map<string, number>();
   private activeLocalBotTurns = new Map<string, { botAgentId: string; startedAt: number }>();
+  private handedOffSessions = new Set<string>();
   private livePaseo: PaseoApi | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private ambientTimer: ReturnType<typeof setInterval> | null = null;
@@ -197,6 +198,53 @@ export class RemoteWorkerMonitor {
     return [...this.tracked.values()];
   }
 
+  markHandedOff(hostId: string, agentId: string): void {
+    if (this.disposed || !hostId || !agentId) return;
+    this.handedOffSessions.add(`${hostId}:${agentId}`);
+  }
+
+  unmarkHandedOff(hostId: string, agentId: string): void {
+    if (!hostId || !agentId) return;
+    this.handedOffSessions.delete(`${hostId}:${agentId}`);
+  }
+
+  /**
+   * Releases a session back to direct user control: unmarks explicit handoff,
+   * clears any in-flight local Bot turn, and downgrades any in-flight remote
+   * tracked round to "external" so Bot stays silent on its completion.
+   */
+  releaseSession(hostId: string, agentId: string): void {
+    if (!agentId) return;
+    const key = `${hostId}:${agentId}`;
+    this.handedOffSessions.delete(key);
+    this.activeLocalBotTurns.delete(agentId);
+    const existing = this.tracked.get(key);
+    if (existing && existing.source !== "external") {
+      existing.source = "external";
+      void this.persist();
+    }
+  }
+
+  /**
+   * Returns `${hostId}:${agentId}` keys for all sessions currently managed by Personal Bot
+   * (active Bot-dispatched rounds + explicitly handed-off sessions).
+   */
+  listManagedSessionKeys(localHostId?: string): string[] {
+    this.pruneExpiredLocalTurns();
+    const keys = new Set<string>(this.handedOffSessions);
+    for (const [key, entry] of this.tracked.entries()) {
+      if (entry.source !== "external") {
+        keys.add(key);
+      }
+    }
+    if (localHostId) {
+      for (const agentId of this.activeLocalBotTurns.keys()) {
+        keys.add(`${localHostId}:${agentId}`);
+      }
+    }
+    return [...keys];
+  }
+
   /**
    * Marks an in-flight turn on a local worker as initiated by Personal Bot (via
    * personal_bot_dispatch or personal_bot_message_worker) so local lifecycle hooks
@@ -242,6 +290,8 @@ export class RemoteWorkerMonitor {
     if (this.disposed || !item.agentId) return;
     const now = this.nowFn();
     const key = `${item.hostId || "local"}:${item.agentId}`;
+    // User completed a direct turn in this session -> yield managed state back to manual
+    this.handedOffSessions.delete(key);
     this.recentDirectActivity.set(key, {
       item: {
         ...item,
@@ -472,6 +522,7 @@ export class RemoteWorkerMonitor {
     const key = `${worker.hostId}:${worker.agentId}`;
     const prev = this.tracked.get(key);
     const now = this.nowFn();
+    this.handedOffSessions.add(key);
     this.tracked.set(key, {
       hostId: worker.hostId,
       hostLabel: worker.hostLabel || prev?.hostLabel || worker.hostId,
@@ -683,6 +734,7 @@ export class RemoteWorkerMonitor {
           (!entry.baselineUserText || latestUserPrefix !== entry.baselineUserText)
         ) {
           entry.source = "external";
+          this.handedOffSessions.delete(key);
           mutated = true;
         }
         const latestAssistant = [...recentMessages]
@@ -990,6 +1042,7 @@ export class RemoteWorkerMonitor {
     this.recentDirectActivity.clear();
     this.inspectedAtByAgent.clear();
     this.activeLocalBotTurns.clear();
+    this.handedOffSessions.clear();
     this.livePaseo = null;
   }
 }
