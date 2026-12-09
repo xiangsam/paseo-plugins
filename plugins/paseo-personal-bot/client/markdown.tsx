@@ -38,6 +38,47 @@ interface InlineHandlers {
   onOpenFileLink: (target: ParsedFileUrlTarget) => void;
 }
 
+function parseHexRgb(color: string): [number, number, number] | null {
+  const m = color.trim().match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (!m) return null;
+  const h = m[1]!;
+  if (h.length === 3) {
+    return [
+      Number.parseInt(h[0]! + h[0]!, 16),
+      Number.parseInt(h[1]! + h[1]!, 16),
+      Number.parseInt(h[2]! + h[2]!, 16),
+    ];
+  }
+  return [
+    Number.parseInt(h.slice(0, 2), 16),
+    Number.parseInt(h.slice(2, 4), 16),
+    Number.parseInt(h.slice(4, 6), 16),
+  ];
+}
+
+function isDarkSurface(color: string): boolean {
+  const rgb = parseHexRgb(color);
+  if (!rgb) return true;
+  return (0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]) / 255 < 0.5;
+}
+
+function withAlpha(color: string, alpha: number): string {
+  const rgb = parseHexRgb(color);
+  if (!rgb) return color;
+  return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
+}
+
+function tintInlineCodeInk(accent: string, dark: boolean): string {
+  const rgb = parseHexRgb(accent);
+  if (!rgb) return accent;
+  if (!dark) return accent;
+  // Lift accent ~34% toward soft white for crisp AA+ legibility on dark obsidian surfaces
+  const r = Math.round(rgb[0] + (255 - rgb[0]) * 0.34);
+  const g = Math.round(rgb[1] + (255 - rgb[1]) * 0.34);
+  const b = Math.round(rgb[2] + (255 - rgb[2]) * 0.34);
+  return `rgb(${r}, ${g}, ${b})`;
+}
+
 function hasNonAscii(text: string): boolean {
   return /[^\x00-\x7F]/.test(text);
 }
@@ -122,16 +163,17 @@ function renderInlineNodes(
         );
       }
 
+      const dark = isDarkSurface(theme.colors.surface0);
       return (
         <Text
           key={key}
           style={{
             fontFamily: typo.monoFontFamily,
             fontSize: typo.code,
-            backgroundColor: theme.colors.surface1,
-            color: theme.colors.foreground,
-            paddingHorizontal: 4,
-            borderRadius: 4,
+            backgroundColor: withAlpha(theme.colors.accent, dark ? 0.12 : 0.085),
+            color: tintInlineCodeInk(theme.colors.accent, dark),
+            paddingHorizontal: 5,
+            borderRadius: 5,
           }}
         >
           {node.text}
@@ -333,6 +375,7 @@ export const MarkdownView = memo(function MarkdownView({
         }
 
         if (block.type === "code") {
+          const dark = isDarkSurface(theme.colors.surface0);
           return (
             <View
               key={`code-${bi}`}
@@ -342,8 +385,10 @@ export const MarkdownView = memo(function MarkdownView({
               style={{
                 borderRadius: 10,
                 borderWidth: 1,
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surface1,
+                borderColor: withAlpha(theme.colors.accent, dark ? 0.16 : 0.14),
+                borderLeftWidth: 2.5,
+                borderLeftColor: withAlpha(theme.colors.accent, 0.62),
+                backgroundColor: dark ? "#07080C" : theme.colors.surface0,
                 overflow: "hidden",
               }}
             >
@@ -355,8 +400,8 @@ export const MarkdownView = memo(function MarkdownView({
                   paddingHorizontal: 10,
                   paddingVertical: 5,
                   borderBottomWidth: 1,
-                  borderBottomColor: theme.colors.border,
-                  backgroundColor: theme.colors.surface2,
+                  borderBottomColor: withAlpha(theme.colors.accent, dark ? 0.12 : 0.1),
+                  backgroundColor: withAlpha(theme.colors.accent, dark ? 0.055 : 0.045),
                 }}
               >
                 <Text
