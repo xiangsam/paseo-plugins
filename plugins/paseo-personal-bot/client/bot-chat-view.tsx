@@ -207,6 +207,7 @@ interface BotChatViewProps {
   configuredProvider: string;
   configuredThinkingOptionId: string;
   pendingUserText: string | null;
+  pendingUserTargetId?: string | null;
   hosts: HubHostItem[];
   dispatchedWorkers: HubWorkerItem[];
   chat: BotChatState;
@@ -1343,6 +1344,8 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   onPressOrigin,
   wakeTag,
   attachedDispatches,
+  streaming = false,
+  onStopStreaming,
   botHostId,
   entityIndex,
   onOpenAgent,
@@ -1364,6 +1367,8 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   onPressOrigin?: () => void;
   wakeTag?: string;
   attachedDispatches?: readonly DispatchCardData[];
+  streaming?: boolean;
+  onStopStreaming?: () => void;
   botHostId?: string;
   entityIndex?: MarkdownEntityIndex;
   onOpenAgent?: (hostId: string, agentId: string) => void;
@@ -1620,7 +1625,49 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
           </View>
         ) : null}
 
-        {showBubble ? actionsRow : null}
+        {streaming ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              marginTop: displayText.trim().length > 0 || hasDispatches ? 7 : 0,
+              paddingTop: displayText.trim().length > 0 || hasDispatches ? 6 : 0,
+              borderTopWidth: displayText.trim().length > 0 || hasDispatches ? 1 : 0,
+              borderTopColor: withColorAlpha(theme.colors.border, 0.32),
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 6, flex: 1, minWidth: 0 }}>
+              <PaseoButterflyIcon size={13.5} flapping color={theme.colors.accent} />
+              <Text
+                numberOfLines={1}
+                style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}
+              >
+                {t("inboxStreamingHint" as never)}
+              </Text>
+            </View>
+            {onStopStreaming ? (
+              <Pressable
+                onPress={onStopStreaming}
+                accessibilityLabel={t("stopThreadAction" as never)}
+                hitSlop={4}
+                style={({ pressed }) => ({
+                  width: 20,
+                  height: 20,
+                  borderRadius: 999,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                })}
+              >
+                <Icon name="Square" size={9.5} color={theme.colors.statusDanger} />
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
+        {showBubble && !streaming ? actionsRow : null}
       </View>
       {!showBubble ? actionsRow : null}
     </View>
@@ -1698,7 +1745,12 @@ const BotComposer = memo(function BotComposer({
     targetAgentId?: string | null,
     meta?: { decisionBlockKey?: string },
   ) => Promise<boolean> | boolean | void;
-  onQueue: (text: string, targetAgentId?: string | null, targetThreadTitle?: string | null) => void;
+  onQueue: (
+    text: string,
+    targetAgentId?: string | null,
+    targetThreadTitle?: string | null,
+    meta?: { decisionBlockKey?: string },
+  ) => void;
   onSteerFirstQueued: () => void;
   onStop: () => void;
   onSelectModel: (choice: ModelChoice) => void;
@@ -1811,7 +1863,12 @@ const BotComposer = memo(function BotComposer({
       if (replyQuote) onClearReplyQuote();
 
       if ((isRunning || busy) && !forceSteer) {
-        onQueue(composed, effectiveTargetId, effectiveTargetTitle);
+        onQueue(
+          composed,
+          effectiveTargetId,
+          effectiveTargetTitle,
+          decisionBlockKey ? { decisionBlockKey } : undefined,
+        );
         return;
       }
 
@@ -2598,6 +2655,7 @@ export function BotChatView({
   configuredProvider,
   configuredThinkingOptionId,
   pendingUserText,
+  pendingUserTargetId,
   hosts,
   dispatchedWorkers,
   chat,
@@ -2839,12 +2897,13 @@ export function BotChatView({
             }
             continue;
           }
-          // Real user message — flush any orphan pending dispatches for this thread as a bubble first
+          // Real user message — discard stale wake tags from prior failed wakes,
+          // and flush any orphan pending dispatches for this thread as a bubble first
           const orphanDispatches = pendingDispatchesByThread.get(threadKey);
+          const orphanWake = pendingWakeByThread.get(threadKey);
+          pendingDispatchesByThread.delete(threadKey);
+          pendingWakeByThread.delete(threadKey);
           if (orphanDispatches && orphanDispatches.length > 0) {
-            pendingDispatchesByThread.delete(threadKey);
-            const orphanWake = pendingWakeByThread.get(threadKey);
-            pendingWakeByThread.delete(threadKey);
             result.push({
               kind: "assistant",
               key: `${b.key}-pre-dispatch`,
@@ -2893,35 +2952,94 @@ export function BotChatView({
     return raw;
   }, [activeBotAgentId, activeThread?.title, botName, chat.entries, isInboxView, isUnifiedInbox, t, unifiedSiblingFeeds]);
 
-  const decisionKeys = useMemo(() => {
-    const keys: string[] = [];
+  const lastBlockByThread = useMemo(() => {
+    const map = new Map<string, { key: string; kind: InboxFoldedBlock["kind"] }>();
+    for (const b of blocks) {
+      const ownerId = b.sourceThread?.agentId ?? activeBotAgentId ?? "";
+      if (ownerId) {
+        map.set(ownerId, { key: b.key, kind: b.kind });
+      }
+    }
+    return map;
+  }, [activeBotAgentId, blocks]);
+
+  // Canonical cross-view decision key (`<agentId>:<rawBlockKey>`) so read/unread state
+  // stays 100% synchronized between Unified Inbox and individual `# project` Thread views!
+  const getCanonicalDecisionKey = useCallback(
+    (block: InboxFoldedBlock): string => {
+      const ownerId = block.sourceThread?.agentId || activeBotAgentId || "";
+      const rawKey =
+        ownerId && block.key.startsWith(`${ownerId}:`)
+          ? block.key.slice(ownerId.length + 1)
+          : block.key;
+      return ownerId ? `${ownerId}:${rawKey}` : block.key;
+    },
+    [activeBotAgentId],
+  );
+
+  const isDecisionKeyRead = useCallback(
+    (canonicalKey: string, rawFallbackKey?: string): boolean => {
+      if (decisionReadMap[canonicalKey]) return true;
+      if (rawFallbackKey && decisionReadMap[rawFallbackKey]) return true;
+      return false;
+    },
+    [decisionReadMap],
+  );
+
+  const decisionMetaByKey = useMemo(() => {
+    const map = new Map<string, { canonicalKey: string; threadAgentId: string | null }>();
     for (const b of blocks) {
       if (b.kind === "assistant" && isDecisionRequestMessage(b.text)) {
-        keys.push(b.key);
+        const canonicalKey = getCanonicalDecisionKey(b);
+        map.set(b.key, {
+          canonicalKey,
+          threadAgentId: b.sourceThread?.agentId ?? activeBotAgentId,
+        });
+      }
+    }
+    return map;
+  }, [activeBotAgentId, blocks, getCanonicalDecisionKey]);
+
+  const unreadDecisionKeys = useMemo(() => {
+    const keys: string[] = [];
+    for (const [blockKey, meta] of decisionMetaByKey.entries()) {
+      if (!isDecisionKeyRead(meta.canonicalKey, blockKey)) {
+        keys.push(meta.canonicalKey);
       }
     }
     return keys;
-  }, [blocks]);
+  }, [decisionMetaByKey, isDecisionKeyRead]);
 
-  const decisionKeySet = useMemo(() => new Set(decisionKeys), [decisionKeys]);
-
-  const unreadDecisionKeys = useMemo(
-    () => decisionKeys.filter((k) => !decisionReadMap[k]),
-    [decisionKeys, decisionReadMap],
-  );
-
-  const markDecisionRead = useCallback((blockKey: string, read: boolean) => {
+  const markDecisionRead = useCallback((canonicalKey: string, read: boolean, rawFallbackKey?: string) => {
     setDecisionReadMap((prev) => {
       const next = { ...prev };
       if (read) {
-        next[blockKey] = Date.now();
+        next[canonicalKey] = Date.now();
       } else {
-        delete next[blockKey];
+        delete next[canonicalKey];
+        if (rawFallbackKey) delete next[rawFallbackKey];
       }
       savePersistedDecisionRead(next);
       return next;
     });
   }, []);
+
+  const markLatestThreadDecisionRead = useCallback(
+    (targetAgentId: string | null | undefined) => {
+      const destId = targetAgentId ?? activeBotAgentId;
+      if (!destId) return;
+      let latestUnreadKey: string | null = null;
+      for (const [blockKey, meta] of decisionMetaByKey.entries()) {
+        if (meta.threadAgentId === destId && !isDecisionKeyRead(meta.canonicalKey, blockKey)) {
+          latestUnreadKey = meta.canonicalKey;
+        }
+      }
+      if (latestUnreadKey) {
+        markDecisionRead(latestUnreadKey, true);
+      }
+    },
+    [activeBotAgentId, decisionMetaByKey, isDecisionKeyRead, markDecisionRead],
+  );
 
   const markAllDecisionsRead = useCallback(() => {
     if (unreadDecisionKeys.length === 0) return;
@@ -3166,9 +3284,19 @@ export function BotChatView({
     : false;
 
   const enqueueFollowUp = useCallback(
-    (text: string, targetAgentId?: string | null, targetThreadTitle?: string | null) => {
+    (
+      text: string,
+      targetAgentId?: string | null,
+      targetThreadTitle?: string | null,
+      meta?: { decisionBlockKey?: string },
+    ) => {
       const trimmed = text.trim();
       if (!trimmed) return;
+      if (meta?.decisionBlockKey) {
+        markDecisionRead(meta.decisionBlockKey, true);
+      } else {
+        markLatestThreadDecisionRead(targetAgentId);
+      }
       setQueuedItems((prev) => [
         ...prev,
         {
@@ -3181,7 +3309,7 @@ export function BotChatView({
       ]);
       toast.show(t("queueAddedToast"), { variant: "info" });
     },
-    [t, toast],
+    [markDecisionRead, markLatestThreadDecisionRead, t, toast],
   );
 
   const handleComposerSend = useCallback(
@@ -3192,10 +3320,12 @@ export function BotChatView({
     ) => {
       if (meta?.decisionBlockKey) {
         markDecisionRead(meta.decisionBlockKey, true);
+      } else {
+        markLatestThreadDecisionRead(targetAgentId);
       }
       return onSend(text, targetAgentId);
     },
-    [markDecisionRead, onSend],
+    [markDecisionRead, markLatestThreadDecisionRead, onSend],
   );
 
   const steerQueuedItem = useCallback(
@@ -3983,8 +4113,16 @@ export function BotChatView({
               );
             }
             if (block.kind === "assistant") {
-              const isDecision = decisionKeySet.has(block.key);
-              const isDecisionRead = Boolean(decisionReadMap[block.key]);
+              const decMeta = decisionMetaByKey.get(block.key);
+              const isDecision = Boolean(decMeta);
+              const isDecisionRead = decMeta
+                ? isDecisionKeyRead(decMeta.canonicalKey, block.key)
+                : false;
+              const ownerId = src?.agentId ?? activeBotAgentId ?? "";
+              const isStreamingTailOfThread =
+                isInboxView &&
+                Boolean(ownerId && runningAgentIds.has(ownerId)) &&
+                lastBlockByThread.get(ownerId)?.key === block.key;
               return (
                 <AssistantMessageBlock
                   key={block.key}
@@ -3997,8 +4135,9 @@ export function BotChatView({
                   isDecision={isDecision}
                   decisionRead={isDecisionRead}
                   onToggleDecisionRead={
-                    isDecision
-                      ? () => markDecisionRead(block.key, !isDecisionRead)
+                    decMeta
+                      ? () =>
+                          markDecisionRead(decMeta.canonicalKey, !isDecisionRead, block.key)
                       : undefined
                   }
                   originLabel={originLabel || undefined}
@@ -4006,6 +4145,12 @@ export function BotChatView({
                   onPressOrigin={handlePressOrigin}
                   wakeTag={block.attachedWakeTag}
                   attachedDispatches={block.attachedDispatches}
+                  streaming={isStreamingTailOfThread}
+                  onStopStreaming={
+                    isStreamingTailOfThread && ownerId
+                      ? () => handleStopSpecificThread(ownerId)
+                      : undefined
+                  }
                   botHostId={botHostId}
                   entityIndex={effectiveEntityIndex}
                   onOpenAgent={onOpenWorker}
@@ -4014,7 +4159,9 @@ export function BotChatView({
                   onReply={
                     block.text.trim().length > 0
                       ? (target) => {
-                          const decisionPatch = isDecision ? { decisionBlockKey: block.key } : {};
+                          const decisionPatch = decMeta
+                            ? { decisionBlockKey: decMeta.canonicalKey }
+                            : {};
                           if (isUnifiedInbox && src && src.threadKind !== "general") {
                             setReplyQuote({
                               ...target,
@@ -4076,17 +4223,51 @@ export function BotChatView({
                 e.item.text === pendingUserText,
             ),
           ) ? (
-            <UserMessageBlock
-              text={pendingUserText}
-              theme={theme}
-              typography={typography}
-              t={t}
-              compact={compact}
-              pending
-            />
+            (() => {
+              const pendingThread =
+                isInboxView && pendingUserTargetId && pendingUserTargetId !== activeBotAgentId
+                  ? (availableThreads ?? []).find((th) => th.agentId === pendingUserTargetId)
+                  : undefined;
+              return (
+                <UserMessageBlock
+                  text={pendingUserText}
+                  theme={theme}
+                  typography={typography}
+                  t={t}
+                  compact={compact}
+                  pending
+                  inlineMeta={isInboxView}
+                  originLabel={
+                    pendingThread
+                      ? pendingThread.projectName || pendingThread.title || undefined
+                      : undefined
+                  }
+                  originIsProject={pendingThread?.threadKind === "project"}
+                />
+              );
+            })()
           ) : null}
 
-          {isRunning || pendingUserText ? (
+          {isInboxView && runningThreadsList.length > 0 ? (
+            runningThreadsList
+              .filter((rt) => lastBlockByThread.get(rt.agentId)?.kind !== "assistant")
+              .map((rt) => (
+                <AssistantMessageBlock
+                  key={`inbox-streaming-${rt.agentId}`}
+                  text=""
+                  theme={theme}
+                  typography={typography}
+                  t={t}
+                  compact={compact}
+                  bubbleMode
+                  originLabel={rt.isGeneral ? undefined : rt.label}
+                  originIsProject={!rt.isGeneral}
+                  onPressOrigin={rt.isGeneral ? undefined : () => onSelectThread?.(rt.agentId)}
+                  streaming
+                  onStopStreaming={() => handleStopSpecificThread(rt.agentId)}
+                />
+              ))
+          ) : isRunning || pendingUserText ? (
             <View
               testID="op-thinking-streaming"
               style={{
@@ -4098,67 +4279,12 @@ export function BotChatView({
               }}
             >
               <PaseoButterflyIcon size={14.5} flapping color={theme.colors.accent} />
-              {isUnifiedInbox && runningThreadsList.length > 0 ? (
-                runningThreadsList.map((rt) => (
-                  <View
-                    key={rt.agentId}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 5,
-                      paddingLeft: 8,
-                      paddingRight: 4,
-                      paddingVertical: 2.5,
-                      borderRadius: 999,
-                      borderWidth: 1,
-                      borderColor: theme.colors.border,
-                      backgroundColor: theme.colors.surface1,
-                    }}
-                  >
-                    <Pressable
-                      onPress={() => onSelectThread?.(rt.agentId)}
-                      style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-                    >
-                      <Icon
-                        name={rt.isGeneral ? "Inbox" : "Hash"}
-                        size={10.5}
-                        color={theme.colors.accent}
-                      />
-                      <Text
-                        style={{
-                          color: theme.colors.foreground,
-                          fontSize: 11.5,
-                          fontWeight: "500",
-                        }}
-                      >
-                        {rt.label}
-                      </Text>
-                    </Pressable>
-                    <Pressable
-                      onPress={() => handleStopSpecificThread(rt.agentId)}
-                      accessibilityLabel={t("stopThreadAction" as never)}
-                      hitSlop={4}
-                      style={({ pressed }) => ({
-                        width: 18,
-                        height: 18,
-                        borderRadius: 999,
-                        alignItems: "center",
-                        justifyContent: "center",
-                        backgroundColor: pressed ? theme.colors.surface2 : "transparent",
-                      })}
-                    >
-                      <Icon name="Square" size={9} color={theme.colors.statusDanger} />
-                    </Pressable>
-                  </View>
-                ))
-              ) : (
-                <Text
-                  testID="op-thinking-line"
-                  style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}
-                >
-                  {t("thinkingLabel")}
-                </Text>
-              )}
+              <Text
+                testID="op-thinking-line"
+                style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}
+              >
+                {t("thinkingLabel")}
+              </Text>
             </View>
           ) : null}
 

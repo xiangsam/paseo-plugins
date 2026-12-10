@@ -276,6 +276,7 @@ export function PersonalBotHubScreen({
   );
   const [busy, setBusy] = useState(false);
   const [pendingUserText, setPendingUserText] = useState<string | null>(null);
+  const [pendingUserTargetId, setPendingUserTargetId] = useState<string | null>(null);
   const [data, setData] = useState<HubData | null>(
     () => hubStateCache.get(host.id) ?? null,
   );
@@ -513,7 +514,10 @@ export function PersonalBotHubScreen({
           e.item.text === pendingUserText,
       ),
     );
-    if (arrivedInPrimary || arrivedInSibling) setPendingUserText(null);
+    if (arrivedInPrimary || arrivedInSibling) {
+      setPendingUserText(null);
+      setPendingUserTargetId(null);
+    }
   }, [chat.entries, pendingUserText, unifiedFeeds.feeds]);
 
   const hosts = data?.hosts ?? [];
@@ -946,6 +950,7 @@ export function PersonalBotHubScreen({
       setFailedSend(null);
       setBusy(true);
       setPendingUserText(text);
+      setPendingUserTargetId(targetId ?? null);
       setTab("chat");
       try {
         const res = await sendToBot({
@@ -955,6 +960,7 @@ export function PersonalBotHubScreen({
         if (!res.ok || !res.agentId) {
           const errMsg = res.error ?? "Failed to send prompt";
           setPendingUserText(null);
+          setPendingUserTargetId(null);
           setFailedSend({ text, error: errMsg });
           toast.error(errMsg);
           return false;
@@ -977,6 +983,7 @@ export function PersonalBotHubScreen({
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error);
         setPendingUserText(null);
+        setPendingUserTargetId(null);
         setFailedSend({ text, error: errMsg });
         toast.error(errMsg);
         return false;
@@ -1062,6 +1069,7 @@ export function PersonalBotHubScreen({
               settingsState.status === "ready" ? settingsState.values.thinkingOptionId : ""
             }
             pendingUserText={pendingUserText}
+            pendingUserTargetId={pendingUserTargetId}
             hosts={hosts}
             dispatchedWorkers={scopedDispatchedWorkers}
             chat={chat}
