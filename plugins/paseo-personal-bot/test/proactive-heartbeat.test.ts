@@ -5,6 +5,7 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { DEFAULT_PERSONAL_BOT_SETTINGS } from "../shared/contracts";
+import { parseSystemWakeBanner } from "../shared/markdown-parser";
 import { MultiHostBridge } from "../server/host-bridge";
 import { writeProjects } from "../server/memory-store";
 import {
@@ -204,6 +205,87 @@ describe("ProactiveHeartbeat (1h-idle decision nudges & autonomous error triage)
 
       // Second tick with same error timestamp does NOT re-wake
       nowMs += 15 * 60 * 1000;
+      const r2 = await hb.tick();
+      assert.equal(r2.triggered, false);
+      assert.equal(wakes.length, 1);
+
+      hb.dispose();
+    } finally {
+      bridge.dispose();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps decision keys stable across PROJECTS.md body rewording and defaults to 1 reminder per item", async () => {
+    const v1 = [
+      "## Needs Your Call",
+      "- **anime_director · 主目录 `main` 脏文件清理与同步**（[排查 · 790a3dda](paseo://agent/srv_U6vc/790a3dda)）：落后 `origin/main` 347 提交。",
+    ].join("\n");
+    const v2 = [
+      "## Needs Your Call",
+      "- **anime_director · 主目录 `main` 脏文件清理与同步**（[排查 · 790a3dda](paseo://agent/srv_U6vc/790a3dda)）：停留在 `6a92fdde`（落后 `origin/main` 351 提交），待拍板 Option A/B。",
+    ].join("\n");
+
+    const parsed1 = parsePendingDecisionsFromProjects(v1);
+    const parsed2 = parsePendingDecisionsFromProjects(v2);
+    assert.equal(parsed1.length, 1);
+    assert.equal(parsed2.length, 1);
+    assert.equal(parsed1[0]!.key, parsed2[0]!.key);
+
+    // Heartbeat banner preview strips raw Markdown and paseo:// URLs cleanly
+    const banner = parseSystemWakeBanner(
+      [
+        "[Proactive Chief-of-Staff Heartbeat · Tiered Autonomy]",
+        "",
+        "Open items under PROJECTS.md -> Needs Your Call (idle >= 60 min):",
+        "- **anime_director · 主目录 `main` 脏文件清理与同步**（[排查 · 790a3dda](paseo://agent/srv_U6vc/790a3dda)）：待拍板",
+        "- **hot_graphv3 · Step 2 启动拍板**：待确认",
+      ].join("\n"),
+    );
+    assert.ok(banner);
+    assert.equal(banner.kind, "heartbeat");
+    assert.ok(!banner.summary.includes("**"));
+    assert.ok(!banner.summary.includes("paseo://"));
+    assert.match(banner.summary, /\(\+1\)$/);
+
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pb-hb-once-"));
+    const statePath = path.join(tmpDir, "heartbeat-state.json");
+    let nowMs = Date.parse("2026-12-10T00:00:00Z");
+    const wakes: string[] = [];
+    const bridge = new MultiHostBridge();
+    const mockPaseo = {} as PaseoApi;
+
+    try {
+      await writeProjects(v1, { baseDir: tmpDir, skipSnapshot: true });
+      const hb = new ProactiveHeartbeat(
+        async () => ({ ...DEFAULT_PERSONAL_BOT_SETTINGS }),
+        bridge,
+        {
+          statePath,
+          projectsBaseDir: tmpDir,
+          checkIntervalMs: 0,
+          now: () => nowMs,
+          readHub: async (): Promise<HeartbeatHubSnapshot> => ({
+            bot: { agentId: "bot-main", status: "idle" },
+            botUpdatedAtMs: Date.parse("2026-12-09T20:00:00Z"),
+            workspaces: [],
+          }),
+          sendWakePrompt: async (_p, _s, _botId, prompt) => {
+            wakes.push(prompt);
+          },
+        },
+      );
+      hb.attachPaseo(mockPaseo);
+
+      await hb.tick(); // records firstSeenAt
+      nowMs += 65 * 60 * 1000;
+      const r1 = await hb.tick(); // 1st reminder fires
+      assert.equal(r1.triggered, true);
+      assert.equal(wakes.length, 1);
+
+      // Routine rewords PROJECTS.md body; 6 hours later -> must NOT remind a 2nd time!
+      await writeProjects(v2, { baseDir: tmpDir, skipSnapshot: true });
+      nowMs += 6 * 60 * 60 * 1000;
       const r2 = await hb.tick();
       assert.equal(r2.triggered, false);
       assert.equal(wakes.length, 1);

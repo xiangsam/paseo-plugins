@@ -424,14 +424,17 @@ export function parseSystemWakeBanner(rawText: string): ParsedSystemWakeBanner |
     };
   }
   if (firstLine.startsWith("[Proactive Chief-of-Staff Heartbeat")) {
-    const secondNonEmpty = trimmed
+    const bullets = trimmed
       .split("\n")
       .slice(1)
       .map((l) => l.trim())
-      .find((l) => l.startsWith("- "));
+      .filter((l) => l.startsWith("- "))
+      .map((l) => l.replace(/^-\s+/, ""));
+    const lead = bullets[0] ? formatReplyQuotePreview(bullets[0], 64) : "";
+    const extra = bullets.length > 1 ? ` (+${bullets.length - 1})` : "";
     return {
       kind: "heartbeat",
-      summary: secondNonEmpty ? secondNonEmpty.replace(/^-\s+/, "").slice(0, 80) : "",
+      summary: lead ? `${lead}${extra}` : "",
     };
   }
   if (firstLine.startsWith("[Scheduled Routine:")) {

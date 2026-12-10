@@ -25,8 +25,8 @@ const DEFAULT_HEARTBEAT_STATE_PATH = path.join(
 );
 const DEFAULT_CHECK_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
 const DEFAULT_IDLE_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour idle before nudging open decisions
-const DEFAULT_REMIND_COOLDOWN_MS = 4 * 60 * 60 * 1000; // at most once per 4h per unchanged decision
-const DEFAULT_MAX_REMINDERS_PER_ITEM = 2;
+const DEFAULT_REMIND_COOLDOWN_MS = 4 * 60 * 60 * 1000; // cooldown when maxRemindersPerItem > 1
+const DEFAULT_MAX_REMINDERS_PER_ITEM = 1; // remind once per open decision; never nag repeatedly
 
 export interface ParsedDecisionItem {
   key: string;
@@ -103,6 +103,38 @@ const PLACEHOLDER_RE =
   /^\(?\s*(?:none|nothing|empty|暂无|无|目前没有|no open decisions)/i;
 
 /**
+ * Extracts a stable semantic anchor for a `Needs Your Call` bullet so routine
+ * `PROJECTS.md` wording/metric updates (e.g. "347 commits" -> "351 commits") do NOT
+ * change the decision hash and trigger duplicate heartbeat reminders.
+ */
+function extractDecisionAnchor(text: string): string {
+  const boldLead = text.match(/^\*\*([^*]{3,160})\*\*/);
+  let anchor = boldLead ? boldLead[1]! : text;
+
+  if (!boldLead) {
+    // Strip parenthetical paseo:// agent links before splitting on title separator
+    const withoutAgentParens = anchor.replace(
+      /[（(]\s*\[[^\]]+\]\(paseo:\/\/[^)\s]+\)\s*[）)]/g,
+      "",
+    );
+    const colonIdx = withoutAgentParens.search(/[:：]/);
+    if (colonIdx >= 4 && colonIdx <= 120) {
+      anchor = withoutAgentParens.slice(0, colonIdx);
+    } else {
+      anchor = withoutAgentParens;
+    }
+  }
+
+  return anchor
+    .replace(/\[([^\]]+)\]\((?:paseo|https?|file):\/\/[^)\s]+\)/g, "$1")
+    .replace(/paseo:\/\/[^\s)]+/g, "")
+    .replace(/[`*_~]/g, "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+/**
  * Parses top-level bullets under `## Needs Your Call` (or Chinese alias `## 待拍板`)
  * in PROJECTS.md, ignoring empty placeholders.
  */
@@ -128,12 +160,7 @@ export function parsePendingDecisionsFromProjects(markdown: string): ParsedDecis
     const text = bulletMatch[1]!.trim();
     if (!text || PLACEHOLDER_RE.test(text)) continue;
 
-    const normalized = text
-      .replace(/paseo:\/\/[^\s)]+/g, "")
-      .replace(/[`*_~]/g, "")
-      .replace(/\s+/g, " ")
-      .trim()
-      .toLowerCase();
+    const normalized = extractDecisionAnchor(text);
     const key = crypto.createHash("sha256").update(normalized).digest("hex").slice(0, 16);
     items.push({ key, text });
   }
