@@ -351,6 +351,15 @@ export const BotChatThreadSchema = z.object({
 });
 export type BotChatThread = z.infer<typeof BotChatThreadSchema>;
 
+export const BotResolvedDecisionRuleSchema = z.object({
+  id: z.string(),
+  threadAgentId: z.string(),
+  resolvedAtMs: z.number(),
+  resolveAllPrior: z.boolean().default(false),
+  keywords: z.array(z.string()).default([]),
+});
+export type BotResolvedDecisionRule = z.infer<typeof BotResolvedDecisionRuleSchema>;
+
 export const getHubStateRpc = defineRpc({
   name: "personal-bot.get-hub-state",
   input: z.object({}),
@@ -386,6 +395,7 @@ export const getHubStateRpc = defineRpc({
         label: z.string(),
       }),
     ),
+    resolvedDecisionRules: z.array(BotResolvedDecisionRuleSchema).default([]),
   }),
 });
 

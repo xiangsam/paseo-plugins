@@ -15,6 +15,7 @@ import {
   archiveBotChatRpc,
   archiveWorkspaceRpc,
   type BotChatThread,
+  type BotResolvedDecisionRule,
   getHubStateRpc,
   type HubHostItem,
   type HubProjectItem,
@@ -75,6 +76,7 @@ interface HubData {
   dispatchedWorkers: HubWorkerItem[];
   workspaces: HubWorkspaceItem[];
   projects: HubProjectItem[];
+  resolvedDecisionRules?: BotResolvedDecisionRule[];
 }
 
 function formatAge(iso: string | null): string {
@@ -306,6 +308,7 @@ export function PersonalBotHubScreen({
         dispatchedWorkers: res.dispatchedWorkers,
         workspaces: res.workspaces,
         projects: res.projects ?? [],
+        resolvedDecisionRules: res.resolvedDecisionRules ?? [],
       };
       hubStateCache.set(host.id, nextHub);
       setData(nextHub);
@@ -397,6 +400,36 @@ export function PersonalBotHubScreen({
     () => unifiedFeeds.feeds.map((f) => `${f.thread.agentId}:${f.entries.length}`).join("|"),
     [unifiedFeeds.feeds],
   );
+  // Refresh hub state immediately whenever any active/sibling Vesper thread finishes a turn
+  // so bot-driven `personal_bot_mark_decisions_read` rules reflect in-bubble right away.
+  const prevRunningIdsRef = useRef<Set<string>>(new Set());
+  const liveRunningIdsSig = useMemo(() => {
+    const ids: string[] = [];
+    if (activeBotAgentId && (chat.agent?.status === "running" || chat.agent?.status === "initializing")) {
+      ids.push(activeBotAgentId);
+    }
+    for (const f of unifiedFeeds.feeds) {
+      if (f.agent?.status === "running" || f.agent?.status === "initializing") {
+        ids.push(f.thread.agentId);
+      }
+    }
+    ids.sort();
+    return ids.join("|");
+  }, [activeBotAgentId, chat.agent?.status, unifiedFeeds.feeds]);
+  useEffect(() => {
+    const nextSet = new Set(liveRunningIdsSig ? liveRunningIdsSig.split("|") : []);
+    let anyFinished = false;
+    for (const prevId of prevRunningIdsRef.current) {
+      if (!nextSet.has(prevId)) {
+        anyFinished = true;
+        break;
+      }
+    }
+    prevRunningIdsRef.current = nextSet;
+    if (anyFinished) {
+      void loadHub();
+    }
+  }, [liveRunningIdsSig, loadHub]);
   useEffect(() => {
     if (!activeBotAgentId || tab !== "chat") return;
     const now = Date.now();
@@ -1060,6 +1093,7 @@ export function PersonalBotHubScreen({
             activeBotAgentId={activeBotAgentId}
             activeThread={activeThread}
             availableThreads={botThreads}
+            resolvedDecisionRules={data?.resolvedDecisionRules}
             isNewUnlinkedProject={isNewUnlinkedProject}
             unifiedSiblingFeeds={isUnifiedInbox ? unifiedFeeds.feeds : undefined}
             configuredProvider={

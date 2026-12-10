@@ -12,6 +12,8 @@ import {
   MemoryConflictError,
   readMemory,
   readProjects,
+  readResolvedDecisionRules,
+  recordResolvedDecisionRule,
   redactMemorySecrets,
   undoMemory,
   undoProjects,
@@ -236,6 +238,37 @@ describe("Memory snapshots, Undo rollback, and Security guardrails", () => {
       });
       assert.match(merged.content, /Merged cleanly/);
       assert.notEqual(merged.revision, afterAppends.revision);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("persists bot-resolved decision rules safely under concurrent writes and documents tool in system prompt", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pb-decision-rules-"));
+    try {
+      await Promise.all([
+        recordResolvedDecisionRule(
+          { threadAgentId: "th-1", keywords: ["Option A", "灰度发布", "Option A"] },
+          tmpDir,
+        ),
+        recordResolvedDecisionRule(
+          { threadAgentId: "th-2", resolveAllPrior: true },
+          tmpDir,
+        ),
+      ]);
+      const rules = await readResolvedDecisionRules(tmpDir);
+      assert.equal(rules.length, 2);
+      const r1 = rules.find((r) => r.threadAgentId === "th-1");
+      const r2 = rules.find((r) => r.threadAgentId === "th-2");
+      assert.ok(r1);
+      assert.deepEqual(r1.keywords, ["Option A", "灰度发布"]);
+      assert.equal(r1.resolveAllPrior, false);
+      assert.ok(r2);
+      assert.equal(r2.resolveAllPrior, true);
+
+      const settings = PersonalBotSettingsSchema.parse({});
+      const prompt = buildPersonalBotSystemPrompt(settings);
+      assert.match(prompt, /personal_bot_mark_decisions_read/);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

@@ -679,3 +679,95 @@ export function isDecisionRequestMessage(text: string): boolean {
   if (NO_ACTION_RE.test(trimmed)) return false;
   return false;
 }
+
+export interface ActiveAtMentionQuery {
+  start: number;
+  end: number;
+  query: string;
+}
+
+/**
+ * Detects an active `@query` (or full-width `＠query`) token immediately before the
+ * cursor for composer topic autocomplete. Ignores emails (e.g. `a@b.com`) by requiring
+ * start-of-string or whitespace before `@`.
+ */
+export function extractActiveAtMentionQuery(
+  text: string,
+  cursorPos = text.length,
+): ActiveAtMentionQuery | null {
+  const clamped = Math.max(0, Math.min(text.length, cursorPos));
+  const before = text.slice(0, clamped);
+  const match = before.match(/(?:^|[\s\u3000])([@＠][^\s\u3000@＠]*)$/);
+  if (!match) return null;
+  const token = match[1]!;
+  const start = clamped - token.length;
+  return {
+    start,
+    end: clamped,
+    query: token.slice(1),
+  };
+}
+
+/**
+ * Removes an `@query` range from composer text cleanly after the user picks a topic
+ * capsule, preserving surrounding text without leaving awkward leading spaces.
+ */
+export function stripMentionRange(
+  text: string,
+  start: number,
+  end: number,
+): { text: string; cursor: number } {
+  const before = text.slice(0, start);
+  const after = text.slice(end);
+  if (!before.trim()) {
+    const next = after.replace(/^[ \t]+/, "");
+    return { text: next, cursor: 0 };
+  }
+  const cleanAfter = after.replace(/^[ \t]+/, "");
+  const needsSpace = cleanAfter.length > 0 && !/[\s\u3000]$/.test(before);
+  const next = `${before}${needsSpace ? " " : ""}${cleanAfter}`;
+  return { text: next, cursor: before.length + (needsSpace ? 1 : 0) };
+}
+
+export interface DecisionRuleLike {
+  threadAgentId: string;
+  resolvedAtMs: number;
+  resolveAllPrior?: boolean;
+  keywords?: readonly string[];
+}
+
+/**
+ * Returns true when a decision-bearing assistant message has been explicitly marked
+ * handled/read by Vesper via `personal_bot_mark_decisions_read`.
+ * Never marks future messages created after `rule.resolvedAtMs`.
+ */
+export function isDecisionResolvedByRules(
+  input: {
+    threadAgentId: string | null | undefined;
+    text: string;
+    timestampMs?: number;
+  },
+  rules: readonly DecisionRuleLike[] | undefined,
+): boolean {
+  if (!input.threadAgentId || !rules || rules.length === 0) return false;
+  const lowerText = input.text.toLowerCase();
+  for (const rule of rules) {
+    if (rule.threadAgentId !== input.threadAgentId) continue;
+    if (
+      typeof input.timestampMs === "number" &&
+      Number.isFinite(input.timestampMs) &&
+      input.timestampMs > rule.resolvedAtMs + 2_000
+    ) {
+      continue;
+    }
+    if (rule.resolveAllPrior) return true;
+    const keywords = rule.keywords ?? [];
+    for (const kw of keywords) {
+      const clean = kw.trim().toLowerCase();
+      if (clean.length >= 2 && lowerText.includes(clean)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}

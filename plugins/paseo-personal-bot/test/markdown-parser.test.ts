@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
+  extractActiveAtMentionQuery,
   fileUrlToDisplayPath,
   formatReplyQuotePreview,
   isDecisionRequestMessage,
+  isDecisionResolvedByRules,
   parseFileUrlTarget,
   parseMarkdownBlocks,
   parseMarkdownInline,
@@ -14,6 +16,7 @@ import {
   shouldFoldSystemWakeIntoDispatch,
   stripLeadingRouteEchoLine,
   stripMarkdownForPreview,
+  stripMentionRange,
 } from "../shared/markdown-parser";
 import { buildWorkerWakePrompt } from "../server/commander-wake";
 import {
@@ -332,5 +335,117 @@ describe("Markdown parser & auto-report readability", () => {
       false,
     );
     assert.equal(isDecisionRequestMessage("好的"), false);
+  });
+
+  it("extracts active @topic mention queries and strips selected mention ranges cleanly", () => {
+    assert.deepEqual(extractActiveAtMentionQuery("@", 1), { start: 0, end: 1, query: "" });
+    assert.deepEqual(extractActiveAtMentionQuery("@hot_g", 6), {
+      start: 0,
+      end: 6,
+      query: "hot_g",
+    });
+    assert.deepEqual(extractActiveAtMentionQuery("帮我看看 ＠anime", 11), {
+      start: 5,
+      end: 11,
+      query: "anime",
+    });
+    // Mid-string cursor should extract only the mention before the caret
+    assert.deepEqual(extractActiveAtMentionQuery("先查 @hot 的进度", 7), {
+      start: 3,
+      end: 7,
+      query: "hot",
+    });
+    // Email addresses must never trigger topic autocomplete
+    assert.equal(extractActiveAtMentionQuery("contact user@example.com", 24), null);
+
+    // Stripping leading mention leaves clean text at caret 0
+    assert.deepEqual(stripMentionRange("@hot_g 帮我跑单测", 0, 6), {
+      text: "帮我跑单测",
+      cursor: 0,
+    });
+    // Stripping mid-sentence mention preserves surrounding spacing cleanly
+    assert.deepEqual(stripMentionRange("先看 @hot 进展", 3, 7), {
+      text: "先看 进展",
+      cursor: 3,
+    });
+  });
+
+  it("matches bot-resolved decision rules by thread, subset keywords, and timestamp bounds", () => {
+    const t0 = 1_700_000_000_000;
+    const rules = [
+      {
+        threadAgentId: "thread-anime",
+        resolvedAtMs: t0 + 10_000,
+        resolveAllPrior: false,
+        keywords: ["mvp-vlm", "重跑抽帧"],
+      },
+      {
+        threadAgentId: "thread-hot",
+        resolvedAtMs: t0 + 20_000,
+        resolveAllPrior: true,
+        keywords: [],
+      },
+    ];
+
+    // Subset rule marks ONLY the handled decision in thread-anime as read
+    assert.equal(
+      isDecisionResolvedByRules(
+        {
+          threadAgentId: "thread-anime",
+          text: "关于 mvp-vlm 的 Option A/B 请确认",
+          timestampMs: t0 + 5_000,
+        },
+        rules,
+      ),
+      true,
+    );
+    assert.equal(
+      isDecisionResolvedByRules(
+        {
+          threadAgentId: "thread-anime",
+          text: "另一个待决策：是否合并字幕对齐脚本 PR？",
+          timestampMs: t0 + 6_000,
+        },
+        rules,
+      ),
+      false,
+    );
+
+    // Future decisions created AFTER resolvedAtMs stay unread
+    assert.equal(
+      isDecisionResolvedByRules(
+        {
+          threadAgentId: "thread-hot",
+          text: "新的需要拍板的问题：Option A / Option B",
+          timestampMs: t0 + 60_000,
+        },
+        rules,
+      ),
+      false,
+    );
+    // Prior decisions in thread-hot are resolved by resolveAllPrior
+    assert.equal(
+      isDecisionResolvedByRules(
+        {
+          threadAgentId: "thread-hot",
+          text: "旧的待拍板：Option A / Option B",
+          timestampMs: t0 + 10_000,
+        },
+        rules,
+      ),
+      true,
+    );
+    // Thread isolation: rules from thread-hot never affect thread-ocr
+    assert.equal(
+      isDecisionResolvedByRules(
+        {
+          threadAgentId: "thread-ocr",
+          text: "旧的待拍板：Option A / Option B",
+          timestampMs: t0 + 10_000,
+        },
+        rules,
+      ),
+      false,
+    );
   });
 });

@@ -3,11 +3,17 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 
-import type { MemoryDocKind } from "../shared/contracts";
+import type { BotResolvedDecisionRule, MemoryDocKind } from "../shared/contracts";
 
 const DEFAULT_BOT_HOME_DIR = path.join(os.homedir(), ".paseo", "personal-bot");
 export const MEMORY_FILE_PATH = path.join(DEFAULT_BOT_HOME_DIR, "MEMORY.md");
 export const PROJECTS_FILE_PATH = path.join(DEFAULT_BOT_HOME_DIR, "PROJECTS.md");
+export const RESOLVED_DECISIONS_FILE_PATH = path.join(
+  DEFAULT_BOT_HOME_DIR,
+  "resolved-decisions.json",
+);
+const MAX_RESOLVED_DECISION_RULES = 120;
+const RESOLVED_DECISION_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 export const MAX_MEMORY_CHARS = 24_000;
 const MAX_HISTORY_SNAPSHOTS = 20;
 
@@ -409,4 +415,111 @@ export function appendProjects(
   baseDir?: string,
 ): Promise<MemorySnapshot> {
   return appendDoc("projects", entry, section, baseDir);
+}
+
+function resolveDecisionsFilePath(baseDir?: string): string {
+  return path.join(baseDir ?? DEFAULT_BOT_HOME_DIR, "resolved-decisions.json");
+}
+
+function pruneResolvedDecisionRules(
+  rules: readonly BotResolvedDecisionRule[],
+  now = Date.now(),
+): BotResolvedDecisionRule[] {
+  const cutoff = now - RESOLVED_DECISION_RETENTION_MS;
+  return rules
+    .filter(
+      (r) =>
+        r &&
+        typeof r.id === "string" &&
+        typeof r.threadAgentId === "string" &&
+        r.threadAgentId.trim().length > 0 &&
+        typeof r.resolvedAtMs === "number" &&
+        Number.isFinite(r.resolvedAtMs) &&
+        r.resolvedAtMs >= cutoff,
+    )
+    .slice(-MAX_RESOLVED_DECISION_RULES);
+}
+
+export async function readResolvedDecisionRules(
+  baseDir?: string,
+): Promise<BotResolvedDecisionRule[]> {
+  const filePath = resolveDecisionsFilePath(baseDir);
+  try {
+    const raw = await fs.readFile(filePath, "utf8");
+    const parsed = JSON.parse(raw) as { rules?: unknown };
+    if (!parsed || !Array.isArray(parsed.rules)) return [];
+    const normalized: BotResolvedDecisionRule[] = [];
+    for (const item of parsed.rules) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as Record<string, unknown>;
+      if (typeof rec.threadAgentId !== "string" || typeof rec.resolvedAtMs !== "number") {
+        continue;
+      }
+      normalized.push({
+        id: typeof rec.id === "string" ? rec.id : `dr-${rec.resolvedAtMs}`,
+        threadAgentId: rec.threadAgentId,
+        resolvedAtMs: rec.resolvedAtMs,
+        resolveAllPrior: Boolean(rec.resolveAllPrior),
+        keywords: Array.isArray(rec.keywords)
+          ? rec.keywords
+              .filter((k): k is string => typeof k === "string" && k.trim().length >= 2)
+              .map((k) => k.trim())
+              .slice(0, 12)
+          : [],
+      });
+    }
+    return pruneResolvedDecisionRules(normalized);
+  } catch {
+    return [];
+  }
+}
+
+export async function recordResolvedDecisionRule(
+  input: {
+    threadAgentId: string;
+    resolveAllPrior?: boolean;
+    keywords?: readonly string[];
+    resolvedAtMs?: number;
+  },
+  baseDir?: string,
+): Promise<BotResolvedDecisionRule> {
+  const key = `${baseDir ?? DEFAULT_BOT_HOME_DIR}::resolved-decisions`;
+  const prev = docWriteLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate);
+  docWriteLocks.set(key, tail);
+  await prev;
+
+  try {
+    const now = typeof input.resolvedAtMs === "number" ? input.resolvedAtMs : Date.now();
+    const cleanKeywords = Array.from(
+      new Set(
+        (input.keywords ?? [])
+          .map((k) => k.trim())
+          .filter((k) => k.length >= 2)
+          .slice(0, 12),
+      ),
+    );
+    const rule: BotResolvedDecisionRule = {
+      id: `dr-${now}-${crypto.randomBytes(3).toString("hex")}`,
+      threadAgentId: input.threadAgentId.trim(),
+      resolvedAtMs: now,
+      resolveAllPrior: Boolean(input.resolveAllPrior),
+      keywords: cleanKeywords,
+    };
+    const existing = await readResolvedDecisionRules(baseDir);
+    const next = pruneResolvedDecisionRules([...existing, rule], now);
+    const filePath = resolveDecisionsFilePath(baseDir);
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    await fs.writeFile(filePath, `${JSON.stringify({ rules: next }, null, 2)}\n`, "utf8");
+    return rule;
+  } finally {
+    release();
+    if (docWriteLocks.get(key) === tail) {
+      docWriteLocks.delete(key);
+    }
+  }
 }

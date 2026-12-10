@@ -24,6 +24,7 @@ import {
   MemoryConflictError,
   readMemory,
   readProjects,
+  recordResolvedDecisionRule,
   writeMemory,
   writeProjects,
 } from "./memory-store";
@@ -84,6 +85,10 @@ export function buildPersonalBotSystemPrompt(
     "7. Direct User-Session Respect & Anti-Context-Drift (CRITICAL):",
     "   - The user frequently chats directly inside individual worker/CLI sessions. By design, Personal Bot stays QUIET on normal direct user turns so it never floods this thread with stale 'next step' prompts.",
     "   - NEVER trust older replies in this thread or an older PROJECTS.md snapshot blindly when the user asks for status, next steps, or follow-up dispatches on an active track: ALWAYS check live state first via `personal_bot_overview` (pay attention to `recentDirectActivity` and workspace `updatedAt`) and/or `personal_bot_inspect_worker` on the relevant session, then silently sync any verified direct progress into `PROJECTS.md`.",
+    "8. Proactive Decision-Read Closure (`personal_bot_mark_decisions_read`):",
+    "   - When a thread has one or more prior assistant messages waiting on the user's call (Option A/B, approval questions, or pending decisions) and the user replies in one message addressing one, several, or all of them, ALWAYS call `personal_bot_mark_decisions_read` in the same turn (and clear resolved items from `PROJECTS.md` -> `## Needs Your Call`):",
+    "     * If the user's reply resolved ALL open decisions in this thread -> call `personal_bot_mark_decisions_read({ resolveAllPrior: true })`.",
+    "     * If multiple open decisions exist in this thread and the user's reply only handled a SUBSET -> call `personal_bot_mark_decisions_read({ keywords: [...] })` with 1–2 short verbatim distinctive phrases/identifiers copied from EACH handled decision bubble (so ONLY those handled bubbles become read, while unanswered ones stay unread).",
   ];
   const senseGuard = settings.senseGuard ?? "balanced";
   if (senseGuard !== "off") {
@@ -874,6 +879,56 @@ export function createPersonalBotTools(
     },
   });
 
+  const markDecisionsReadTool = defineAgentTool({
+    name: "personal_bot_mark_decisions_read",
+    title: "Mark handled decision messages in this thread as read",
+    description:
+      "Proactively clears the unread 'Needs decision' badge on prior assistant decision messages once the user has replied to handle them. Pass resolveAllPrior=true when all prior open decisions in the thread were answered, OR pass keywords with 1–2 short verbatim phrases copied from each specific handled decision message when only a subset was answered.",
+    input: z.object({
+      threadAgentId: z
+        .string()
+        .optional()
+        .describe("Optional target Vesper thread agentId; defaults to the current thread."),
+      resolveAllPrior: z
+        .boolean()
+        .optional()
+        .describe("Set true if the user's reply addressed ALL prior open decisions in this thread."),
+      keywords: z
+        .array(z.string().min(2))
+        .max(12)
+        .optional()
+        .describe(
+          "Short verbatim distinctive phrases from EACH handled decision message (used when only a subset of multiple pending decisions was answered).",
+        ),
+    }),
+    async execute({ threadAgentId, resolveAllPrior, keywords }, { agent }) {
+      const targetId = threadAgentId?.trim() || agent.id;
+      const cleanKeywords = (keywords ?? [])
+        .map((k) => k.trim())
+        .filter((k) => k.length >= 2);
+      if (!resolveAllPrior && cleanKeywords.length === 0) {
+        return {
+          text: JSON.stringify({
+            ok: false,
+            error:
+              "Provide resolveAllPrior: true or at least one non-empty keyword from the handled decision message(s).",
+          }),
+        };
+      }
+      const rule = await recordResolvedDecisionRule({
+        threadAgentId: targetId,
+        resolveAllPrior: Boolean(resolveAllPrior),
+        keywords: cleanKeywords,
+      });
+      return {
+        text: JSON.stringify({
+          ok: true,
+          rule,
+        }),
+      };
+    },
+  });
+
   return [
     overviewTool,
     dispatchTool,
@@ -884,6 +939,7 @@ export function createPersonalBotTools(
     archiveWorkspaceTool,
     threadsListTool,
     threadRouteTool,
+    markDecisionsReadTool,
     projectsReadTool,
     projectsUpdateTool,
     memoryReadTool,

@@ -18,6 +18,7 @@ import {
   normalizeProjectThreadKey,
   PERSONAL_BOT_CARD_KIND,
   type BotChatThread,
+  type BotResolvedDecisionRule,
   type BotThreadKind,
   type DispatchCardData,
   type DispatchCardStatus,
@@ -37,6 +38,7 @@ import {
   shouldCreateWorktreeForDispatch,
 } from "../shared/worker-mode";
 import type { MultiHostBridge } from "./host-bridge";
+import { readResolvedDecisionRules } from "./memory-store";
 import { resolveWorkerProfileRouting } from "./worker-profiles";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -883,6 +885,7 @@ export async function buildMultiHostHubState(
   workspaces: HubWorkspaceItem[];
   projects: HubProjectItem[];
   availableProviders: Array<{ id: string; label: string }>;
+  resolvedDecisionRules: BotResolvedDecisionRule[];
 }> {
   const [{ selfId, selfLabel, hosts }, commanderAgents, availableProviders] = await Promise.all([
     bridge.listKnownHosts(paseo),
@@ -987,6 +990,8 @@ export async function buildMultiHostHubState(
     };
   });
 
+  const resolvedDecisionRules = await readResolvedDecisionRules();
+
   return {
     bot:
       botAgent && botAgent.workspaceId
@@ -1017,6 +1022,7 @@ export async function buildMultiHostHubState(
     workspaces,
     projects,
     availableProviders,
+    resolvedDecisionRules,
   };
 }
 

@@ -1,9 +1,10 @@
 import { type PluginScreenProps, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, ProviderIcon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ActivityIndicator, Animated, Easing, Keyboard, Platform, Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Animated, Easing, Keyboard, Platform, Pressable, Text, type TextInput as NativeTextInput, View } from "react-native";
 import {
   type BotChatThread,
+  type BotResolvedDecisionRule,
   type DispatchCardData,
   type HubHostItem,
   type HubWorkerItem,
@@ -29,13 +30,16 @@ import {
   type ThreadFeedSourceMeta,
 } from "../shared/activity-summary";
 import {
+  extractActiveAtMentionQuery,
   formatReplyQuotePreview,
   isDecisionRequestMessage,
+  isDecisionResolvedByRules,
   type ParsedFileUrlTarget,
   parseQuotedUserMessage,
   parseSystemWakeBanner,
   shouldFoldSystemWakeIntoDispatch,
   stripLeadingRouteEchoLine,
+  stripMentionRange,
 } from "../shared/markdown-parser";
 import {
   type AnsweredReceipt,
@@ -202,6 +206,7 @@ interface BotChatViewProps {
   activeBotAgentId: string | null;
   activeThread?: BotChatThread | null;
   availableThreads?: readonly BotChatThread[];
+  resolvedDecisionRules?: readonly BotResolvedDecisionRule[];
   isNewUnlinkedProject?: boolean;
   unifiedSiblingFeeds?: readonly UnifiedThreadFeedItem[];
   configuredProvider: string;
@@ -1676,10 +1681,14 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
 
 function groupTimelineEntries(entries: BotChatEntry[]): ChatFeedBlock[] {
   return buildChatFeedBlocks(
-    entries.map((entry) => ({
-      seqStart: entry.seqStart,
-      item: entry.item as Record<string, unknown>,
-    })),
+    entries.map((entry) => {
+      const rec = entry as unknown as { timestamp?: string };
+      return {
+        seqStart: entry.seqStart,
+        ...(typeof rec.timestamp === "string" ? { timestamp: rec.timestamp } : {}),
+        item: entry.item as Record<string, unknown>,
+      };
+    }),
   );
 }
 
@@ -1760,12 +1769,20 @@ const BotComposer = memo(function BotComposer({
   const [prompt, setPrompt] = useState(() => readBotDraft(botHostId));
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
+  const inputRef = useRef<NativeTextInput | null>(null);
+  const selectionRef = useRef<{ start: number; end: number }>({
+    start: prompt.length,
+    end: prompt.length,
+  });
+  const [cursorPos, setCursorPos] = useState<number>(prompt.length);
+  const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
+  const [mentionHighlightIdx, setMentionHighlightIdx] = useState<number>(0);
   const [composerFocused, setComposerFocused] = useState(false);
-  const [openMenu, setOpenMenu] = useState<"none" | "model" | "thinking" | "settings" | "target">("none");
+  const [openMenu, setOpenMenu] = useState<"none" | "model" | "thinking" | "settings">("none");
   const [mobileModelCameFromSettings, setMobileModelCameFromSettings] = useState(false);
 
   const openPickerMenu = useCallback(
-    (target: "model" | "thinking" | "settings" | "target") => {
+    (target: "model" | "thinking" | "settings") => {
       if (Platform.OS !== "web" || compact) {
         Keyboard.dismiss();
       }
@@ -1782,6 +1799,59 @@ const BotComposer = memo(function BotComposer({
   const savedDraftBeforeHistoryRef = useRef("");
   const lastInsertIdRef = useRef(0);
 
+  const canMentionTopics = Boolean(targetOptions && targetOptions.length > 1 && !replyQuote);
+  const selectedTopicOption = useMemo(
+    () =>
+      canMentionTopics && selectedTargetId
+        ? targetOptions?.find((opt) => opt.agentId === selectedTargetId && !opt.isGeneral) ?? null
+        : null,
+    [canMentionTopics, selectedTargetId, targetOptions],
+  );
+
+  const activeAtMention = useMemo(() => {
+    if (!canMentionTopics || openMenu !== "none") return null;
+    const found = extractActiveAtMentionQuery(prompt, cursorPos);
+    if (!found) return null;
+    const rangeKey = `${found.start}:${found.end}:${found.query}`;
+    if (dismissedMentionKey === rangeKey) return null;
+    return found;
+  }, [canMentionTopics, cursorPos, dismissedMentionKey, openMenu, prompt]);
+
+  const mentionCandidates = useMemo<readonly InboxTargetOption[]>(() => {
+    if (!activeAtMention || !targetOptions) return [];
+    const q = activeAtMention.query.trim().toLowerCase();
+    // Put project/custom topics first so `@` defaults straight to project routing;
+    // keep Inbox/General at the bottom so users can also `@总控` / `@Inbox` to clear.
+    const ordered = [
+      ...targetOptions.filter((opt) => !opt.isGeneral),
+      ...targetOptions.filter((opt) => opt.isGeneral),
+    ];
+    if (!q) return ordered;
+    return ordered.filter((opt) => {
+      const label = opt.label.toLowerCase();
+      if (label.includes(q)) return true;
+      const normalized = label.replace(/[-_\s]+/g, "");
+      const normQ = q.replace(/[-_\s]+/g, "");
+      if (normQ && normalized.includes(normQ)) return true;
+      if (opt.isGeneral && ("inbox".includes(q) || "general".includes(q) || "收件箱".includes(q) || "总控".includes(q))) {
+        return true;
+      }
+      return false;
+    });
+  }, [activeAtMention, targetOptions]);
+
+  const showAtMentionPopover = Boolean(activeAtMention);
+
+  useEffect(() => {
+    setMentionHighlightIdx(0);
+  }, [activeAtMention?.query, activeAtMention?.start]);
+
+  useEffect(() => {
+    if (mentionHighlightIdx >= mentionCandidates.length && mentionCandidates.length > 0) {
+      setMentionHighlightIdx(0);
+    }
+  }, [mentionCandidates.length, mentionHighlightIdx]);
+
   useEffect(() => {
     return subscribeWebImeComposition({
       onStart: () => {
@@ -1797,15 +1867,62 @@ const BotComposer = memo(function BotComposer({
   useEffect(() => {
     const next = readBotDraft(botHostId);
     setPrompt(next);
+    selectionRef.current = { start: next.length, end: next.length };
+    setCursorPos(next.length);
   }, [botHostId]);
 
   const handleChangeText = useCallback(
     (nextText: string) => {
+      const prevLen = promptRef.current.length;
+      const delta = nextText.length - prevLen;
+      const domStart =
+        Platform.OS === "web"
+          ? (inputRef.current as unknown as { selectionStart?: number } | null)?.selectionStart
+          : undefined;
+      const nextCursor =
+        typeof domStart === "number" && Number.isFinite(domStart)
+          ? Math.max(0, Math.min(nextText.length, domStart))
+          : Math.max(0, Math.min(nextText.length, selectionRef.current.start + delta));
+      selectionRef.current = { start: nextCursor, end: nextCursor };
+      setCursorPos(nextCursor);
+      setDismissedMentionKey(null);
       historyIdxRef.current = -1;
       setPrompt(nextText);
       writeBotDraft(botHostId, nextText);
     },
     [botHostId],
+  );
+
+  const selectMentionTopic = useCallback(
+    (opt: InboxTargetOption) => {
+      if (!activeAtMention) return;
+      const stripped = stripMentionRange(
+        promptRef.current,
+        activeAtMention.start,
+        activeAtMention.end,
+      );
+      setPrompt(stripped.text);
+      writeBotDraft(botHostId, stripped.text);
+      selectionRef.current = { start: stripped.cursor, end: stripped.cursor };
+      setCursorPos(stripped.cursor);
+      setDismissedMentionKey(null);
+      setMentionHighlightIdx(0);
+      onSelectTarget?.(opt.isGeneral ? null : opt.agentId);
+      setTimeout(() => {
+        inputRef.current?.focus?.();
+        if (Platform.OS === "web") {
+          const el = inputRef.current as unknown as {
+            setSelectionRange?: (start: number, end: number) => void;
+          } | null;
+          try {
+            el?.setSelectionRange?.(stripped.cursor, stripped.cursor);
+          } catch {
+            // ignore non-HTML inputs
+          }
+        }
+      }, 0);
+    },
+    [activeAtMention, botHostId, onSelectTarget],
   );
 
   useEffect(() => {
@@ -1818,6 +1935,8 @@ const BotComposer = memo(function BotComposer({
           ? insertRequest.text
           : `${prev.trimEnd()}\n\n${insertRequest.text}`;
       writeBotDraft(botHostId, next);
+      selectionRef.current = { start: next.length, end: next.length };
+      setCursorPos(next.length);
       return next;
     });
   }, [botHostId, insertRequest]);
@@ -1859,8 +1978,17 @@ const BotComposer = memo(function BotComposer({
       historyIdxRef.current = -1;
       setPrompt("");
       writeBotDraft(botHostId, "");
+      selectionRef.current = { start: 0, end: 0 };
+      setCursorPos(0);
+      setDismissedMentionKey(null);
       setInputHeight(baseMinHeight);
-      if (replyQuote) onClearReplyQuote();
+      if (replyQuote) {
+        onClearReplyQuote();
+      } else if (selectedTargetId) {
+        // Reset the `@topic` capsule after send so the next unrelated message never
+        // accidentally routes to the previous topic.
+        onSelectTarget?.(null);
+      }
 
       if ((isRunning || busy) && !forceSteer) {
         onQueue(
@@ -1887,6 +2015,7 @@ const BotComposer = memo(function BotComposer({
       isRunning,
       onClearReplyQuote,
       onQueue,
+      onSelectTarget,
       onSend,
       onSteerFirstQueued,
       prompt,
@@ -1907,9 +2036,12 @@ const BotComposer = memo(function BotComposer({
         altKey?: boolean;
         isComposing?: boolean;
       };
+      target?: {
+        selectionStart?: number;
+        selectionEnd?: number;
+      };
       preventDefault?: () => void;
     }) => {
-      if (Platform.OS !== "web") return;
       const ne = event.nativeEvent;
       if (!ne) return;
 
@@ -1922,6 +2054,83 @@ const BotComposer = memo(function BotComposer({
         Date.now() - lastCompositionEndRef.current < 120
       ) {
         return;
+      }
+
+      // Allow Backspace at caret 0 (both Web and Native) to delete the active `@topic` capsule directly
+      if (
+        ne.key === "Backspace" &&
+        !ne.metaKey &&
+        !ne.ctrlKey &&
+        !ne.altKey &&
+        selectedTopicOption &&
+        !replyQuote
+      ) {
+        const domTarget = event.target;
+        const refEl =
+          Platform.OS === "web"
+            ? (inputRef.current as unknown as {
+                selectionStart?: number;
+                selectionEnd?: number;
+              } | null)
+            : null;
+        const selStart =
+          typeof domTarget?.selectionStart === "number"
+            ? domTarget.selectionStart
+            : typeof refEl?.selectionStart === "number"
+              ? refEl.selectionStart
+              : promptRef.current.length === 0
+                ? 0
+                : selectionRef.current.start;
+        const selEnd =
+          typeof domTarget?.selectionEnd === "number"
+            ? domTarget.selectionEnd
+            : typeof refEl?.selectionEnd === "number"
+              ? refEl.selectionEnd
+              : promptRef.current.length === 0
+                ? 0
+                : selectionRef.current.end;
+        if (selStart === 0 && selEnd === 0) {
+          event.preventDefault?.();
+          onSelectTarget?.(null);
+          return;
+        }
+      }
+
+      if (Platform.OS !== "web") return;
+
+      // Keyboard navigation when the `@topic` autocomplete popover is open
+      if (showAtMentionPopover && activeAtMention) {
+        if (ne.key === "ArrowDown") {
+          if (mentionCandidates.length > 0) {
+            event.preventDefault?.();
+            setMentionHighlightIdx((prev) => (prev + 1) % mentionCandidates.length);
+          }
+          return;
+        }
+        if (ne.key === "ArrowUp") {
+          if (mentionCandidates.length > 0) {
+            event.preventDefault?.();
+            setMentionHighlightIdx(
+              (prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length,
+            );
+          }
+          return;
+        }
+        if (ne.key === "Escape") {
+          event.preventDefault?.();
+          setDismissedMentionKey(
+            `${activeAtMention.start}:${activeAtMention.end}:${activeAtMention.query}`,
+          );
+          return;
+        }
+        if ((ne.key === "Enter" || ne.key === "Tab") && !ne.shiftKey && !ne.metaKey && !ne.ctrlKey && !ne.altKey) {
+          const picked = mentionCandidates[mentionHighlightIdx] ?? mentionCandidates[0];
+          if (picked) {
+            event.preventDefault?.();
+            selectMentionTopic(picked);
+            return;
+          }
+        }
       }
 
       if (ne.key === "Escape" && replyQuote) {
@@ -1950,6 +2159,8 @@ const BotComposer = memo(function BotComposer({
             const recalled = sentHistory[nextIdx]!;
             setPrompt(recalled);
             writeBotDraft(botHostId, recalled);
+            selectionRef.current = { start: recalled.length, end: recalled.length };
+            setCursorPos(recalled.length);
           }
           return;
         }
@@ -1961,6 +2172,8 @@ const BotComposer = memo(function BotComposer({
             nextIdx >= 0 ? sentHistory[nextIdx]! : savedDraftBeforeHistoryRef.current;
           setPrompt(restored);
           writeBotDraft(botHostId, restored);
+          selectionRef.current = { start: restored.length, end: restored.length };
+          setCursorPos(restored.length);
           return;
         }
       }
@@ -1982,7 +2195,22 @@ const BotComposer = memo(function BotComposer({
         submit(hasMod);
       }
     },
-    [botHostId, isRunning, onClearReplyQuote, replyQuote, sentHistory, submit, typography.sendShortcut],
+    [
+      activeAtMention,
+      botHostId,
+      isRunning,
+      mentionCandidates,
+      mentionHighlightIdx,
+      onClearReplyQuote,
+      onSelectTarget,
+      replyQuote,
+      selectMentionTopic,
+      selectedTopicOption,
+      sentHistory,
+      showAtMentionPopover,
+      submit,
+      typography.sendShortcut,
+    ],
   );
 
   const inputWebReset =
@@ -2068,74 +2296,134 @@ const BotComposer = memo(function BotComposer({
         </View>
       ) : null}
 
-      {useFloatingPopover && openMenu === "target" && targetOptions && targetOptions.length > 1 ? (
+      {showAtMentionPopover ? (
         <View
-          style={{
-            position: "absolute",
-            bottom: "100%",
-            left: 0,
-            marginBottom: 8,
-            minWidth: 190,
-            maxWidth: 260,
-            borderRadius: 12,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            backgroundColor: theme.colors.surface1,
-            paddingVertical: 5,
-            zIndex: 55,
-          }}
+          testID="pb-at-mention-popover"
+          style={[
+            {
+              position: "absolute",
+              bottom: "100%",
+              left: 0,
+              right: compact ? 0 : undefined,
+              marginBottom: 8,
+              minWidth: compact ? undefined : 230,
+              maxWidth: compact ? undefined : 320,
+              maxHeight: 220,
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: theme.colors.border,
+              backgroundColor: theme.colors.surface1,
+              paddingVertical: 5,
+              zIndex: 60,
+              overflow: "hidden",
+            },
+            Platform.OS === "web"
+              ? ({
+                  boxShadow: "0 10px 28px rgba(0, 0, 0, 0.28)",
+                } as Record<string, unknown>)
+              : null,
+          ]}
         >
-          <Text
+          <View
             style={{
-              color: theme.colors.foregroundMuted,
-              fontSize: 10.5,
-              fontWeight: "600",
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
               paddingHorizontal: 10,
               paddingVertical: 4,
-              opacity: 0.72,
+              gap: 8,
             }}
           >
-            {t("inboxTargetPickerTitle" as never)}
-          </Text>
-          {targetOptions.map((opt) => {
-            const active = (selectedTargetId ?? null) === opt.agentId;
-            return (
-              <Pressable
-                key={opt.agentId ?? "general"}
-                onPress={() => {
-                  onSelectTarget?.(opt.agentId);
-                  setOpenMenu("none");
+            <Text
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: 10.5,
+                fontWeight: "600",
+                opacity: 0.72,
+              }}
+            >
+              {t("inboxTargetPickerTitle" as never)}
+            </Text>
+            {Platform.OS === "web" && !compact ? (
+              <Text
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: 10,
+                  opacity: 0.5,
                 }}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  gap: 7,
-                  paddingHorizontal: 10,
-                  paddingVertical: 6.5,
-                  backgroundColor:
-                    active || pressed ? theme.colors.surface2 : "transparent",
-                })}
               >
-                <Icon
-                  name={opt.isGeneral ? "Inbox" : "Hash"}
-                  size={12}
-                  color={active ? theme.colors.accent : theme.colors.foregroundMuted}
-                />
-                <Text
-                  numberOfLines={1}
-                  style={{
-                    flex: 1,
-                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                    fontSize: 12.5,
-                    fontWeight: active ? "600" : "400",
-                  }}
-                >
-                  {opt.label}
-                </Text>
-                {active ? <Icon name="Check" size={12} color={theme.colors.accent} /> : null}
-              </Pressable>
-            );
-          })}
+                ↑↓ · Enter
+              </Text>
+            ) : null}
+          </View>
+          {mentionCandidates.length === 0 ? (
+            <Text
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: 12,
+                paddingHorizontal: 10,
+                paddingVertical: 8,
+                opacity: 0.7,
+              }}
+            >
+              {t("inboxAtMentionNoMatch" as never)}
+            </Text>
+          ) : (
+            <ScrollView
+              keyboardShouldPersistTaps="always"
+              style={{ maxHeight: 184 }}
+            >
+              {mentionCandidates.map((opt, idx) => {
+                const highlighted = idx === mentionHighlightIdx;
+                const active = (selectedTargetId ?? null) === opt.agentId;
+                return (
+                  <Pressable
+                    key={opt.agentId ?? "general"}
+                    onPress={() => selectMentionTopic(opt)}
+                    onHoverIn={
+                      Platform.OS === "web" ? () => setMentionHighlightIdx(idx) : undefined
+                    }
+                    style={({ pressed }) => ({
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 7,
+                      paddingHorizontal: 10,
+                      paddingVertical: compact ? 9 : 6.5,
+                      backgroundColor:
+                        highlighted || pressed
+                          ? theme.colors.surface2
+                          : "transparent",
+                    })}
+                  >
+                    <Icon
+                      name={opt.isGeneral ? "Inbox" : "Hash"}
+                      size={12.5}
+                      color={
+                        highlighted || active
+                          ? theme.colors.accent
+                          : theme.colors.foregroundMuted
+                      }
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        flex: 1,
+                        color:
+                          highlighted || active
+                            ? theme.colors.foreground
+                            : theme.colors.foregroundMuted,
+                        fontSize: compact ? 13.5 : 12.5,
+                        fontWeight: highlighted || active ? "600" : "400",
+                      }}
+                    >
+                      {opt.label}
+                    </Text>
+                    {active ? <Icon name="Check" size={12} color={theme.colors.accent} /> : null}
+                  </Pressable>
+                );
+              })}
+            </ScrollView>
+          )}
         </View>
       ) : null}
 
@@ -2144,9 +2432,7 @@ const BotComposer = memo(function BotComposer({
           title={
             openMenu === "model"
               ? t("modelModalTitle")
-              : openMenu === "target"
-                ? t("inboxTargetPickerTitle" as never)
-                : t("agentSettingsTitle")
+              : t("agentSettingsTitle")
           }
           icon={
             openMenu === "model" ? (
@@ -2170,49 +2456,7 @@ const BotComposer = memo(function BotComposer({
               gap: 0,
             }}
           >
-            {openMenu === "target" && targetOptions ? (
-              <View style={{ paddingVertical: 6 }}>
-                {targetOptions.map((opt) => {
-                  const active = (selectedTargetId ?? null) === opt.agentId;
-                  return (
-                    <Pressable
-                      key={opt.agentId ?? "general"}
-                      onPress={() => {
-                        onSelectTarget?.(opt.agentId);
-                        setOpenMenu("none");
-                      }}
-                      style={({ pressed }) => ({
-                        flexDirection: "row",
-                        alignItems: "center",
-                        gap: 9,
-                        paddingHorizontal: 16,
-                        paddingVertical: 11,
-                        backgroundColor:
-                          active || pressed ? theme.colors.surface2 : "transparent",
-                      })}
-                    >
-                      <Icon
-                        name={opt.isGeneral ? "Inbox" : "Hash"}
-                        size={14}
-                        color={active ? theme.colors.accent : theme.colors.foregroundMuted}
-                      />
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          flex: 1,
-                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
-                          fontSize: 14,
-                          fontWeight: active ? "600" : "400",
-                        }}
-                      >
-                        {opt.label}
-                      </Text>
-                      {active ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
-                    </Pressable>
-                  );
-                })}
-              </View>
-            ) : openMenu === "model" ? (
+            {openMenu === "model" ? (
               <View style={{ flex: 1, minHeight: 0 }}>
                 {mobileModelCameFromSettings ? (
                   <Pressable
@@ -2300,9 +2544,71 @@ const BotComposer = memo(function BotComposer({
           gap: compact ? 8 : 10,
         }}
       >
+        {selectedTopicOption ? (
+          <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+            <View
+              testID="pb-composer-topic-capsule"
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingLeft: 9,
+                paddingRight: 5.5,
+                paddingVertical: 3.5,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: withColorAlpha(theme.colors.accent, 0.44),
+                backgroundColor: withColorAlpha(theme.colors.accent, 0.13),
+                maxWidth: "100%",
+              }}
+            >
+              <Icon name="Hash" size={11.5} color={theme.colors.accent} />
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: theme.colors.accent,
+                  fontSize: 12,
+                  fontWeight: "600",
+                  flexShrink: 1,
+                }}
+              >
+                {selectedTopicOption.label}
+              </Text>
+              <Pressable
+                onPress={() => {
+                  onSelectTarget?.(null);
+                  setTimeout(() => inputRef.current?.focus?.(), 0);
+                }}
+                accessibilityLabel={t("inboxAtMentionDeleteHint" as never)}
+                hitSlop={4}
+                style={({ pressed }) => ({
+                  width: 16,
+                  height: 16,
+                  borderRadius: 999,
+                  alignItems: "center",
+                  justifyContent: "center",
+                  backgroundColor: pressed
+                    ? withColorAlpha(theme.colors.accent, 0.22)
+                    : "transparent",
+                })}
+              >
+                <Icon name="X" size={10.5} color={theme.colors.accent} />
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+
         <TextInput
+          ref={inputRef}
           value={prompt}
           onChangeText={handleChangeText}
+          onSelectionChange={(e) => {
+            const sel = e.nativeEvent?.selection;
+            if (sel && typeof sel.start === "number" && typeof sel.end === "number") {
+              selectionRef.current = { start: sel.start, end: sel.end };
+              setCursorPos(sel.end);
+            }
+          }}
           onFocus={() => setComposerFocused(true)}
           onBlur={() => setComposerFocused(false)}
           onKeyPress={handleKeyPress as never}
@@ -2314,7 +2620,11 @@ const BotComposer = memo(function BotComposer({
           }}
           placeholder={
             placeholderOverride ||
-            (compact ? t("mobileQuickPlaceholder") : t("quickDispatchPlaceholder"))
+            (canMentionTopics
+              ? t("inboxAtMentionPlaceholder" as never)
+              : compact
+                ? t("mobileQuickPlaceholder")
+                : t("quickDispatchPlaceholder"))
           }
           placeholderTextColor={theme.colors.foregroundMuted}
           multiline
@@ -2357,68 +2667,6 @@ const BotComposer = memo(function BotComposer({
               flexWrap: "wrap",
             }}
           >
-            {targetOptions && targetOptions.length > 1 && !replyQuote ? (
-              <Pressable
-                disabled={busy}
-                onPress={() => openPickerMenu("target")}
-                style={({ pressed }) => {
-                  const sel = targetOptions.find((o) => o.agentId === (selectedTargetId ?? null));
-                  const isCustomTarget = Boolean(sel && !sel.isGeneral);
-                  return {
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 4.5,
-                    paddingHorizontal: 9,
-                    paddingVertical: 4,
-                    borderRadius: 999,
-                    borderWidth: 1,
-                    borderColor:
-                      openMenu === "target" || isCustomTarget
-                        ? theme.colors.accent
-                        : theme.colors.border,
-                    backgroundColor:
-                      openMenu === "target" || pressed
-                        ? theme.colors.surface2
-                        : "transparent",
-                    maxWidth: 160,
-                  };
-                }}
-              >
-                {(() => {
-                  const sel =
-                    targetOptions.find((o) => o.agentId === (selectedTargetId ?? null)) ??
-                    targetOptions[0]!;
-                  const isCustomTarget = !sel.isGeneral;
-                  return (
-                    <>
-                      <Icon
-                        name={sel.isGeneral ? "Inbox" : "Hash"}
-                        size={12}
-                        color={
-                          isCustomTarget
-                            ? theme.colors.accent
-                            : theme.colors.foregroundMuted
-                        }
-                      />
-                      <Text
-                        numberOfLines={1}
-                        style={{
-                          color: isCustomTarget
-                            ? theme.colors.accent
-                            : theme.colors.foregroundMuted,
-                          fontSize: 11.5,
-                          fontWeight: isCustomTarget ? "600" : "400",
-                        }}
-                      >
-                        {sel.label}
-                      </Text>
-                      <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
-                    </>
-                  );
-                })()}
-              </Pressable>
-            ) : null}
-
             <Pressable
               testID="combined-model-selector"
               disabled={busy}
@@ -2650,6 +2898,7 @@ export function BotChatView({
   activeBotAgentId,
   activeThread,
   availableThreads,
+  resolvedDecisionRules,
   isNewUnlinkedProject = false,
   unifiedSiblingFeeds,
   configuredProvider,
@@ -2977,33 +3226,78 @@ export function BotChatView({
     [activeBotAgentId],
   );
 
-  const isDecisionKeyRead = useCallback(
-    (canonicalKey: string, rawFallbackKey?: string): boolean => {
-      if (decisionReadMap[canonicalKey]) return true;
-      if (rawFallbackKey && decisionReadMap[rawFallbackKey]) return true;
-      return false;
-    },
-    [decisionReadMap],
-  );
-
   const decisionMetaByKey = useMemo(() => {
-    const map = new Map<string, { canonicalKey: string; threadAgentId: string | null }>();
+    const map = new Map<
+      string,
+      {
+        canonicalKey: string;
+        threadAgentId: string | null;
+        text: string;
+        timestampMs?: number;
+      }
+    >();
     for (const b of blocks) {
       if (b.kind === "assistant" && isDecisionRequestMessage(b.text)) {
         const canonicalKey = getCanonicalDecisionKey(b);
         map.set(b.key, {
           canonicalKey,
           threadAgentId: b.sourceThread?.agentId ?? activeBotAgentId,
+          text: b.text,
+          timestampMs: b.timestampMs,
         });
       }
     }
     return map;
   }, [activeBotAgentId, blocks, getCanonicalDecisionKey]);
 
+  const isDecisionKeyRead = useCallback(
+    (
+      meta: {
+        canonicalKey: string;
+        threadAgentId: string | null;
+        text: string;
+        timestampMs?: number;
+      },
+      rawFallbackKey?: string,
+    ): boolean => {
+      const localVal =
+        decisionReadMap[meta.canonicalKey] ??
+        (rawFallbackKey ? decisionReadMap[rawFallbackKey] : undefined);
+      if (typeof localVal === "number") {
+        if (localVal > 0) return true;
+        if (localVal < 0) {
+          // User explicitly toggled this decision back to unread at `unreadAt`;
+          // only a newer bot resolution rule created AFTER `unreadAt` can re-resolve it.
+          const unreadAt = -localVal;
+          const newerRules = (resolvedDecisionRules ?? []).filter(
+            (r) => r.resolvedAtMs > unreadAt,
+          );
+          return isDecisionResolvedByRules(
+            {
+              threadAgentId: meta.threadAgentId,
+              text: meta.text,
+              timestampMs: meta.timestampMs,
+            },
+            newerRules,
+          );
+        }
+      }
+      return isDecisionResolvedByRules(
+        {
+          threadAgentId: meta.threadAgentId,
+          text: meta.text,
+          timestampMs: meta.timestampMs,
+        },
+        resolvedDecisionRules,
+      );
+    },
+    [decisionReadMap, resolvedDecisionRules],
+  );
+
   const unreadDecisionKeys = useMemo(() => {
     const keys: string[] = [];
     for (const [blockKey, meta] of decisionMetaByKey.entries()) {
-      if (!isDecisionKeyRead(meta.canonicalKey, blockKey)) {
+      if (!isDecisionKeyRead(meta, blockKey)) {
         keys.push(meta.canonicalKey);
       }
     }
@@ -3016,8 +3310,10 @@ export function BotChatView({
       if (read) {
         next[canonicalKey] = Date.now();
       } else {
-        delete next[canonicalKey];
-        if (rawFallbackKey) delete next[rawFallbackKey];
+        // Store negative timestamp so manually toggling a bot-resolved decision back to
+        // unread overrides prior bot rules cleanly.
+        next[canonicalKey] = -Date.now();
+        if (rawFallbackKey && rawFallbackKey !== canonicalKey) delete next[rawFallbackKey];
       }
       savePersistedDecisionRead(next);
       return next;
@@ -3028,14 +3324,18 @@ export function BotChatView({
     (targetAgentId: string | null | undefined) => {
       const destId = targetAgentId ?? activeBotAgentId;
       if (!destId) return;
-      let latestUnreadKey: string | null = null;
+      const unreadInThread: string[] = [];
       for (const [blockKey, meta] of decisionMetaByKey.entries()) {
-        if (meta.threadAgentId === destId && !isDecisionKeyRead(meta.canonicalKey, blockKey)) {
-          latestUnreadKey = meta.canonicalKey;
+        if (meta.threadAgentId === destId && !isDecisionKeyRead(meta, blockKey)) {
+          unreadInThread.push(meta.canonicalKey);
         }
       }
-      if (latestUnreadKey) {
-        markDecisionRead(latestUnreadKey, true);
+      // If there is exactly ONE open decision in this thread, mark it read immediately.
+      // When MULTIPLE open decisions exist and the user didn't quote a specific one,
+      // let Vesper's `personal_bot_mark_decisions_read` mark the exact handled decision(s)
+      // instead of guessing the latest bubble.
+      if (unreadInThread.length === 1) {
+        markDecisionRead(unreadInThread[0]!, true);
       }
     },
     [activeBotAgentId, decisionMetaByKey, isDecisionKeyRead, markDecisionRead],
@@ -4116,7 +4416,7 @@ export function BotChatView({
               const decMeta = decisionMetaByKey.get(block.key);
               const isDecision = Boolean(decMeta);
               const isDecisionRead = decMeta
-                ? isDecisionKeyRead(decMeta.canonicalKey, block.key)
+                ? isDecisionKeyRead(decMeta, block.key)
                 : false;
               const ownerId = src?.agentId ?? activeBotAgentId ?? "";
               const isStreamingTailOfThread =
