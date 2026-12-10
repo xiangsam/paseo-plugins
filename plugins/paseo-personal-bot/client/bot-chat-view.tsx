@@ -1,6 +1,6 @@
 import { type PluginScreenProps, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, ProviderIcon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { memo, type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ActivityIndicator, Animated, Easing, Keyboard, Platform, Pressable, Text, View } from "react-native";
 import {
   type BotChatThread,
@@ -34,6 +34,7 @@ import {
   type ParsedFileUrlTarget,
   parseQuotedUserMessage,
   parseSystemWakeBanner,
+  shouldFoldSystemWakeIntoDispatch,
   stripLeadingRouteEchoLine,
 } from "../shared/markdown-parser";
 import {
@@ -905,6 +906,32 @@ const CompactDispatchRow = memo(function CompactDispatchRow({
   );
 });
 
+function withColorAlpha(color: string, alpha: number): string {
+  const trimmed = color.trim();
+  const hex = trimmed.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (hex) {
+    const raw = hex[1]!;
+    const full =
+      raw.length === 3
+        ? raw
+            .split("")
+            .map((ch) => ch + ch)
+            .join("")
+        : raw;
+    const r = Number.parseInt(full.slice(0, 2), 16);
+    const g = Number.parseInt(full.slice(2, 4), 16);
+    const b = Number.parseInt(full.slice(4, 6), 16);
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+  const rgb = trimmed.match(
+    /^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*[\d.]+)?\s*\)$/i,
+  );
+  if (rgb) {
+    return `rgba(${rgb[1]}, ${rgb[2]}, ${rgb[3]}, ${alpha})`;
+  }
+  return color;
+}
+
 const USER_MESSAGE_PREVIEW_MAX_HEIGHT = 240;
 
 const UserMessageBlock = memo(function UserMessageBlock({
@@ -914,6 +941,9 @@ const UserMessageBlock = memo(function UserMessageBlock({
   t,
   compact = false,
   pending = false,
+  originLabel,
+  originIsProject = true,
+  onPressOrigin,
 }: {
   text: string;
   theme: PluginTheme;
@@ -921,6 +951,9 @@ const UserMessageBlock = memo(function UserMessageBlock({
   t: TranslateFn;
   compact?: boolean;
   pending?: boolean;
+  originLabel?: string;
+  originIsProject?: boolean;
+  onPressOrigin?: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [overflows, setOverflows] = useState(false);
@@ -1015,7 +1048,7 @@ const UserMessageBlock = memo(function UserMessageBlock({
         opacity: pending ? 0.85 : 1,
       }}
     >
-      {quotedMessage ? (
+      {originLabel || quotedMessage ? (
         <View
           {...(Platform.OS === "web"
             ? ({ dataSet: { pbReplyQuote: "1" } } as Record<string, unknown>)
@@ -1023,29 +1056,75 @@ const UserMessageBlock = memo(function UserMessageBlock({
           style={{
             flexDirection: "row",
             alignItems: "center",
+            justifyContent: "flex-end",
             gap: 5,
             marginBottom: 4,
             paddingHorizontal: 4,
-            maxWidth: compact ? 240 : 320,
-            opacity: 0.58,
+            maxWidth: compact ? 280 : 420,
           }}
         >
-          <Icon name="CornerUpLeft" size={11} color={theme.colors.foregroundMuted} />
-          <Text
-            numberOfLines={1}
-            style={[
-              {
+          {originLabel ? (
+            <Pressable
+              onPress={onPressOrigin}
+              hitSlop={4}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 2.5,
+                flexShrink: 0,
+                opacity: pressed ? 1 : 0.76,
+              })}
+            >
+              <Icon
+                name={originIsProject ? "Hash" : "MessageSquare"}
+                size={10.5}
+                color={theme.colors.accent}
+              />
+              <Text
+                style={{
+                  color: theme.colors.accent,
+                  fontSize: 11,
+                  fontWeight: "500",
+                }}
+              >
+                {originLabel}
+              </Text>
+            </Pressable>
+          ) : null}
+          {originLabel && quotedMessage ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, opacity: 0.4 }}>
+              ·
+            </Text>
+          ) : null}
+          {quotedMessage ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
                 flexShrink: 1,
                 minWidth: 0,
-                color: theme.colors.foregroundMuted,
-                fontSize: 12,
-                lineHeight: 16,
-              },
-              typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
-            ]}
-          >
-            {quotedMessage.quote}
-          </Text>
+                opacity: 0.56,
+              }}
+            >
+              <Icon name="CornerUpLeft" size={11} color={theme.colors.foregroundMuted} />
+              <Text
+                numberOfLines={1}
+                style={[
+                  {
+                    flexShrink: 1,
+                    minWidth: 0,
+                    color: theme.colors.foregroundMuted,
+                    fontSize: 11.5,
+                    lineHeight: 16,
+                  },
+                  typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
+                ]}
+              >
+                {quotedMessage.quote}
+              </Text>
+            </View>
+          ) : null}
         </View>
       ) : null}
       <View
@@ -1170,6 +1249,9 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   isDecision = false,
   decisionRead = false,
   onToggleDecisionRead,
+  originLabel,
+  originIsProject = true,
+  onPressOrigin,
   entityIndex,
   onOpenAgent,
   onOpenWorkspace,
@@ -1185,6 +1267,9 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   isDecision?: boolean;
   decisionRead?: boolean;
   onToggleDecisionRead?: () => void;
+  originLabel?: string;
+  originIsProject?: boolean;
+  onPressOrigin?: () => void;
   entityIndex?: MarkdownEntityIndex;
   onOpenAgent?: (hostId: string, agentId: string) => void;
   onOpenWorkspace?: (hostId: string, workspaceId: string) => void;
@@ -1220,11 +1305,11 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
                 borderTopLeftRadius: 6,
                 borderWidth: 1,
                 borderColor: unreadDecision
-                  ? theme.colors.statusWarning
+                  ? withColorAlpha(theme.colors.statusWarning, 0.45)
                   : theme.colors.border,
                 backgroundColor: theme.colors.surface1,
                 paddingHorizontal: compact ? 15 : 16,
-                paddingVertical: compact ? 13 : 12,
+                paddingVertical: compact ? 12 : 12,
                 overflow: "hidden",
               }
             : {
@@ -1232,13 +1317,43 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
                 ...(unreadDecision
                   ? {
                       borderLeftWidth: 2,
-                      borderLeftColor: theme.colors.statusWarning,
+                      borderLeftColor: withColorAlpha(theme.colors.statusWarning, 0.65),
                       paddingLeft: 12,
                     }
                   : {}),
               }
         }
       >
+        {originLabel ? (
+          <Pressable
+            onPress={onPressOrigin}
+            hitSlop={4}
+            style={({ pressed }) => ({
+              alignSelf: "flex-start",
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 3,
+              marginBottom: 6,
+              opacity: pressed ? 1 : 0.78,
+            })}
+          >
+            <Icon
+              name={originIsProject ? "Hash" : "MessageSquare"}
+              size={10.5}
+              color={theme.colors.accent}
+            />
+            <Text
+              style={{
+                color: theme.colors.accent,
+                fontSize: 11.5,
+                fontWeight: "600",
+                letterSpacing: 0.1,
+              }}
+            >
+              {originLabel}
+            </Text>
+          </Pressable>
+        ) : null}
         <MarkdownView
           text={displayText}
           theme={theme}
@@ -2503,11 +2618,30 @@ export function BotChatView({
     } else {
       raw = groupTimelineEntries(chat.entries);
     }
-    // Keep Inbox as a pure, uncluttered bubble chat review feed: hide raw tool calls &
-    // reasoning groups in Inbox (users can click any `# project` pill to inspect full
-    // tool/reasoning steps inside that project's dedicated Thread view).
+    // Keep Inbox as a pure, uncluttered bubble chat review feed:
+    // 1) Hide raw tool calls & reasoning groups (viewable by tapping `# project`).
+    // 2) Fold any worker/sync wake banner that follows a dispatch row from the same
+    //    thread (even when an activity group previously sat between them).
     if (isInboxView) {
-      return raw.filter((b) => b.kind !== "activity_group");
+      const cleaned: MergedChatFeedBlock[] = [];
+      for (const b of raw) {
+        if (b.kind === "activity_group") continue;
+        if (b.kind === "user") {
+          const wake = parseSystemWakeBanner(b.text);
+          if (shouldFoldSystemWakeIntoDispatch(wake)) {
+            const prev = cleaned[cleaned.length - 1];
+            if (
+              prev &&
+              prev.kind === "dispatch" &&
+              prev.sourceThread?.agentId === b.sourceThread?.agentId
+            ) {
+              continue;
+            }
+          }
+        }
+        cleaned.push(b);
+      }
+      return cleaned;
     }
     return raw;
   }, [activeBotAgentId, activeThread?.title, botName, chat.entries, isInboxView, isUnifiedInbox, unifiedSiblingFeeds]);
@@ -3569,82 +3703,34 @@ export function BotChatView({
           ) : null}
           {blocks.map((block, blockIdx) => {
             const src = block.sourceThread;
-            const prevSrc = blockIdx > 0 ? blocks[blockIdx - 1]?.sourceThread : undefined;
             const isProjectOrigin = Boolean(isUnifiedInbox && src && src.threadKind !== "general");
-            // Show the clickable "# project" pill on EVERY user bubble and EVERY assistant
-            // reply from a project/custom thread so consecutive turns in the same project
-            // never lose their thread badge when scrolled, while avoiding duplicate pills on
-            // adjacent activity/dispatch rows inside the same turn.
-            const showOriginPill =
-              isProjectOrigin &&
-              (block.kind === "user" ||
-                block.kind === "assistant" ||
-                (block.kind === "dispatch" && prevSrc?.agentId !== src?.agentId));
-            const originLabel = src?.projectName || src?.title || "";
-
-            const originHeader =
-              showOriginPill && src ? (
-                <Pressable
-                  onPress={() => onSelectThread?.(src.agentId)}
-                  style={({ pressed }) => ({
-                    alignSelf: block.kind === "user" ? "flex-end" : "flex-start",
-                    flexDirection: "row",
-                    alignItems: "center",
-                    gap: 4,
-                    paddingHorizontal: 7.5,
-                    paddingVertical: 2,
-                    marginBottom: 5,
-                    borderRadius: 999,
-                    borderWidth: 1,
-                    borderColor: pressed ? theme.colors.accent : theme.colors.border,
-                    backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-                  })}
-                >
-                  <Icon
-                    name={src.threadKind === "project" ? "Hash" : "MessageSquare"}
-                    size={10.5}
-                    color={theme.colors.accent}
-                  />
-                  <Text
-                    style={{
-                      color: theme.colors.accent,
-                      fontSize: 11,
-                      fontWeight: "500",
-                    }}
-                  >
-                    {originLabel}
-                  </Text>
-                </Pressable>
-              ) : null;
-
-            const wrapWithOrigin = (node: ReactNode) =>
-              originHeader ? (
-                <View key={block.key} style={{ width: "100%" }}>
-                  {originHeader}
-                  {node}
-                </View>
-              ) : (
-                node
-              );
+            const originLabel = isProjectOrigin ? src?.projectName || src?.title || "" : "";
+            const originIsProject = src?.threadKind === "project";
+            const handlePressOrigin =
+              src && originLabel ? () => onSelectThread?.(src.agentId) : undefined;
 
             if (block.kind === "user") {
-              return wrapWithOrigin(
+              const isSystemWake = Boolean(parseSystemWakeBanner(block.text));
+              return (
                 <UserMessageBlock
-                  key={originHeader ? `${block.key}-inner` : block.key}
+                  key={block.key}
                   text={block.text}
                   theme={theme}
                   typography={typography}
                   t={t}
                   compact={compact}
-                />,
+                  originLabel={isSystemWake ? undefined : originLabel || undefined}
+                  originIsProject={originIsProject}
+                  onPressOrigin={isSystemWake ? undefined : handlePressOrigin}
+                />
               );
             }
             if (block.kind === "assistant") {
               const isDecision = decisionKeySet.has(block.key);
               const isDecisionRead = Boolean(decisionReadMap[block.key]);
-              return wrapWithOrigin(
+              return (
                 <AssistantMessageBlock
-                  key={originHeader ? `${block.key}-inner` : block.key}
+                  key={block.key}
                   text={block.text}
                   theme={theme}
                   typography={typography}
@@ -3658,6 +3744,9 @@ export function BotChatView({
                       ? () => markDecisionRead(block.key, !isDecisionRead)
                       : undefined
                   }
+                  originLabel={originLabel || undefined}
+                  originIsProject={originIsProject}
+                  onPressOrigin={handlePressOrigin}
                   entityIndex={effectiveEntityIndex}
                   onOpenAgent={onOpenWorker}
                   onOpenWorkspace={onOpenWorkspace}
@@ -3678,25 +3767,25 @@ export function BotChatView({
                       });
                     }
                   }}
-                />,
+                />
               );
             }
             if (block.kind === "activity_group") {
-              return wrapWithOrigin(
+              return (
                 <NativeActivityGroupBlock
-                  key={originHeader ? `${block.key}-inner` : block.key}
+                  key={block.key}
                   items={block.items}
                   sealed={block.sealed}
                   isRunning={isRunning}
                   isTail={blockIdx === blocks.length - 1}
                   theme={theme}
                   t={t}
-                />,
+                />
               );
             }
-            return wrapWithOrigin(
+            return (
               <CompactDispatchRow
-                key={originHeader ? `${block.key}-inner` : block.key}
+                key={block.key}
                 data={block.data}
                 wakeKind={block.wakeKind}
                 botHostId={botHostId}
@@ -3704,7 +3793,7 @@ export function BotChatView({
                 t={t}
                 compact={compact}
                 onOpenWorker={onOpenWorker}
-              />,
+              />
             );
           })}
 
