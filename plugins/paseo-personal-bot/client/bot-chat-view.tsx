@@ -14,7 +14,7 @@ import {
   PermissionRequestCard,
   type PendingPermissionLike,
 } from "./question-permission-card";
-import { useLiveWorkerStatus } from "./live-worker-status";
+import { useLiveWorkerStatus, useWorkerPendingPermissions } from "./live-worker-status";
 import {
   type ActivityStepItem,
   type ActivityToolCallItem,
@@ -235,6 +235,7 @@ interface BotChatViewProps {
   onOpenWorker: (hostId: string, agentId: string) => void;
   onOpenWorkspace?: (hostId: string, workspaceId: string) => void;
   onOpenFile?: (target: ParsedFileUrlTarget) => void;
+  onWorkerPermissionResponded?: () => void;
 }
 
 function formatToolDisplay(
@@ -2994,6 +2995,7 @@ export function BotChatView({
   onOpenWorker,
   onOpenWorkspace,
   onOpenFile,
+  onWorkerPermissionResponded,
 }: BotChatViewProps) {
   const { t } = useTranslation(messages);
   const typography = usePaseoTypography(compact);
@@ -3427,11 +3429,17 @@ export function BotChatView({
     });
   }, [unreadDecisionKeys]);
 
+  const {
+    items: workerPendingPermissions,
+    respondPermission: respondWorkerPermission,
+  } = useWorkerPendingPermissions(dispatchedWorkers);
+
   const hasMessages =
     blocks.length > 0 ||
     Boolean(pendingUserText) ||
     isRunning ||
-    aggregatedPermissions.length > 0;
+    aggregatedPermissions.length > 0 ||
+    workerPendingPermissions.length > 0;
   const isHydrating =
     hubLoading || (Boolean(activeBotAgentId) && !chat.hydrated);
 
@@ -3798,6 +3806,50 @@ export function BotChatView({
   useEffect(() => {
     setReceipts(receiptsMemoryCache.get(receiptThreadKey) ?? []);
   }, [receiptThreadKey]);
+
+  const handleRespondWorkerPermissionWithReceipt = useCallback(
+    async (
+      worker: HubWorkerItem,
+      perm: PendingPermissionLike,
+      requestId: string,
+      response: boolean | BotPermissionResponse,
+    ) => {
+      const res = await respondWorkerPermission(worker.hostId, worker.agentId, requestId, response);
+      if (res.ok) {
+        const summary = summarizePermissionReceipt(perm, response);
+        const nextReceipt: AnsweredReceipt = {
+          id: `${worker.agentId}:${requestId}`,
+          title: `${worker.taskTitle} · ${summary.title}`,
+          summary: summary.summary,
+          decision: summary.decision,
+          answeredAt: Date.now(),
+        };
+        setReceipts((prev) => {
+          const updated = [
+            ...prev.filter((r) => r.id !== nextReceipt.id),
+            nextReceipt,
+          ].slice(-20);
+          receiptsMemoryCache.set(receiptThreadKey, updated);
+          return updated;
+        });
+        onWorkerPermissionResponded?.();
+      }
+      return res;
+    },
+    [onWorkerPermissionResponded, receiptThreadKey, respondWorkerPermission],
+  );
+
+  // Auto-stick to bottom when a worker ask_user_question card arrives while user is near bottom
+  const prevWorkerPermCountRef = useRef(0);
+  useEffect(() => {
+    const count = workerPendingPermissions.length;
+    if (count > prevWorkerPermCountRef.current && isNearBottomRef.current) {
+      setTimeout(() => {
+        scrollRef.current?.scrollToEnd?.({ animated: true });
+      }, 60);
+    }
+    prevWorkerPermCountRef.current = count;
+  }, [workerPendingPermissions.length]);
 
   const handleRespondPermissionWithReceipt = useCallback(
     async (
@@ -4858,6 +4910,144 @@ export function BotChatView({
               />
             </View>
           ))}
+
+          {workerPendingPermissions.map(({ worker, perm }) => {
+            const matchedProjectThread =
+              isUnifiedInbox && worker.projectName
+                ? (availableThreads ?? []).find(
+                    (th) =>
+                      th.threadKind === "project" &&
+                      (th.projectName ?? "").trim().toLowerCase() ===
+                        worker.projectName!.trim().toLowerCase(),
+                  )
+                : undefined;
+            const providerKey = worker.provider.split("/")[0] || worker.provider;
+            return (
+              <View key={`worker-perm:${worker.hostId}:${worker.agentId}:${perm.id}`}>
+                <PermissionRequestCard
+                  perm={perm}
+                  theme={theme}
+                  t={t as unknown as (key: string) => string}
+                  headerSlot={
+                    <View
+                      style={{
+                        flexDirection: "row",
+                        alignItems: "center",
+                        justifyContent: "space-between",
+                        gap: 8,
+                        flexWrap: "wrap",
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 6,
+                          flexShrink: 1,
+                          minWidth: 0,
+                          flexWrap: "wrap",
+                        }}
+                      >
+                        {isUnifiedInbox && worker.projectName ? (
+                          <Pressable
+                            onPress={
+                              matchedProjectThread && onSelectThread
+                                ? () => onSelectThread(matchedProjectThread.agentId)
+                                : undefined
+                            }
+                            style={({ pressed }) => ({
+                              opacity: pressed ? 0.72 : 1,
+                            })}
+                          >
+                            <Text
+                              style={{
+                                color: theme.colors.accent,
+                                fontSize: 11.5,
+                                fontWeight: "600",
+                              }}
+                              numberOfLines={1}
+                            >
+                              # {worker.projectName}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                        <Pressable
+                          onPress={() => onOpenWorker(worker.hostId, worker.agentId)}
+                          style={({ pressed }) => ({
+                            flexDirection: "row",
+                            alignItems: "center",
+                            gap: 5,
+                            paddingHorizontal: 7,
+                            paddingVertical: 2.5,
+                            borderRadius: 999,
+                            backgroundColor: pressed
+                              ? theme.colors.surface2
+                              : darkSurface
+                                ? "rgba(255, 255, 255, 0.06)"
+                                : "rgba(15, 23, 42, 0.05)",
+                            maxWidth: 260,
+                          })}
+                        >
+                          {providerKey ? (
+                            <ProviderIcon
+                              provider={providerKey}
+                              hostId={worker.hostId}
+                              size={12}
+                              color={theme.colors.foregroundMuted}
+                            />
+                          ) : null}
+                          <Text
+                            style={{
+                              color: theme.colors.foreground,
+                              fontSize: 11.5,
+                              fontWeight: "500",
+                              flexShrink: 1,
+                            }}
+                            numberOfLines={1}
+                          >
+                            {worker.taskTitle}
+                          </Text>
+                          <Icon
+                            name="ArrowUpRight"
+                            size={11}
+                            color={theme.colors.foregroundMuted}
+                          />
+                        </Pressable>
+                      </View>
+                      <View
+                        style={{
+                          flexDirection: "row",
+                          alignItems: "center",
+                          gap: 5,
+                        }}
+                      >
+                        <View
+                          style={{
+                            width: 6,
+                            height: 6,
+                            borderRadius: 999,
+                            backgroundColor: theme.colors.statusWarning,
+                          }}
+                        />
+                        <Text
+                          style={{
+                            color: theme.colors.statusWarning,
+                            fontSize: 11,
+                            fontWeight: "600",
+                          }}
+                        >
+                          {formatStatusLabel("needs_input", t)}
+                        </Text>
+                      </View>
+                    </View>
+                  }
+                  onRespond={(reqId, resp) =>
+                    handleRespondWorkerPermissionWithReceipt(worker, perm, reqId, resp)
+                  }
+                />
+              </View>
+            );
+          })}
 
           <AnsweredReceiptsRow
             receipts={receipts}

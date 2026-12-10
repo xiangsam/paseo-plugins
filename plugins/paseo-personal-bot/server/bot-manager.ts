@@ -32,6 +32,7 @@ import {
   type WorkspaceIsolationMode,
   type WorktreeAction,
 } from "../shared/contracts";
+import { isStructuredQuestionPermission } from "../shared/question-form";
 import {
   extractProviderId,
   pickWorkerModeId,
@@ -82,7 +83,10 @@ async function ensureDirectoryWithReadme(dir: string): Promise<void> {
 
 export function mapAgentStatusToCardStatus(agent: PaseoAgent): DispatchCardStatus {
   if (agent.archivedAt) return "archived";
-  if (agent.requiresAttention && agent.attentionReason === "permission") {
+  if (
+    (agent.pendingPermissions?.length ?? 0) > 0 ||
+    (agent.requiresAttention && agent.attentionReason === "permission")
+  ) {
     return "needs_input";
   }
   if (agent.status === "running" || agent.status === "initializing") return "running";
@@ -1761,6 +1765,11 @@ async function inspectDirectOnApi(
     // Best-effort subagent activity count
   }
 
+  const pendingList = refreshed.agent.pendingPermissions ?? [];
+  const hasQuestionPermission = pendingList.some((p) => isStructuredQuestionPermission(p));
+  const allPendingAreQuestions =
+    pendingList.length > 0 && pendingList.every((p) => isStructuredQuestionPermission(p));
+
   return {
     agentId: refreshed.agent.id,
     workspaceId: refreshed.agent.workspaceId ?? null,
@@ -1773,7 +1782,9 @@ async function inspectDirectOnApi(
     status: refreshed.agent.status,
     requiresAttention: refreshed.agent.requiresAttention,
     attentionReason: refreshed.agent.attentionReason,
-    pendingPermissions: refreshed.agent.pendingPermissions?.length ?? 0,
+    pendingPermissions: pendingList.length,
+    hasQuestionPermission,
+    allPendingAreQuestions,
     backgroundWorkCount: refreshed.agent.backgroundWork?.count ?? 0,
     activeSubagentCount,
     latestSubagentUpdatedAt,
@@ -2593,7 +2604,13 @@ export async function approveWorkerAcrossHosts(
     const handle = api.agents.ref(input.agentId);
     const snap = await handle.refresh();
     const pending = snap?.agent?.pendingPermissions ?? [];
+    let responded = 0;
+    let skippedQuestions = 0;
     for (const perm of pending) {
+      if (isStructuredQuestionPermission(perm)) {
+        skippedQuestions++;
+        continue;
+      }
       await handle.respondToPermission({
         requestId: perm.id,
         response: input.allow
@@ -2604,21 +2621,44 @@ export async function approveWorkerAcrossHosts(
               message: input.message || "Denied by Vesper.",
             },
       });
+      responded++;
     }
-    return pending.length;
+    return { approved: responded, skippedQuestions };
   };
 
   try {
     if (host.transport === "self") {
-      const count = await respondOnApi(paseo);
-      return { approved: count, hostId: host.serverId, hostLabel: host.label, isSelf: true };
+      const { approved, skippedQuestions } = await respondOnApi(paseo);
+      return {
+        approved,
+        hostId: host.serverId,
+        hostLabel: host.label,
+        isSelf: true,
+        ...(skippedQuestions > 0 && approved === 0
+          ? {
+              error:
+                "Skipped structured ask_user_question prompt(s) — let the user answer directly in the interactive choice box.",
+            }
+          : {}),
+      };
     }
     if (host.transport === "daemon") {
       const remoteApi = await paseo.hosts.client(host.serverId);
-      const count = await respondOnApi(remoteApi);
-      return { approved: count, hostId: host.serverId, hostLabel: host.label, isSelf: false };
+      const { approved, skippedQuestions } = await respondOnApi(remoteApi);
+      return {
+        approved,
+        hostId: host.serverId,
+        hostLabel: host.label,
+        isSelf: false,
+        ...(skippedQuestions > 0 && approved === 0
+          ? {
+              error:
+                "Skipped structured ask_user_question prompt(s) — let the user answer directly in the interactive choice box.",
+            }
+          : {}),
+      };
     }
-    const res = await bridge.callClientBridge<{ approved: number }>(
+    const res = await bridge.callClientBridge<{ approved: number; skippedQuestions?: number }>(
       host.serverId,
       "approve-worker",
       {
@@ -2627,7 +2667,18 @@ export async function approveWorkerAcrossHosts(
         message: input.message,
       },
     );
-    return { approved: res.approved, hostId: host.serverId, hostLabel: host.label, isSelf: false };
+    return {
+      approved: res.approved,
+      hostId: host.serverId,
+      hostLabel: host.label,
+      isSelf: false,
+      ...(res.skippedQuestions && res.skippedQuestions > 0 && res.approved === 0
+        ? {
+            error:
+              "Skipped structured ask_user_question prompt(s) — let the user answer directly in the interactive choice box.",
+          }
+        : {}),
+    };
   } catch (error) {
     return {
       approved: 0,

@@ -20,6 +20,34 @@ function readOptionalString(record: Record<string, unknown>, key: string): strin
   return typeof val === "string" ? val : undefined;
 }
 
+export interface PermissionMetaLike {
+  id?: string;
+  name?: string;
+  kind?: string;
+  input?: unknown;
+}
+
+/**
+ * Returns true when a Paseo pending permission represents a structured
+ * interactive user questionnaire (pi `ask_user_question`, Claude `AskUserQuestion`,
+ * Codex `request_user_input`, or any `kind === "question"` / `{ questions: [...] }` payload).
+ */
+export function isStructuredQuestionPermission(
+  perm: PermissionMetaLike | null | undefined,
+): boolean {
+  if (!perm) return false;
+  if (perm.kind === "question") return true;
+  const lowerName = (perm.name ?? "").trim().toLowerCase();
+  if (
+    lowerName === "ask_user_question" ||
+    lowerName === "askuserquestion" ||
+    lowerName === "request_user_input"
+  ) {
+    return true;
+  }
+  return parseQuestionFormQuestions(perm.input) !== null;
+}
+
 /**
  * Parses Paseo's structured question permission input (kind === "question",
  * e.g. pi ask_user_question / Claude AskUserQuestion).

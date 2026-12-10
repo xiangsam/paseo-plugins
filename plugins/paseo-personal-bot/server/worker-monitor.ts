@@ -1336,6 +1336,7 @@ export class RemoteWorkerMonitor {
           const statusChanged = nextStatus !== entry.lastStatus;
           const permChanged = pendingPermissions !== entry.lastPermissionCount;
           const retryingWake = Boolean(entry.pendingNeedsInputWakeKey);
+          const allPendingAreQuestions = Boolean(record.allPendingAreQuestions);
 
           if (!statusChanged && !permChanged && !retryingWake) continue;
 
@@ -1347,6 +1348,17 @@ export class RemoteWorkerMonitor {
             // User-driven direct sessions already surface Paseo's native approval prompt right in
             // the session tab; stay quiet in Personal Bot to avoid interrupting live back-and-forth.
             if (isExternal) {
+              continue;
+            }
+
+            // Structured `ask_user_question` prompts naturally move the worker from running ->
+            // needs_input (待处理) and render directly as Paseo's native interactive choice box
+            // inside Vesper's chat view — never wake Vesper's LLM to paraphrase a questionnaire!
+            if (allPendingAreQuestions) {
+              if (entry.pendingNeedsInputWakeKey) {
+                entry.pendingNeedsInputWakeKey = null;
+                mutated = true;
+              }
               continue;
             }
 
@@ -1378,7 +1390,11 @@ export class RemoteWorkerMonitor {
             }
           }
 
-          if (isExternal) {
+          if (isExternal || allPendingAreQuestions) {
+            if (allPendingAreQuestions && entry.pendingNeedsInputWakeKey) {
+              entry.pendingNeedsInputWakeKey = null;
+              mutated = true;
+            }
             continue;
           }
 

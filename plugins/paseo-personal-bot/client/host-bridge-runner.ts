@@ -22,6 +22,7 @@ import {
   type WorkspaceIsolationMode,
   type WorktreeAction,
 } from "../shared/contracts";
+import { isStructuredQuestionPermission } from "../shared/question-form";
 import {
   extractProviderId,
   pickWorkerModeId,
@@ -47,10 +48,16 @@ function mapStatus(agent: {
   archivedAt?: string | null;
   requiresAttention?: boolean;
   attentionReason?: string | null;
+  pendingPermissions?: readonly unknown[] | null;
   status: string;
 }): DispatchCardStatus {
   if (agent.archivedAt) return "archived";
-  if (agent.requiresAttention && agent.attentionReason === "permission") return "needs_input";
+  if (
+    (agent.pendingPermissions?.length ?? 0) > 0 ||
+    (agent.requiresAttention && agent.attentionReason === "permission")
+  ) {
+    return "needs_input";
+  }
   if (agent.status === "running" || agent.status === "initializing") return "running";
   if (agent.status === "error") return "failed";
   return "idle";
@@ -497,6 +504,11 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       // Best-effort subagent activity count
     }
 
+    const pendingList = refreshed.agent.pendingPermissions ?? [];
+    const hasQuestionPermission = pendingList.some((p) => isStructuredQuestionPermission(p));
+    const allPendingAreQuestions =
+      pendingList.length > 0 && pendingList.every((p) => isStructuredQuestionPermission(p));
+
     return {
       agentId: refreshed.agent.id,
       workspaceId: refreshed.agent.workspaceId ?? null,
@@ -509,7 +521,9 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       status: refreshed.agent.status,
       requiresAttention: refreshed.agent.requiresAttention,
       attentionReason: refreshed.agent.attentionReason,
-      pendingPermissions: refreshed.agent.pendingPermissions?.length ?? 0,
+      pendingPermissions: pendingList.length,
+      hasQuestionPermission,
+      allPendingAreQuestions,
       backgroundWorkCount: refreshed.agent.backgroundWork?.count ?? 0,
       activeSubagentCount,
       latestSubagentUpdatedAt,
@@ -534,7 +548,13 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
     const handle = api.agents.ref(agentId);
     const snap = await handle.refresh();
     const pending = snap?.agent?.pendingPermissions ?? [];
+    let responded = 0;
+    let skippedQuestions = 0;
     for (const perm of pending) {
+      if (isStructuredQuestionPermission(perm)) {
+        skippedQuestions++;
+        continue;
+      }
       await handle.respondToPermission({
         requestId: perm.id,
         response: allow
@@ -545,8 +565,9 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
               message: message || "Denied by Vesper.",
             },
       });
+      responded++;
     }
-    return { approved: pending.length };
+    return { approved: responded, skippedQuestions };
   }
 
   if (cmd.action === "archive-agent") {

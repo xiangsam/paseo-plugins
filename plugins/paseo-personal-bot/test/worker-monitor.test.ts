@@ -35,6 +35,8 @@ interface MockRemoteWorkerState {
   requiresAttention: boolean;
   attentionReason: string | null;
   pendingPermissions: number;
+  hasQuestionPermission?: boolean;
+  allPendingAreQuestions?: boolean;
   updatedAt: string;
   recentMessages: Array<{ type: string; text: string }>;
 }
@@ -2326,6 +2328,116 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
       assert.match(sentPrompts[0]!.prompt, /b735277/);
       assert.equal(monitor.listTracked().length, 0);
     } finally {
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not wake Vesper or emit DispatchCards when a managed worker pauses on ask_user_question, then reports normally on completion", async () => {
+    const { dir, file } = await makeTempStoragePath("ask-user-question-silent");
+    let nowMs = Date.parse("2026-12-09T11:00:00Z");
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const notices: Array<{ title: string; body: string }> = [];
+    const cards: DispatchCardData[] = [];
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+    const paseo = makeMockPaseo({ sentPrompts });
+    const bridge = new MultiHostBridge();
+    const remoteHostId = "srv_U6vcWvLIk8pd";
+
+    bridge.updateAppHosts([
+      { serverId: remoteHostId, label: "VM-8-247-tencentos", status: "online" },
+    ]);
+
+    const remoteState: MockRemoteWorkerState = {
+      agentId: "q-worker",
+      workspaceId: "wks_q",
+      cwd: "/cfs/hot_graphv3",
+      provider: "claude",
+      model: "opus-4-6",
+      title: "Schema Cleanup",
+      labels: {},
+      archivedAt: null,
+      status: "idle",
+      requiresAttention: true,
+      attentionReason: "permission",
+      pendingPermissions: 1,
+      hasQuestionPermission: true,
+      allPendingAreQuestions: true,
+      updatedAt: "2026-12-09T11:00:05Z",
+      recentMessages: [],
+    };
+
+    const bridgeAc = attachBridgeHandler(bridge, () => remoteState);
+    const waker = new CommanderWaker({ coalesceMs: 0 });
+    const monitor = new RemoteWorkerMonitor(
+      async () => settings,
+      bridge,
+      makeMockNotifications(notices),
+      waker,
+      {
+        storagePath: file,
+        pollIntervalMs: 60_000,
+        now: () => nowMs,
+        appendCard: async (_paseo, _botId, card) => {
+          cards.push(card);
+        },
+      },
+    );
+
+    try {
+      monitor.attachPaseo(paseo);
+      monitor.track({
+        hostId: remoteHostId,
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: "wks_q",
+        workspaceName: "hot_graphv3",
+        agentId: "q-worker",
+        botAgentId: "bot-main",
+        taskTitle: "Schema Cleanup",
+        provider: "claude/opus-4-6",
+      });
+
+      // 1) Worker hits ask_user_question -> moves to needs_input without waking Vesper or emitting cards
+      await monitor.pollNow();
+      assert.equal(sentPrompts.length, 0, "ask_user_question must NOT wake Vesper LLM");
+      assert.equal(cards.length, 0, "ask_user_question must NOT append noisy DispatchCard");
+      assert.equal(notices.length, 0, "ask_user_question must NOT fire duplicate OS notice");
+      assert.equal(monitor.listTracked().length, 1);
+      assert.equal(monitor.listTracked()[0]?.lastStatus, "needs_input");
+
+      // 2) User answers the native choice box -> worker resumes running
+      nowMs += 15_000;
+      remoteState.status = "running";
+      remoteState.requiresAttention = false;
+      remoteState.attentionReason = null;
+      remoteState.pendingPermissions = 0;
+      remoteState.hasQuestionPermission = false;
+      remoteState.allPendingAreQuestions = false;
+      remoteState.updatedAt = "2026-12-09T11:00:20Z";
+      await monitor.pollNow();
+      assert.equal(sentPrompts.length, 0);
+      assert.equal(monitor.listTracked()[0]?.lastStatus, "running");
+
+      // 3) Worker finishes -> Vesper wakes normally to deliver final report
+      nowMs += 30_000;
+      remoteState.status = "idle";
+      remoteState.requiresAttention = true;
+      remoteState.attentionReason = "finished";
+      remoteState.updatedAt = "2026-12-09T11:00:50Z";
+      remoteState.recentMessages.push({
+        type: "assistant_message",
+        text: "Cleaned redundant prompt fields and verified tests.",
+      });
+      await monitor.pollNow();
+      assert.equal(cards.length, 1);
+      assert.equal(cards[0]?.status, "completed");
+      assert.equal(sentPrompts.length, 1);
+      assert.match(sentPrompts[0]!.prompt, /Cleaned redundant prompt fields/);
+      assert.equal(monitor.listTracked().length, 0);
+    } finally {
+      bridgeAc.abort();
       monitor.dispose();
       waker.dispose();
       bridge.dispose();

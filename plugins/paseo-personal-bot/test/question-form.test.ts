@@ -5,6 +5,7 @@ import {
   areQuestionsAnswered,
   buildQuestionFormAnswers,
   buildQuestionSubmitResponse,
+  isStructuredQuestionPermission,
   parseQuestionFormQuestions,
 } from "../shared/question-form";
 import {
@@ -72,6 +73,17 @@ describe("QuestionForm permission protocol & per-workspace Agent Tab listing", (
     assert.equal(resp.behavior, "allow");
     assert.deepEqual(resp.updatedInput.answers, answers);
     assert.equal(resp.updatedInput.questions, rawInput.questions);
+
+    // Structured question classifier detects kind/name/input variants and rejects regular tool permissions
+    assert.equal(isStructuredQuestionPermission({ kind: "question", name: "custom" }), true);
+    assert.equal(isStructuredQuestionPermission({ name: "ask_user_question" }), true);
+    assert.equal(isStructuredQuestionPermission({ name: "AskUserQuestion" }), true);
+    assert.equal(isStructuredQuestionPermission({ name: "request_user_input" }), true);
+    assert.equal(isStructuredQuestionPermission({ name: "tool", input: rawInput }), true);
+    assert.equal(
+      isStructuredQuestionPermission({ kind: "tool", name: "Bash", input: { command: "ls" } }),
+      false,
+    );
   });
 
   it("collectSingleHostState exposes all active Agent Tabs per workspace with stale flags and excludes commander", async () => {

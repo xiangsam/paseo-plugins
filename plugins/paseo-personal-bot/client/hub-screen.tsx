@@ -1126,6 +1126,7 @@ export function PersonalBotHubScreen({
             onOpenWorker={openWorkerPreservingSidebar}
             onOpenWorkspace={openWorkspacePreservingSidebar}
             onOpenFile={(target) => setFilePreviewTarget(target)}
+            onWorkerPermissionResponded={() => void loadHub()}
           />
 
           {canFloatThreadsRight && !threadsCollapsed && botThreads.length > 0 ? (

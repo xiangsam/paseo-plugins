@@ -1,17 +1,30 @@
 import type { PluginScreenProps } from "@getpaseo/plugin/client";
 import { Icon } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useMemo, useState } from "react";
+import { memo, useCallback, useMemo, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, TextInput, View } from "react-native";
 import {
   areQuestionsAnswered,
   buildQuestionSubmitResponse,
   isQuestionAnswered,
+  isStructuredQuestionPermission,
   parseQuestionFormQuestions,
   resolveDismissLabel,
   shouldSubmitEmptyOnDismiss,
   type QuestionFormItem,
 } from "../shared/question-form";
 import type { BotPermissionResponse } from "./use-bot-chat";
+
+function isDarkSurface(hex: string | undefined): boolean {
+  if (!hex || !hex.startsWith("#")) return true;
+  const raw = hex.slice(1);
+  const full = raw.length === 3 ? raw.split("").map((c) => c + c).join("") : raw.slice(0, 6);
+  const n = Number.parseInt(full, 16);
+  if (!Number.isFinite(n)) return true;
+  const r = (n >> 16) & 255;
+  const g = (n >> 8) & 255;
+  const b = n & 255;
+  return (r * 299 + g * 587 + b * 114) / 1000 < 140;
+}
 
 type PluginTheme = PluginScreenProps["theme"];
 
@@ -35,6 +48,7 @@ interface QuestionCardProps {
   questions: readonly QuestionFormItem[];
   theme: PluginTheme;
   t: (key: string) => string;
+  headerSlot?: ReactNode;
   onRespond: (
     requestId: string,
     response: BotPermissionResponse,
@@ -46,6 +60,7 @@ const QuestionPermissionCard = memo(function QuestionPermissionCard({
   questions,
   theme,
   t,
+  headerSlot,
   onRespond,
 }: QuestionCardProps) {
   const [selectedByIndex, setSelectedByIndex] = useState<Record<number, Set<number>>>({});
@@ -146,18 +161,46 @@ const QuestionPermissionCard = memo(function QuestionPermissionCard({
 
   const currentSelected = selectedByIndex[safeIndex] ?? new Set<number>();
   const currentOther = otherTextByIndex[safeIndex] ?? "";
+  const dark = isDarkSurface(theme.colors.surface0);
 
   return (
     <View
-      style={{
-        borderRadius: 12,
-        borderWidth: 1,
-        borderColor: theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        padding: 14,
-        gap: 11,
-      }}
+      style={[
+        {
+          borderRadius: 14,
+          borderWidth: 1,
+          borderColor: dark ? "rgba(255, 255, 255, 0.11)" : "rgba(15, 23, 42, 0.10)",
+          backgroundColor:
+            Platform.OS === "web"
+              ? dark
+                ? "rgba(26, 29, 41, 0.72)"
+                : "rgba(255, 255, 255, 0.86)"
+              : theme.colors.surface1,
+          padding: 14,
+          gap: 11,
+        },
+        Platform.OS === "web"
+          ? ({
+              backdropFilter: "blur(22px) saturate(160%)",
+              WebkitBackdropFilter: "blur(22px) saturate(160%)",
+              boxShadow: dark
+                ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.10), 0 10px 28px -12px rgba(0, 0, 0, 0.45)"
+                : "inset 0 0.5px 0 rgba(255, 255, 255, 0.90), 0 8px 22px -10px rgba(15, 23, 42, 0.10)",
+            } as Record<string, unknown>)
+          : null,
+      ]}
     >
+      {headerSlot ? (
+        <View
+          style={{
+            paddingBottom: 9,
+            borderBottomWidth: 1,
+            borderBottomColor: dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.07)",
+          }}
+        >
+          {headerSlot}
+        </View>
+      ) : null}
       {/* Multi-question step selector pills */}
       {questions.length > 1 ? (
         <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
@@ -467,11 +510,13 @@ export const PermissionRequestCard = memo(function PermissionRequestCard({
   perm,
   theme,
   t,
+  headerSlot,
   onRespond,
 }: {
   perm: PendingPermissionLike;
   theme: PluginTheme;
   t: (key: string) => string;
+  headerSlot?: ReactNode;
   onRespond: (
     requestId: string,
     response: BotPermissionResponse,
@@ -481,8 +526,8 @@ export const PermissionRequestCard = memo(function PermissionRequestCard({
   const [errorText, setErrorText] = useState<string | null>(null);
 
   const parsedQuestions = useMemo(
-    () => (perm.kind === "question" ? parseQuestionFormQuestions(perm.input) : null),
-    [perm.input, perm.kind],
+    () => (isStructuredQuestionPermission(perm) ? parseQuestionFormQuestions(perm.input) : null),
+    [perm],
   );
 
   if (parsedQuestions) {
@@ -492,6 +537,7 @@ export const PermissionRequestCard = memo(function PermissionRequestCard({
         questions={parsedQuestions}
         theme={theme}
         t={t}
+        headerSlot={headerSlot}
         onRespond={onRespond}
       />
     );
@@ -511,17 +557,46 @@ export const PermissionRequestCard = memo(function PermissionRequestCard({
     }
   };
 
+  const dark = isDarkSurface(theme.colors.surface0);
+
   return (
     <View
-      style={{
-        borderRadius: 12,
-        borderWidth: 1,
-        borderColor: theme.colors.statusWarning,
-        backgroundColor: theme.colors.surface1,
-        padding: 12,
-        gap: 9,
-      }}
+      style={[
+        {
+          borderRadius: 14,
+          borderWidth: 1,
+          borderColor: theme.colors.statusWarning,
+          backgroundColor:
+            Platform.OS === "web"
+              ? dark
+                ? "rgba(26, 29, 41, 0.72)"
+                : "rgba(255, 255, 255, 0.86)"
+              : theme.colors.surface1,
+          padding: 12,
+          gap: 9,
+        },
+        Platform.OS === "web"
+          ? ({
+              backdropFilter: "blur(22px) saturate(160%)",
+              WebkitBackdropFilter: "blur(22px) saturate(160%)",
+              boxShadow: dark
+                ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.10), 0 10px 28px -12px rgba(0, 0, 0, 0.45)"
+                : "inset 0 0.5px 0 rgba(255, 255, 255, 0.90), 0 8px 22px -10px rgba(15, 23, 42, 0.10)",
+            } as Record<string, unknown>)
+          : null,
+      ]}
     >
+      {headerSlot ? (
+        <View
+          style={{
+            paddingBottom: 8,
+            borderBottomWidth: 1,
+            borderBottomColor: dark ? "rgba(255, 255, 255, 0.08)" : "rgba(15, 23, 42, 0.07)",
+          }}
+        >
+          {headerSlot}
+        </View>
+      ) : null}
       <Text style={{ color: theme.colors.foreground, fontSize: 13, fontWeight: "600" }}>
         {t("permissionRequired")}: {perm.title || perm.name}
       </Text>
