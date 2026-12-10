@@ -14,6 +14,7 @@ import {
   inspectWorkerAcrossHosts,
   listCommanderAgents,
   messageWorkerAcrossHosts,
+  readCommanderThreadMessages,
   resolveCommanderThreadForProject,
   resolveProjectNameForWorker,
 } from "./bot-manager";
@@ -89,6 +90,9 @@ export function buildPersonalBotSystemPrompt(
     "   - When a thread has one or more prior assistant messages waiting on the user's call (Option A/B, approval questions, or pending decisions) and the user replies in one message addressing one, several, or all of them, ALWAYS call `personal_bot_mark_decisions_read` in the same turn (and clear resolved items from `PROJECTS.md` -> `## Needs Your Call`):",
     "     * If the user's reply resolved ALL open decisions in this thread -> call `personal_bot_mark_decisions_read({ resolveAllPrior: true })`.",
     "     * If multiple open decisions exist in this thread and the user's reply only handled a SUBSET -> call `personal_bot_mark_decisions_read({ keywords: [...] })` with 1–2 short verbatim distinctive phrases/identifiers copied from EACH handled decision bubble (so ONLY those handled bubbles become read, while unanswered ones stay unread).",
+    "9. Cross-Thread Context Lookup (`personal_bot_threads_list` + `personal_bot_thread_read`):",
+    "   - Each `#project` / topic thread keeps its own isolated chat history to avoid context bloat, BUT you CAN read any sibling thread on demand.",
+    "   - Whenever the user refers to information, conclusions, errors, or replies from ANOTHER topic/project thread (or asks Inbox to coordinate two projects using what another thread just reported), NEVER claim you cannot see other threads — immediately call `personal_bot_thread_read({ thread: '<project or topic>' })` (and `personal_bot_threads_list` if unsure of the exact thread name) to pull the exact recent messages before acting.",
   ];
   const senseGuard = settings.senseGuard ?? "balanced";
   if (senseGuard !== "off") {
@@ -814,6 +818,46 @@ export function createPersonalBotTools(
     },
   });
 
+  const threadReadTool = defineAgentTool({
+    name: "personal_bot_thread_read",
+    title: "Read recent messages from another Vesper topic/project thread",
+    description:
+      "Reads recent user & Vesper messages from any sibling Vesper thread (by project name such as 'anime_director', topic title, 'inbox', or agentId) so you can coordinate across isolated project threads without losing details another thread already reported to the user.",
+    input: z.object({
+      thread: z
+        .string()
+        .min(1)
+        .describe(
+          "Target thread project name (e.g. 'hot_graphv3', '#anime_director'), topic title, 'inbox', or thread agentId.",
+        ),
+      messageLimit: z
+        .number()
+        .int()
+        .min(2)
+        .max(30)
+        .optional()
+        .describe("Number of recent user/assistant messages to fetch (default 10, max 30)."),
+      maxChars: z
+        .number()
+        .int()
+        .min(400)
+        .max(24_000)
+        .optional()
+        .describe("Max characters per message (default 6000, max 24000)."),
+    }),
+    async execute({ thread, messageLimit, maxChars }, { paseo }) {
+      const res = await readCommanderThreadMessages(paseo, {
+        threadQuery: thread,
+        messageLimit,
+        maxChars,
+      });
+      return {
+        ...(res.ok ? {} : { isError: true }),
+        text: JSON.stringify(res, null, 2),
+      };
+    },
+  });
+
   const threadRouteTool = defineAgentTool({
     name: "personal_bot_thread_route",
     title: "Create or route a note into a project/topic thread",
@@ -938,6 +982,7 @@ export function createPersonalBotTools(
     archiveAgentTool,
     archiveWorkspaceTool,
     threadsListTool,
+    threadReadTool,
     threadRouteTool,
     markDecisionsReadTool,
     projectsReadTool,

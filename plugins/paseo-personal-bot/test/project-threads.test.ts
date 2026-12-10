@@ -19,8 +19,10 @@ import {
   ensureProjectThread,
   getCommanderThreadMeta,
   listCommanderAgents,
+  readCommanderThreadMessages,
   resolveCommanderThreadForProject,
 } from "../server/bot-manager";
+import { buildPersonalBotSystemPrompt } from "../server/bot-tools";
 import { mergeThreadFeedBlocks } from "../shared/activity-summary";
 import { CommanderWaker } from "../server/commander-wake";
 import { MultiHostBridge } from "../server/host-bridge";
@@ -548,5 +550,98 @@ describe("Project Threads & Auto-Routing", () => {
       bridge.dispose();
       await fs.rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("reads recent messages from sibling project/inbox threads on demand for cross-project coordination", async () => {
+    const now = "2026-12-10T10:00:00Z";
+    const mockAgents: FakeAgent[] = [
+      {
+        id: "bot-inbox",
+        workspaceId: "wks_bot_bg",
+        title: "Vesper",
+        provider: "pi",
+        status: "idle",
+        updatedAt: now,
+        archivedAt: null,
+        background: true,
+        labels: {
+          [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
+          [BOT_THREAD_KIND_LABEL]: "general",
+        },
+      },
+      {
+        id: "bot-anime",
+        workspaceId: "wks_bot_bg",
+        title: "anime_director",
+        provider: "pi",
+        status: "idle",
+        updatedAt: now,
+        archivedAt: null,
+        background: true,
+        labels: {
+          [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
+          [BOT_THREAD_KIND_LABEL]: "project",
+          [BOT_THREAD_PROJECT_LABEL]: "anime_director",
+        },
+      },
+    ];
+
+    const timelines: Record<string, Array<{ seqStart: number; item: Record<string, unknown> }>> = {
+      "bot-anime": [
+        { seqStart: 1, item: { type: "user_message", text: "检查 09.1 迁移状态" } },
+        { seqStart: 2, item: { type: "tool_call", name: "personal_bot_inspect_worker" } },
+        {
+          seqStart: 3,
+          item: {
+            type: "assistant_message",
+            text: "25/32 部已无损迁至 runtime/2026.12.10.1，剩余 6 部排空中。",
+          },
+        },
+      ],
+    };
+
+    const fakePaseo = {
+      agents: {
+        list: async () => ({ entries: mockAgents.map((agent) => ({ agent })) }),
+        ref: (agentId: string) => ({
+          timeline: {
+            refetch: async () => ({
+              entries: timelines[agentId] ?? [],
+            }),
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const byProject = await readCommanderThreadMessages(fakePaseo, {
+      threadQuery: "#anime_director",
+    });
+    assert.equal(byProject.ok, true);
+    if (byProject.ok) {
+      assert.equal(byProject.thread.agentId, "bot-anime");
+      assert.equal(byProject.messages.length, 2);
+      assert.equal(byProject.messages[0]!.role, "user");
+      assert.equal(byProject.messages[1]!.role, "assistant");
+      assert.match(byProject.messages[1]!.text, /runtime\/2026\.12\.10\.1/);
+    }
+
+    const byInboxAlias = await readCommanderThreadMessages(fakePaseo, {
+      threadQuery: "收件箱",
+    });
+    assert.equal(byInboxAlias.ok, true);
+    if (byInboxAlias.ok) {
+      assert.equal(byInboxAlias.thread.agentId, "bot-inbox");
+    }
+
+    const missing = await readCommanderThreadMessages(fakePaseo, {
+      threadQuery: "nonexistent_proj",
+    });
+    assert.equal(missing.ok, false);
+    if (!missing.ok) {
+      assert.equal(missing.availableThreads.length, 2);
+    }
+
+    const prompt = buildPersonalBotSystemPrompt(DEFAULT_PERSONAL_BOT_SETTINGS);
+    assert.match(prompt, /personal_bot_thread_read/);
   });
 });

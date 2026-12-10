@@ -215,6 +215,152 @@ export async function findCommanderAgent(paseo: PaseoApi): Promise<PaseoAgent | 
 }
 
 /**
+ * Reads recent user/assistant conversation messages from another Vesper thread
+ * (matched by agentId, project name/key, title, or "inbox"/"general") so Inbox
+ * or any project thread can pull exact context across isolated topic threads
+ * on demand during cross-project coordination.
+ */
+export async function readCommanderThreadMessages(
+  paseo: PaseoApi,
+  input: {
+    threadQuery: string;
+    messageLimit?: number;
+    maxChars?: number;
+  },
+): Promise<
+  | {
+      ok: true;
+      thread: {
+        agentId: string;
+        title: string;
+        threadKind: BotThreadKind;
+        projectKey: string | null;
+        projectName: string | null;
+        status: string;
+        updatedAt: string;
+      };
+      messages: Array<{
+        role: "user" | "assistant";
+        text: string;
+        totalChars: number;
+        truncated: boolean;
+      }>;
+    }
+  | {
+      ok: false;
+      error: string;
+      availableThreads: Array<{
+        agentId: string;
+        title: string;
+        threadKind: BotThreadKind;
+        projectName: string | null;
+      }>;
+    }
+> {
+  const commanders = await listCommanderAgents(paseo);
+  const rawQuery = input.threadQuery.trim();
+  const stripped = rawQuery.replace(/^[#@＠\s]+/, "").trim();
+  const lower = stripped.toLowerCase();
+  const normKey = normalizeProjectThreadKey(stripped);
+
+  const isGeneralAlias =
+    lower === "inbox" ||
+    lower === "general" ||
+    lower === "收件箱" ||
+    lower === "总控";
+
+  let matched: PaseoAgent | undefined;
+  if (rawQuery) {
+    matched =
+      commanders.find((a) => a.id === rawQuery || a.id === stripped) ??
+      (isGeneralAlias
+        ? commanders.find((a) => getCommanderThreadMeta(a).threadKind === "general")
+        : undefined) ??
+      (normKey
+        ? commanders.find((a) => getCommanderThreadMeta(a).projectKey === normKey)
+        : undefined) ??
+      commanders.find((a) => {
+        const meta = getCommanderThreadMeta(a);
+        return (
+          (meta.projectName ?? "").trim().toLowerCase() === lower ||
+          (a.title ?? "").trim().toLowerCase() === lower
+        );
+      }) ??
+      commanders.find((a) => {
+        const meta = getCommanderThreadMeta(a);
+        const pName = (meta.projectName ?? "").trim().toLowerCase();
+        const title = (a.title ?? "").trim().toLowerCase();
+        return (pName && pName.includes(lower)) || (title && title.includes(lower));
+      });
+  }
+
+  if (!matched) {
+    return {
+      ok: false,
+      error: `Thread "${input.threadQuery}" not found.`,
+      availableThreads: commanders.map((a) => {
+        const meta = getCommanderThreadMeta(a);
+        return {
+          agentId: a.id,
+          title: a.title || meta.projectName || "Thread",
+          threadKind: meta.threadKind,
+          projectName: meta.projectName,
+        };
+      }),
+    };
+  }
+
+  const msgLimit =
+    typeof input.messageLimit === "number" && Number.isFinite(input.messageLimit)
+      ? Math.max(2, Math.min(30, Math.floor(input.messageLimit)))
+      : 10;
+  const perMsgMax =
+    typeof input.maxChars === "number" && Number.isFinite(input.maxChars)
+      ? Math.max(400, Math.min(24_000, Math.floor(input.maxChars)))
+      : 6_000;
+
+  const fetchLimit = Math.min(90, msgLimit * 4);
+  const tail = await paseo.agents
+    .ref(matched.id)
+    .timeline.refetch({ direction: "tail", limit: fetchLimit })
+    .catch(() => null);
+
+  const rawEntries = (tail?.entries ?? []) as Array<{
+    item: { type: string; text?: unknown };
+  }>;
+  const chatEntries = rawEntries
+    .filter(
+      (e) =>
+        (e.item.type === "assistant_message" || e.item.type === "user_message") &&
+        typeof e.item.text === "string" &&
+        e.item.text.trim().length > 0,
+    )
+    .slice(-msgLimit);
+
+  const formatted = formatInspectMessages(chatEntries, { maxChars: perMsgMax }).map((m) => ({
+    role: (m.type === "assistant_message" ? "assistant" : "user") as "user" | "assistant",
+    text: m.text,
+    totalChars: m.totalChars,
+    truncated: m.truncated,
+  }));
+
+  const meta = getCommanderThreadMeta(matched);
+  return {
+    ok: true,
+    thread: {
+      agentId: matched.id,
+      title: matched.title || meta.projectName || "Thread",
+      threadKind: meta.threadKind,
+      projectKey: meta.projectKey,
+      projectName: meta.projectName,
+      status: matched.status,
+      updatedAt: matched.updatedAt,
+    },
+    messages: formatted,
+  };
+}
+
+/**
  * Creates or reuses a hidden background workspace (modeled after oliexe/paseo-bots)
  * so Personal Bot never clutters the user's sidebar workspace list.
  */
