@@ -190,6 +190,8 @@ export interface QueuedFollowUp {
   id: string;
   text: string;
   createdAt: number;
+  targetAgentId?: string | null;
+  targetThreadTitle?: string | null;
 }
 
 export interface AnsweredReceipt {
@@ -504,12 +506,29 @@ export const QueuedMessagesStrip = memo(function QueuedMessagesStrip({
             backgroundColor: theme.colors.surface0,
           }}
         >
-          <Text
-            numberOfLines={2}
-            style={{ flex: 1, color: theme.colors.foreground, fontSize: 12.5, lineHeight: 17 }}
-          >
-            {item.text}
-          </Text>
+          <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {item.targetThreadTitle ? (
+              <View
+                style={{
+                  paddingHorizontal: 5.5,
+                  paddingVertical: 1.5,
+                  borderRadius: 5,
+                  backgroundColor: theme.colors.surface2,
+                  flexShrink: 0,
+                }}
+              >
+                <Text style={{ color: theme.colors.accent, fontSize: 10.5, fontWeight: "500" }}>
+                  # {item.targetThreadTitle}
+                </Text>
+              </View>
+            ) : null}
+            <Text
+              numberOfLines={2}
+              style={{ flex: 1, minWidth: 0, color: theme.colors.foreground, fontSize: 12.5, lineHeight: 17 }}
+            >
+              {item.text}
+            </Text>
+          </View>
           <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
             <Pressable
               onPress={() => onSteer(item.id)}

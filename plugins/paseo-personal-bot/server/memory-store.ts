@@ -39,7 +39,51 @@ export interface MemorySnapshot {
   filePath: string;
   charCount: number;
   undoCount: number;
+  revision?: string;
   redactedSecrets?: number;
+}
+
+export class MemoryConflictError extends Error {
+  readonly latest: MemorySnapshot;
+  constructor(message: string, latest: MemorySnapshot) {
+    super(message);
+    this.name = "MemoryConflictError";
+    this.latest = latest;
+  }
+}
+
+const docWriteLocks = new Map<string, Promise<unknown>>();
+
+function computeDocRevision(content: string): string {
+  return crypto.createHash("sha256").update(content, "utf8").digest("hex").slice(0, 12);
+}
+
+/**
+ * Serializes mutations to the same (baseDir, doc) so concurrent project threads
+ * never interleave snapshot/append/write operations or corrupt undo history.
+ */
+async function withDocWriteLock<T>(
+  doc: MemoryDocKind,
+  baseDir: string | undefined,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const key = `${baseDir ?? DEFAULT_BOT_HOME_DIR}::${doc}`;
+  const prev = docWriteLocks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = prev.then(() => gate);
+  docWriteLocks.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (docWriteLocks.get(key) === tail) {
+      docWriteLocks.delete(key);
+    }
+  }
 }
 
 interface SecretPattern {
@@ -176,6 +220,7 @@ export async function readDoc(
       filePath,
       charCount: content.length,
       undoCount: historyFiles.length,
+      revision: computeDocRevision(content),
     };
   } catch {
     await atomicWrite(filePath, defaultTemplate);
@@ -185,28 +230,40 @@ export async function readDoc(
       filePath,
       charCount: defaultTemplate.length,
       undoCount: historyFiles.length,
+      revision: computeDocRevision(defaultTemplate),
     };
   }
 }
 
-export async function writeDoc(
+async function writeDocUnlocked(
   doc: MemoryDocKind,
   rawContent: string,
-  options?: { baseDir?: string; skipSnapshot?: boolean },
+  options?: { baseDir?: string; skipSnapshot?: boolean; expectedRevision?: string },
 ): Promise<MemorySnapshot> {
   const { filePath, historyDir } = resolvePaths(doc, options?.baseDir);
   const { content: sanitized, redactedCount } = redactMemorySecrets(rawContent);
   const content = normalizeMemoryContent(sanitized);
 
-  if (!options?.skipSnapshot) {
-    try {
-      const prev = await fs.readFile(filePath, "utf8");
-      if (prev !== content) {
-        await saveHistorySnapshot(historyDir, prev);
-      }
-    } catch {
-      // No previous file yet
+  let prevContent: string | null = null;
+  try {
+    prevContent = await fs.readFile(filePath, "utf8");
+  } catch {
+    prevContent = null;
+  }
+
+  if (options?.expectedRevision && prevContent !== null) {
+    const currentRevision = computeDocRevision(prevContent);
+    if (currentRevision !== options.expectedRevision) {
+      const latest = await readDoc(doc, options.baseDir);
+      throw new MemoryConflictError(
+        `Concurrent modification detected on ${doc === "projects" ? "PROJECTS.md" : "MEMORY.md"} (expected revision ${options.expectedRevision}, current ${currentRevision}). Re-read and merge before retrying.`,
+        latest,
+      );
     }
+  }
+
+  if (!options?.skipSnapshot && prevContent !== null && prevContent !== content) {
+    await saveHistorySnapshot(historyDir, prevContent);
   }
 
   await atomicWrite(filePath, content);
@@ -217,8 +274,17 @@ export async function writeDoc(
     filePath,
     charCount: content.length,
     undoCount: historyFiles.length,
+    revision: computeDocRevision(content),
     ...(redactedCount > 0 ? { redactedSecrets: redactedCount } : {}),
   };
+}
+
+export async function writeDoc(
+  doc: MemoryDocKind,
+  rawContent: string,
+  options?: { baseDir?: string; skipSnapshot?: boolean; expectedRevision?: string },
+): Promise<MemorySnapshot> {
+  return withDocWriteLock(doc, options?.baseDir, () => writeDocUnlocked(doc, rawContent, options));
 }
 
 export async function undoDoc(
@@ -229,31 +295,34 @@ export async function undoDoc(
   snapshot?: MemorySnapshot;
   error?: string;
 }> {
-  const { filePath, historyDir } = resolvePaths(doc, baseDir);
-  const files = await listHistoryFiles(historyDir);
-  if (files.length === 0) {
-    const label = doc === "projects" ? "PROJECTS.md" : "MEMORY.md";
-    return { ok: false, error: `No previous ${label} snapshot available to undo.` };
-  }
+  return withDocWriteLock(doc, baseDir, async () => {
+    const { filePath, historyDir } = resolvePaths(doc, baseDir);
+    const files = await listHistoryFiles(historyDir);
+    if (files.length === 0) {
+      const label = doc === "projects" ? "PROJECTS.md" : "MEMORY.md";
+      return { ok: false, error: `No previous ${label} snapshot available to undo.` };
+    }
 
-  const latest = files[files.length - 1]!;
-  const latestPath = path.join(historyDir, latest);
-  const previousContent = await fs.readFile(latestPath, "utf8");
-  const normalized = normalizeMemoryContent(previousContent);
-  await atomicWrite(filePath, normalized);
-  await fs.unlink(latestPath).catch(() => undefined);
+    const latest = files[files.length - 1]!;
+    const latestPath = path.join(historyDir, latest);
+    const previousContent = await fs.readFile(latestPath, "utf8");
+    const normalized = normalizeMemoryContent(previousContent);
+    await atomicWrite(filePath, normalized);
+    await fs.unlink(latestPath).catch(() => undefined);
 
-  const remaining = await listHistoryFiles(historyDir);
-  return {
-    ok: true,
-    snapshot: {
-      content: normalized,
-      updatedAt: new Date().toISOString(),
-      filePath,
-      charCount: normalized.length,
-      undoCount: remaining.length,
-    },
-  };
+    const remaining = await listHistoryFiles(historyDir);
+    return {
+      ok: true,
+      snapshot: {
+        content: normalized,
+        updatedAt: new Date().toISOString(),
+        filePath,
+        charCount: normalized.length,
+        undoCount: remaining.length,
+        revision: computeDocRevision(normalized),
+      },
+    };
+  });
 }
 
 export async function appendDoc(
@@ -262,36 +331,38 @@ export async function appendDoc(
   section?: string,
   baseDir?: string,
 ): Promise<MemorySnapshot> {
-  const current = await readDoc(doc, baseDir);
-  const trimmedEntry = entry.trim();
-  if (!trimmedEntry) return current;
+  return withDocWriteLock(doc, baseDir, async () => {
+    const current = await readDoc(doc, baseDir);
+    const trimmedEntry = entry.trim();
+    if (!trimmedEntry) return current;
 
-  const dateTag = new Date().toISOString().slice(0, 10);
-  const bullet = trimmedEntry.startsWith("-")
-    ? trimmedEntry
-    : `- [${dateTag}] ${trimmedEntry}`;
+    const dateTag = new Date().toISOString().slice(0, 10);
+    const bullet = trimmedEntry.startsWith("-")
+      ? trimmedEntry
+      : `- [${dateTag}] ${trimmedEntry}`;
 
-  const fallbackHeading = doc === "projects" ? "## Active Projects" : "## Notes";
-  const heading = section?.trim() ? `## ${section.trim().replace(/^#+\s*/, "")}` : fallbackHeading;
-  const lines = current.content.replace(/\r\n/g, "\n").split("\n");
-  const headingIdx = lines.findIndex(
-    (l) => l.trim().toLowerCase() === heading.toLowerCase(),
-  );
+    const fallbackHeading = doc === "projects" ? "## Active Projects" : "## Notes";
+    const heading = section?.trim() ? `## ${section.trim().replace(/^#+\s*/, "")}` : fallbackHeading;
+    const lines = current.content.replace(/\r\n/g, "\n").split("\n");
+    const headingIdx = lines.findIndex(
+      (l) => l.trim().toLowerCase() === heading.toLowerCase(),
+    );
 
-  if (headingIdx >= 0) {
-    let insertAt = headingIdx + 1;
-    while (insertAt < lines.length && !lines[insertAt]!.startsWith("## ")) {
-      insertAt++;
+    if (headingIdx >= 0) {
+      let insertAt = headingIdx + 1;
+      while (insertAt < lines.length && !lines[insertAt]!.startsWith("## ")) {
+        insertAt++;
+      }
+      while (insertAt > headingIdx + 1 && lines[insertAt - 1]!.trim() === "") {
+        insertAt--;
+      }
+      lines.splice(insertAt, 0, bullet);
+      return writeDocUnlocked(doc, lines.join("\n"), { baseDir });
     }
-    while (insertAt > headingIdx + 1 && lines[insertAt - 1]!.trim() === "") {
-      insertAt--;
-    }
-    lines.splice(insertAt, 0, bullet);
-    return writeDoc(doc, lines.join("\n"), { baseDir });
-  }
 
-  const base = current.content.trimEnd();
-  return writeDoc(doc, `${base}\n\n${heading}\n${bullet}\n`, { baseDir });
+    const base = current.content.trimEnd();
+    return writeDocUnlocked(doc, `${base}\n\n${heading}\n${bullet}\n`, { baseDir });
+  });
 }
 
 export function readMemory(baseDir?: string): Promise<MemorySnapshot> {
@@ -300,7 +371,7 @@ export function readMemory(baseDir?: string): Promise<MemorySnapshot> {
 
 export function writeMemory(
   rawContent: string,
-  options?: { baseDir?: string; skipSnapshot?: boolean },
+  options?: { baseDir?: string; skipSnapshot?: boolean; expectedRevision?: string },
 ): Promise<MemorySnapshot> {
   return writeDoc("memory", rawContent, options);
 }
@@ -323,7 +394,7 @@ export function readProjects(baseDir?: string): Promise<MemorySnapshot> {
 
 export function writeProjects(
   rawContent: string,
-  options?: { baseDir?: string; skipSnapshot?: boolean },
+  options?: { baseDir?: string; skipSnapshot?: boolean; expectedRevision?: string },
 ): Promise<MemorySnapshot> {
   return writeDoc("projects", rawContent, options);
 }

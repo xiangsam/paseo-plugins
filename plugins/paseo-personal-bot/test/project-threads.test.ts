@@ -184,6 +184,27 @@ describe("Project Threads & Auto-Routing", () => {
       agents.filter((ag) => ag.labels[BOT_THREAD_PROJECT_LABEL] === "concurrent_demo_proj").length,
       1,
     );
+
+    // Manually-created custom thread with same normalized title must be reused instead of duplicating
+    agents.push({
+      id: "legacy-custom-newproj",
+      workspaceId: "wks_bot_bg",
+      title: "video_indexer",
+      provider: "pi",
+      model: "opus-5.5",
+      status: "idle",
+      updatedAt: "2026-12-10T01:00:00Z",
+      archivedAt: null,
+      background: true,
+      labels: {
+        [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
+        [BOT_THREAD_KIND_LABEL]: "custom",
+      },
+    });
+    const reused = await ensureProjectThread(paseo, settings, "video_indexer");
+    assert.ok(reused);
+    assert.equal(reused.agentId, "legacy-custom-newproj");
+    assert.equal(reused.created, false);
   });
 
   it("auto-creates and reuses per-project threads without archiving General or sibling threads", async () => {

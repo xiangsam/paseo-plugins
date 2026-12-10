@@ -475,9 +475,21 @@ export async function ensureProjectThread(
 
   const run = (async () => {
     const commanders = await listCommanderAgents(paseo);
-    const existing = commanders.find(
-      (a) => getCommanderThreadMeta(a).projectKey === projectKey && Boolean(a.workspaceId),
-    );
+    const existing = commanders.find((a) => {
+      if (!a.workspaceId) return false;
+      const meta = getCommanderThreadMeta(a);
+      if (meta.projectKey === projectKey) return true;
+      // Defensive match: if the user manually created a non-general thread with the
+      // exact same normalized title before the repo/workspace existed, reuse it instead
+      // of spawning a duplicate thread!
+      if (
+        meta.threadKind !== "general" &&
+        normalizeProjectThreadKey(a.title) === projectKey
+      ) {
+        return true;
+      }
+      return false;
+    });
     if (existing && existing.workspaceId) {
       return {
         workspaceId: existing.workspaceId,

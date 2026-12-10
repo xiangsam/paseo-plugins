@@ -313,18 +313,23 @@ export const ThreadsCardContent = memo(function ThreadsCardContent({
   const handleSubmitCreate = async () => {
     const name = draftName.trim();
     if (!name || busy) return;
+    const normalizedInputKey = normalizeProjectThreadKey(name);
     const matchedProj =
       projects.find(
-        (p) => normalizeProjectThreadKey(p.displayName) === normalizeProjectThreadKey(name),
+        (p) => normalizeProjectThreadKey(p.displayName) === normalizedInputKey,
       )?.displayName ??
       workspaces.find(
-        (ws) => normalizeProjectThreadKey(ws.projectName) === normalizeProjectThreadKey(name),
+        (ws) => normalizeProjectThreadKey(ws.projectName) === normalizedInputKey,
       )?.projectName;
+    // Treat any valid non-generic thread name as a first-class project thread immediately
+    // (even before a workspace/repo exists on disk), so later worker dispatches for this
+    // new project route cleanly into this exact thread without creating a duplicate!
+    const effectiveProjectName = matchedProj || (normalizedInputKey ? name : undefined);
     setDraftName("");
     setCreating(false);
     await onCreateThread({
-      title: matchedProj || name,
-      ...(matchedProj ? { projectName: matchedProj } : {}),
+      title: effectiveProjectName || name,
+      ...(effectiveProjectName ? { projectName: effectiveProjectName } : {}),
     });
   };
 

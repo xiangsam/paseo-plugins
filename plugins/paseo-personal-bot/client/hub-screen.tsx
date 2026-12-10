@@ -468,7 +468,23 @@ export function PersonalBotHubScreen({
     });
   }, [activeThread, data?.dispatchedWorkers]);
 
-  // Refresh hub state whenever the commander transitions running -> idle (e.g. after dispatching
+  // Detect whether the currently focused project thread has no linked workspace/project on
+  // any host yet (brand-new project onboarding state).
+  const isNewUnlinkedProject = useMemo(() => {
+    if (!activeThread || activeThread.threadKind !== "project" || !activeThread.projectKey) {
+      return false;
+    }
+    const key = activeThread.projectKey;
+    const hasWorkspace = (data?.workspaces ?? []).some(
+      (ws) => normalizeProjectThreadKey(ws.projectName) === key,
+    );
+    if (hasWorkspace) return false;
+    const hasProject = (data?.projects ?? []).some(
+      (p) => normalizeProjectThreadKey(p.displayName) === key,
+    );
+    if (hasProject) return false;
+    return scopedDispatchedWorkers.length === 0;
+  }, [activeThread, data?.projects, data?.workspaces, scopedDispatchedWorkers.length]);
   // or messaging a worker, or after an auto-report finishes) so LiveWorkerStrip stays current.
   const prevChatStatusRef = useRef<string | null>(null);
   useEffect(() => {
@@ -1036,6 +1052,8 @@ export function PersonalBotHubScreen({
             botHostId={host.id}
             activeBotAgentId={activeBotAgentId}
             activeThread={activeThread}
+            availableThreads={botThreads}
+            isNewUnlinkedProject={isNewUnlinkedProject}
             unifiedSiblingFeeds={isUnifiedInbox ? unifiedFeeds.feeds : undefined}
             configuredProvider={
               settingsState.status === "ready" ? settingsState.values.provider : ""

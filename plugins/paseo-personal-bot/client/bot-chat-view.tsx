@@ -30,6 +30,7 @@ import {
 } from "../shared/activity-summary";
 import {
   formatReplyQuotePreview,
+  isDecisionRequestMessage,
   type ParsedFileUrlTarget,
   parseQuotedUserMessage,
   parseSystemWakeBanner,
@@ -88,6 +89,62 @@ export interface ReplyQuoteTarget {
   preview: string;
   targetAgentId?: string;
   targetThreadTitle?: string;
+  decisionBlockKey?: string;
+}
+
+const DECISION_READ_STORAGE_KEY = "paseo-personal-bot:decision-read";
+const decisionReadMemoryCache = new Map<string, number>();
+
+function loadPersistedDecisionRead(): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [k, v] of decisionReadMemoryCache.entries()) out[k] = v;
+  if (Platform.OS === "web") {
+    try {
+      const storage = (globalThis as { localStorage?: Storage }).localStorage;
+      const raw = storage?.getItem(DECISION_READ_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        if (parsed && typeof parsed === "object") {
+          for (const [k, v] of Object.entries(parsed)) {
+            if (typeof v === "number" && Number.isFinite(v)) {
+              out[k] = v;
+              decisionReadMemoryCache.set(k, v);
+            }
+          }
+        }
+      }
+    } catch {
+      // Ignore storage failures
+    }
+  }
+  return out;
+}
+
+function savePersistedDecisionRead(map: Record<string, number>): void {
+  // Keep storage bounded to latest 200 decision marks
+  const entries = Object.entries(map)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 200);
+  const trimmed: Record<string, number> = {};
+  decisionReadMemoryCache.clear();
+  for (const [k, v] of entries) {
+    trimmed[k] = v;
+    decisionReadMemoryCache.set(k, v);
+  }
+  if (Platform.OS === "web") {
+    try {
+      const storage = (globalThis as { localStorage?: Storage }).localStorage;
+      storage?.setItem(DECISION_READ_STORAGE_KEY, JSON.stringify(trimmed));
+    } catch {
+      // Ignore storage failures
+    }
+  }
+}
+
+export interface InboxTargetOption {
+  agentId: string | null;
+  label: string;
+  isGeneral: boolean;
 }
 
 const receiptsMemoryCache = new Map<string, AnsweredReceipt[]>();
@@ -143,6 +200,8 @@ interface BotChatViewProps {
   botHostId: string;
   activeBotAgentId: string | null;
   activeThread?: BotChatThread | null;
+  availableThreads?: readonly BotChatThread[];
+  isNewUnlinkedProject?: boolean;
   unifiedSiblingFeeds?: readonly UnifiedThreadFeedItem[];
   configuredProvider: string;
   configuredThinkingOptionId: string;
@@ -1107,6 +1166,10 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   typography,
   t,
   compact = false,
+  bubbleMode = false,
+  isDecision = false,
+  decisionRead = false,
+  onToggleDecisionRead,
   entityIndex,
   onOpenAgent,
   onOpenWorkspace,
@@ -1118,6 +1181,10 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   typography: PaseoTypography;
   t: TranslateFn;
   compact?: boolean;
+  bubbleMode?: boolean;
+  isDecision?: boolean;
+  decisionRead?: boolean;
+  onToggleDecisionRead?: () => void;
   entityIndex?: MarkdownEntityIndex;
   onOpenAgent?: (hostId: string, agentId: string) => void;
   onOpenWorkspace?: (hostId: string, workspaceId: string) => void;
@@ -1126,7 +1193,10 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
 }) {
   const displayText = useMemo(() => stripLeadingRouteEchoLine(text), [text]);
   const showReply = Boolean(onReply && displayText.trim().length > 0);
-  const useWebHoverHide = Platform.OS === "web" && !compact;
+  const showBubble = compact || bubbleMode;
+  const unreadDecision = isDecision && !decisionRead;
+  // Keep action bar always visible on unread decision messages so the user can mark read in 1 click
+  const useWebHoverHide = Platform.OS === "web" && !compact && !unreadDecision;
 
   return (
     <View
@@ -1135,25 +1205,38 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
         alignSelf: "stretch",
         width: "100%",
         paddingVertical: 2,
-        gap: 2,
+        gap: 4,
       }}
     >
       <View
         testID="assistant-message"
         style={
-          compact
+          showBubble
             ? {
-                width: "100%",
-                borderRadius: 20,
+                alignSelf: "flex-start",
+                width: compact ? "100%" : undefined,
+                maxWidth: compact ? "100%" : "90%",
+                borderRadius: compact ? 20 : 16,
                 borderTopLeftRadius: 6,
                 borderWidth: 1,
-                borderColor: theme.colors.border,
+                borderColor: unreadDecision
+                  ? theme.colors.statusWarning
+                  : theme.colors.border,
                 backgroundColor: theme.colors.surface1,
-                paddingHorizontal: 15,
-                paddingVertical: 13,
+                paddingHorizontal: compact ? 15 : 16,
+                paddingVertical: compact ? 13 : 12,
                 overflow: "hidden",
               }
-            : { width: "100%" }
+            : {
+                width: "100%",
+                ...(unreadDecision
+                  ? {
+                      borderLeftWidth: 2,
+                      borderLeftColor: theme.colors.statusWarning,
+                      paddingLeft: 12,
+                    }
+                  : {}),
+              }
         }
       >
         <MarkdownView
@@ -1166,39 +1249,92 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
           onOpenFile={onOpenFile}
         />
       </View>
-      {showReply && onReply ? (
+      {(showReply && onReply) || (isDecision && onToggleDecisionRead) ? (
         <View
           testID={useWebHoverHide ? "pb-msg-actions" : undefined}
           style={{
             flexDirection: "row",
             alignItems: "center",
             justifyContent: compact ? "flex-end" : "flex-start",
-            ...(useWebHoverHide ? {} : { opacity: 0.45 }),
+            gap: 8,
+            ...(useWebHoverHide ? {} : unreadDecision ? { opacity: 0.95 } : { opacity: 0.55 }),
           }}
         >
-          <Pressable
-            onPress={() =>
-              onReply({
-                role: "assistant",
-                preview: formatReplyQuotePreview(displayText, 96),
-              })
-            }
-            hitSlop={4}
-            style={({ pressed }) => ({
-              flexDirection: "row",
-              alignItems: "center",
-              gap: 4,
-              paddingHorizontal: 4,
-              paddingVertical: 1,
-              borderRadius: 6,
-              ...(pressed ? { opacity: 1 } : {}),
-            })}
-          >
-            <Icon name="CornerUpLeft" size={11} color={theme.colors.foregroundMuted} />
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-              {t("replyAction")}
-            </Text>
-          </Pressable>
+          {isDecision && onToggleDecisionRead ? (
+            <Pressable
+              onPress={onToggleDecisionRead}
+              hitSlop={4}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                paddingHorizontal: unreadDecision ? 8 : 5,
+                paddingVertical: unreadDecision ? 2.5 : 1.5,
+                borderRadius: 999,
+                borderWidth: unreadDecision ? 1 : 0,
+                borderColor: unreadDecision ? theme.colors.statusWarning : "transparent",
+                backgroundColor: unreadDecision
+                  ? pressed
+                    ? theme.colors.surface2
+                    : theme.colors.surface1
+                  : pressed
+                    ? theme.colors.surface2
+                    : "transparent",
+              })}
+            >
+              {unreadDecision ? (
+                <View
+                  style={{
+                    width: 6,
+                    height: 6,
+                    borderRadius: 999,
+                    backgroundColor: theme.colors.statusWarning,
+                  }}
+                />
+              ) : (
+                <Icon name="Check" size={11} color={theme.colors.statusSuccess} />
+              )}
+              <Text
+                style={{
+                  color: unreadDecision
+                    ? theme.colors.statusWarning
+                    : theme.colors.foregroundMuted,
+                  fontSize: 11,
+                  fontWeight: unreadDecision ? "600" : "400",
+                }}
+              >
+                {unreadDecision
+                  ? `${t("decisionPendingBadge" as never)} · ${t("decisionMarkReadAction" as never)}`
+                  : t("decisionReadBadge" as never)}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          {showReply && onReply ? (
+            <Pressable
+              onPress={() =>
+                onReply({
+                  role: "assistant",
+                  preview: formatReplyQuotePreview(displayText, 96),
+                })
+              }
+              hitSlop={4}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4,
+                paddingHorizontal: 4,
+                paddingVertical: 1,
+                borderRadius: 6,
+                ...(pressed ? { opacity: 1 } : {}),
+              })}
+            >
+              <Icon name="CornerUpLeft" size={11} color={theme.colors.foregroundMuted} />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("replyAction")}
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : null}
     </View>
@@ -1237,6 +1373,9 @@ const BotComposer = memo(function BotComposer({
   insertRequest,
   hasQueuedItems,
   placeholderOverride,
+  targetOptions,
+  selectedTargetId,
+  onSelectTarget,
   onClearReplyQuote,
   onSend,
   onQueue,
@@ -1264,9 +1403,16 @@ const BotComposer = memo(function BotComposer({
   insertRequest: ComposerInsertRequest | null;
   hasQueuedItems: boolean;
   placeholderOverride?: string;
+  targetOptions?: readonly InboxTargetOption[];
+  selectedTargetId?: string | null;
+  onSelectTarget?: (agentId: string | null) => void;
   onClearReplyQuote: () => void;
-  onSend: (text: string, targetAgentId?: string | null) => Promise<boolean> | boolean | void;
-  onQueue: (text: string) => void;
+  onSend: (
+    text: string,
+    targetAgentId?: string | null,
+    meta?: { decisionBlockKey?: string },
+  ) => Promise<boolean> | boolean | void;
+  onQueue: (text: string, targetAgentId?: string | null, targetThreadTitle?: string | null) => void;
   onSteerFirstQueued: () => void;
   onStop: () => void;
   onSelectModel: (choice: ModelChoice) => void;
@@ -1277,11 +1423,11 @@ const BotComposer = memo(function BotComposer({
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
   const [composerFocused, setComposerFocused] = useState(false);
-  const [openMenu, setOpenMenu] = useState<"none" | "model" | "thinking" | "settings">("none");
+  const [openMenu, setOpenMenu] = useState<"none" | "model" | "thinking" | "settings" | "target">("none");
   const [mobileModelCameFromSettings, setMobileModelCameFromSettings] = useState(false);
 
   const openPickerMenu = useCallback(
-    (target: "model" | "thinking" | "settings") => {
+    (target: "model" | "thinking" | "settings" | "target") => {
       if (Platform.OS !== "web" || compact) {
         Keyboard.dismiss();
       }
@@ -1362,19 +1508,32 @@ const BotComposer = memo(function BotComposer({
         return;
       }
       const composed = composeWithQuote(trimmed);
-      const replyTargetId = replyQuote?.targetAgentId ?? null;
+      const selectedTargetOption = targetOptions?.find(
+        (opt) => opt.agentId === (selectedTargetId ?? null),
+      );
+      const effectiveTargetId = replyQuote?.targetAgentId ?? selectedTargetId ?? null;
+      const effectiveTargetTitle =
+        replyQuote?.targetThreadTitle ??
+        (selectedTargetOption && !selectedTargetOption.isGeneral
+          ? selectedTargetOption.label
+          : null);
+      const decisionBlockKey = replyQuote?.decisionBlockKey;
       historyIdxRef.current = -1;
       setPrompt("");
       writeBotDraft(botHostId, "");
       setInputHeight(baseMinHeight);
       if (replyQuote) onClearReplyQuote();
 
-      if ((isRunning || busy) && !forceSteer && !replyTargetId) {
-        onQueue(composed);
+      if ((isRunning || busy) && !forceSteer) {
+        onQueue(composed, effectiveTargetId, effectiveTargetTitle);
         return;
       }
 
-      void onSend(composed, replyTargetId);
+      void onSend(
+        composed,
+        effectiveTargetId,
+        decisionBlockKey ? { decisionBlockKey } : undefined,
+      );
     },
     [
       baseMinHeight,
@@ -1389,6 +1548,8 @@ const BotComposer = memo(function BotComposer({
       onSteerFirstQueued,
       prompt,
       replyQuote,
+      selectedTargetId,
+      targetOptions,
     ],
   );
 
@@ -1564,9 +1725,86 @@ const BotComposer = memo(function BotComposer({
         </View>
       ) : null}
 
+      {useFloatingPopover && openMenu === "target" && targetOptions && targetOptions.length > 1 ? (
+        <View
+          style={{
+            position: "absolute",
+            bottom: "100%",
+            left: 0,
+            marginBottom: 8,
+            minWidth: 190,
+            maxWidth: 260,
+            borderRadius: 12,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+            paddingVertical: 5,
+            zIndex: 55,
+          }}
+        >
+          <Text
+            style={{
+              color: theme.colors.foregroundMuted,
+              fontSize: 10.5,
+              fontWeight: "600",
+              paddingHorizontal: 10,
+              paddingVertical: 4,
+              opacity: 0.72,
+            }}
+          >
+            {t("inboxTargetPickerTitle" as never)}
+          </Text>
+          {targetOptions.map((opt) => {
+            const active = (selectedTargetId ?? null) === opt.agentId;
+            return (
+              <Pressable
+                key={opt.agentId ?? "general"}
+                onPress={() => {
+                  onSelectTarget?.(opt.agentId);
+                  setOpenMenu("none");
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 7,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6.5,
+                  backgroundColor:
+                    active || pressed ? theme.colors.surface2 : "transparent",
+                })}
+              >
+                <Icon
+                  name={opt.isGeneral ? "Inbox" : "Hash"}
+                  size={12}
+                  color={active ? theme.colors.accent : theme.colors.foregroundMuted}
+                />
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    flex: 1,
+                    color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                    fontSize: 12.5,
+                    fontWeight: active ? "600" : "400",
+                  }}
+                >
+                  {opt.label}
+                </Text>
+                {active ? <Icon name="Check" size={12} color={theme.colors.accent} /> : null}
+              </Pressable>
+            );
+          })}
+        </View>
+      ) : null}
+
       {!useFloatingPopover ? (
         <Modal
-          title={openMenu === "model" ? t("modelModalTitle") : t("agentSettingsTitle")}
+          title={
+            openMenu === "model"
+              ? t("modelModalTitle")
+              : openMenu === "target"
+                ? t("inboxTargetPickerTitle" as never)
+                : t("agentSettingsTitle")
+          }
           icon={
             openMenu === "model" ? (
               <Icon name="Sparkles" size={16} color={theme.colors.accent} />
@@ -1589,7 +1827,49 @@ const BotComposer = memo(function BotComposer({
               gap: 0,
             }}
           >
-            {openMenu === "model" ? (
+            {openMenu === "target" && targetOptions ? (
+              <View style={{ paddingVertical: 6 }}>
+                {targetOptions.map((opt) => {
+                  const active = (selectedTargetId ?? null) === opt.agentId;
+                  return (
+                    <Pressable
+                      key={opt.agentId ?? "general"}
+                      onPress={() => {
+                        onSelectTarget?.(opt.agentId);
+                        setOpenMenu("none");
+                      }}
+                      style={({ pressed }) => ({
+                        flexDirection: "row",
+                        alignItems: "center",
+                        gap: 9,
+                        paddingHorizontal: 16,
+                        paddingVertical: 11,
+                        backgroundColor:
+                          active || pressed ? theme.colors.surface2 : "transparent",
+                      })}
+                    >
+                      <Icon
+                        name={opt.isGeneral ? "Inbox" : "Hash"}
+                        size={14}
+                        color={active ? theme.colors.accent : theme.colors.foregroundMuted}
+                      />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          flex: 1,
+                          color: active ? theme.colors.foreground : theme.colors.foregroundMuted,
+                          fontSize: 14,
+                          fontWeight: active ? "600" : "400",
+                        }}
+                      >
+                        {opt.label}
+                      </Text>
+                      {active ? <Icon name="Check" size={14} color={theme.colors.accent} /> : null}
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : openMenu === "model" ? (
               <View style={{ flex: 1, minHeight: 0 }}>
                 {mobileModelCameFromSettings ? (
                   <Pressable
@@ -1734,6 +2014,68 @@ const BotComposer = memo(function BotComposer({
               flexWrap: "wrap",
             }}
           >
+            {targetOptions && targetOptions.length > 1 && !replyQuote ? (
+              <Pressable
+                disabled={busy}
+                onPress={() => openPickerMenu("target")}
+                style={({ pressed }) => {
+                  const sel = targetOptions.find((o) => o.agentId === (selectedTargetId ?? null));
+                  const isCustomTarget = Boolean(sel && !sel.isGeneral);
+                  return {
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 4.5,
+                    paddingHorizontal: 9,
+                    paddingVertical: 4,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor:
+                      openMenu === "target" || isCustomTarget
+                        ? theme.colors.accent
+                        : theme.colors.border,
+                    backgroundColor:
+                      openMenu === "target" || pressed
+                        ? theme.colors.surface2
+                        : "transparent",
+                    maxWidth: 160,
+                  };
+                }}
+              >
+                {(() => {
+                  const sel =
+                    targetOptions.find((o) => o.agentId === (selectedTargetId ?? null)) ??
+                    targetOptions[0]!;
+                  const isCustomTarget = !sel.isGeneral;
+                  return (
+                    <>
+                      <Icon
+                        name={sel.isGeneral ? "Inbox" : "Hash"}
+                        size={12}
+                        color={
+                          isCustomTarget
+                            ? theme.colors.accent
+                            : theme.colors.foregroundMuted
+                        }
+                      />
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          color: isCustomTarget
+                            ? theme.colors.accent
+                            : theme.colors.foregroundMuted,
+                          fontSize: 11.5,
+                          fontWeight: isCustomTarget ? "600" : "400",
+                        }}
+                      >
+                        {sel.label}
+                      </Text>
+                      <Icon name="ChevronDown" size={11} color={theme.colors.foregroundMuted} />
+                    </>
+                  );
+                })()}
+              </Pressable>
+            ) : null}
+
             <Pressable
               testID="combined-model-selector"
               disabled={busy}
@@ -1964,6 +2306,8 @@ export function BotChatView({
   botHostId,
   activeBotAgentId,
   activeThread,
+  availableThreads,
+  isNewUnlinkedProject = false,
   unifiedSiblingFeeds,
   configuredProvider,
   configuredThinkingOptionId,
@@ -1995,6 +2339,10 @@ export function BotChatView({
   const isUserDraggingRef = useRef(false);
   const lastContentHeightRef = useRef(0);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [decisionReadMap, setDecisionReadMap] = useState<Record<string, number>>(() =>
+    loadPersistedDecisionRead(),
+  );
+  const [inboxTargetAgentId, setInboxTargetAgentId] = useState<string | null>(null);
   const keyboardOverlap = useNativeKeyboardOverlap(containerRef, () => {
     if (isNearBottomRef.current) {
       setTimeout(() => {
@@ -2005,13 +2353,47 @@ export function BotChatView({
   const initialSnappedAgentRef = useRef<string | null>(null);
   const hostModels = useHostModels(botHostId);
 
+  const isInboxView = !activeThread || activeThread.threadKind === "general";
   const isUnifiedInbox =
-    Boolean(unifiedSiblingFeeds && unifiedSiblingFeeds.length > 0) &&
-    (!activeThread || activeThread.threadKind === "general");
+    isInboxView && Boolean(unifiedSiblingFeeds && unifiedSiblingFeeds.length > 0);
   const isFocusedSubThread = Boolean(activeThread && activeThread.threadKind !== "general");
   const focusedThreadTitle = isFocusedSubThread
     ? activeThread?.projectName || activeThread?.title || ""
     : "";
+
+  const inboxTargetOptions = useMemo<InboxTargetOption[]>(() => {
+    if (!isInboxView) return [];
+    const list: InboxTargetOption[] = [
+      {
+        agentId: null,
+        label: t("inboxTargetGeneralLabel" as never),
+        isGeneral: true,
+      },
+    ];
+    for (const th of availableThreads ?? []) {
+      if (th.threadKind === "general") continue;
+      list.push({
+        agentId: th.agentId,
+        label: th.projectName || th.title || "Thread",
+        isGeneral: false,
+      });
+    }
+    return list;
+  }, [availableThreads, isInboxView, t]);
+
+  // Clear stale target selection if the chosen project thread was archived or user left Inbox
+  useEffect(() => {
+    if (!isInboxView) {
+      if (inboxTargetAgentId !== null) setInboxTargetAgentId(null);
+      return;
+    }
+    if (
+      inboxTargetAgentId !== null &&
+      !inboxTargetOptions.some((o) => o.agentId === inboxTargetAgentId)
+    ) {
+      setInboxTargetAgentId(null);
+    }
+  }, [inboxTargetAgentId, inboxTargetOptions, isInboxView]);
 
   const runningSiblingThreads = useMemo(() => {
     if (!isUnifiedInbox || !unifiedSiblingFeeds) return [];
@@ -2023,6 +2405,41 @@ export function BotChatView({
   const primaryIsRunning =
     chat.agent?.status === "running" || chat.agent?.status === "initializing";
   const isRunning = primaryIsRunning || runningSiblingThreads.length > 0;
+
+  const runningThreadsList = useMemo(() => {
+    const list: Array<{ agentId: string; label: string; isGeneral: boolean }> = [];
+    if (primaryIsRunning && activeBotAgentId) {
+      list.push({
+        agentId: activeBotAgentId,
+        label: isInboxView
+          ? t("inboxTargetGeneralLabel" as never)
+          : focusedThreadTitle || botName,
+        isGeneral: isInboxView,
+      });
+    }
+    for (const feed of runningSiblingThreads) {
+      list.push({
+        agentId: feed.thread.agentId,
+        label: feed.thread.projectName || feed.thread.title || "Thread",
+        isGeneral: false,
+      });
+    }
+    return list;
+  }, [
+    activeBotAgentId,
+    botName,
+    focusedThreadTitle,
+    isInboxView,
+    primaryIsRunning,
+    runningSiblingThreads,
+    t,
+  ]);
+
+  const runningAgentIds = useMemo(() => {
+    const s = new Set<string>();
+    for (const r of runningThreadsList) s.add(r.agentId);
+    return s;
+  }, [runningThreadsList]);
 
   const aggregatedPermissions = useMemo(() => {
     const list: Array<{
@@ -2052,6 +2469,7 @@ export function BotChatView({
   }, [activeBotAgentId, chat.agent?.pendingPermissions, isUnifiedInbox, unifiedSiblingFeeds]);
 
   const blocks = useMemo<MergedChatFeedBlock[]>(() => {
+    let raw: MergedChatFeedBlock[];
     if (isUnifiedInbox && unifiedSiblingFeeds && activeBotAgentId) {
       const primaryMeta: ThreadFeedSourceMeta = {
         agentId: activeBotAgentId,
@@ -2059,7 +2477,7 @@ export function BotChatView({
         threadKind: "general",
         projectName: null,
       };
-      return mergeThreadFeedBlocks([
+      raw = mergeThreadFeedBlocks([
         {
           thread: primaryMeta,
           entries: chat.entries as unknown as Array<{
@@ -2082,9 +2500,60 @@ export function BotChatView({
           }>,
         })),
       ]);
+    } else {
+      raw = groupTimelineEntries(chat.entries);
     }
-    return groupTimelineEntries(chat.entries);
-  }, [activeBotAgentId, activeThread?.title, botName, chat.entries, isUnifiedInbox, unifiedSiblingFeeds]);
+    // Keep Inbox as a pure, uncluttered bubble chat review feed: hide raw tool calls &
+    // reasoning groups in Inbox (users can click any `# project` pill to inspect full
+    // tool/reasoning steps inside that project's dedicated Thread view).
+    if (isInboxView) {
+      return raw.filter((b) => b.kind !== "activity_group");
+    }
+    return raw;
+  }, [activeBotAgentId, activeThread?.title, botName, chat.entries, isInboxView, isUnifiedInbox, unifiedSiblingFeeds]);
+
+  const decisionKeys = useMemo(() => {
+    const keys: string[] = [];
+    for (const b of blocks) {
+      if (b.kind === "assistant" && isDecisionRequestMessage(b.text)) {
+        keys.push(b.key);
+      }
+    }
+    return keys;
+  }, [blocks]);
+
+  const decisionKeySet = useMemo(() => new Set(decisionKeys), [decisionKeys]);
+
+  const unreadDecisionKeys = useMemo(
+    () => decisionKeys.filter((k) => !decisionReadMap[k]),
+    [decisionKeys, decisionReadMap],
+  );
+
+  const markDecisionRead = useCallback((blockKey: string, read: boolean) => {
+    setDecisionReadMap((prev) => {
+      const next = { ...prev };
+      if (read) {
+        next[blockKey] = Date.now();
+      } else {
+        delete next[blockKey];
+      }
+      savePersistedDecisionRead(next);
+      return next;
+    });
+  }, []);
+
+  const markAllDecisionsRead = useCallback(() => {
+    if (unreadDecisionKeys.length === 0) return;
+    setDecisionReadMap((prev) => {
+      const now = Date.now();
+      const next = { ...prev };
+      for (const k of unreadDecisionKeys) {
+        next[k] = now;
+      }
+      savePersistedDecisionRead(next);
+      return next;
+    });
+  }, [unreadDecisionKeys]);
 
   const hasMessages =
     blocks.length > 0 ||
@@ -2292,33 +2761,63 @@ export function BotChatView({
 
   const [queuedItems, setQueuedItems] = useState<QueuedFollowUp[]>([]);
   const [queuePausedOnError, setQueuePausedOnError] = useState(false);
-  const prevRunningRef = useRef(isRunning);
   const drainingQueueRef = useRef(false);
 
+  const activeComposeTargetId =
+    replyQuote?.targetAgentId ??
+    (isInboxView ? inboxTargetAgentId : null) ??
+    activeBotAgentId;
+
+  // Scope composer busy/queue behavior strictly to the ACTUAL target thread being addressed!
+  // If `# anime_director` is running while you reply to idle `# hot_graphv3` or Inbox General,
+  // it sends immediately in parallel instead of being blocked in a shared queue.
+  const isTargetRunning = activeComposeTargetId
+    ? runningAgentIds.has(activeComposeTargetId)
+    : false;
+
   const enqueueFollowUp = useCallback(
-    (text: string) => {
+    (text: string, targetAgentId?: string | null, targetThreadTitle?: string | null) => {
       const trimmed = text.trim();
       if (!trimmed) return;
       setQueuedItems((prev) => [
         ...prev,
-        { id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, text: trimmed, createdAt: Date.now() },
+        {
+          id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+          text: trimmed,
+          createdAt: Date.now(),
+          ...(targetAgentId !== undefined ? { targetAgentId } : {}),
+          ...(targetThreadTitle ? { targetThreadTitle } : {}),
+        },
       ]);
       toast.show(t("queueAddedToast"), { variant: "info" });
     },
     [t, toast],
   );
 
+  const handleComposerSend = useCallback(
+    (
+      text: string,
+      targetAgentId?: string | null,
+      meta?: { decisionBlockKey?: string },
+    ) => {
+      if (meta?.decisionBlockKey) {
+        markDecisionRead(meta.decisionBlockKey, true);
+      }
+      return onSend(text, targetAgentId);
+    },
+    [markDecisionRead, onSend],
+  );
+
   const steerQueuedItem = useCallback(
     (id: string) => {
       setQueuePausedOnError(false);
-      let targetText = "";
+      let target: QueuedFollowUp | undefined;
       setQueuedItems((prev) => {
-        const hit = prev.find((q) => q.id === id);
-        if (hit) targetText = hit.text;
+        target = prev.find((q) => q.id === id);
         return prev.filter((q) => q.id !== id);
       });
-      if (targetText) {
-        void onSend(targetText);
+      if (target?.text) {
+        void onSend(target.text, target.targetAgentId ?? null);
       }
     },
     [onSend],
@@ -2348,26 +2847,42 @@ export function BotChatView({
     setQueuedItems((prev) => prev.filter((q) => q.id !== id));
   }, []);
 
+  // Per-target auto-drain: release the first queued item whose OWN destination thread is now idle
   useEffect(() => {
-    const wasRunning = prevRunningRef.current;
-    prevRunningRef.current = isRunning;
-
-    if (wasRunning && !isRunning && queuedItems.length > 0) {
-      if (chat.error || chat.agent?.status === "error") {
-        setQueuePausedOnError(true);
-        return;
-      }
-      if (!queuePausedOnError && !busy && !drainingQueueRef.current) {
-        const [next, ...rest] = queuedItems;
-        if (!next) return;
-        drainingQueueRef.current = true;
-        setQueuedItems(rest);
-        void Promise.resolve(onSend(next.text)).finally(() => {
-          drainingQueueRef.current = false;
-        });
-      }
+    if (queuedItems.length === 0 || queuePausedOnError || busy || drainingQueueRef.current) {
+      return;
     }
-  }, [busy, chat.agent?.status, chat.error, isRunning, onSend, queuePausedOnError, queuedItems]);
+    const readyIdx = queuedItems.findIndex((item) => {
+      const destId = item.targetAgentId ?? activeBotAgentId;
+      return !destId || !runningAgentIds.has(destId);
+    });
+    if (readyIdx < 0) return;
+
+    const ready = queuedItems[readyIdx]!;
+    const destId = ready.targetAgentId ?? activeBotAgentId;
+    if (
+      destId === activeBotAgentId &&
+      (chat.error || chat.agent?.status === "error")
+    ) {
+      setQueuePausedOnError(true);
+      return;
+    }
+
+    drainingQueueRef.current = true;
+    setQueuedItems((prev) => prev.filter((q) => q.id !== ready.id));
+    void Promise.resolve(onSend(ready.text, ready.targetAgentId ?? null)).finally(() => {
+      drainingQueueRef.current = false;
+    });
+  }, [
+    activeBotAgentId,
+    busy,
+    chat.agent?.status,
+    chat.error,
+    onSend,
+    queuePausedOnError,
+    queuedItems,
+    runningAgentIds,
+  ]);
 
   const sentHistory = useMemo(() => {
     const list: string[] = [];
@@ -2422,7 +2937,24 @@ export function BotChatView({
     [activeBotAgentId, chat, onRespondPermissionForAgent, receiptThreadKey],
   );
 
+  const handleStopSpecificThread = useCallback(
+    (agentId: string) => {
+      if (agentId === activeBotAgentId) {
+        void chat.stop();
+        return;
+      }
+      if (onStopAgent) {
+        void onStopAgent(agentId);
+      }
+    },
+    [activeBotAgentId, chat, onStopAgent],
+  );
+
   const handleStop = useCallback(() => {
+    if (activeComposeTargetId && runningAgentIds.has(activeComposeTargetId)) {
+      handleStopSpecificThread(activeComposeTargetId);
+      return;
+    }
     if (primaryIsRunning) {
       void chat.stop();
     }
@@ -2431,11 +2963,39 @@ export function BotChatView({
         void onStopAgent(feed.thread.agentId);
       }
     }
-  }, [chat, isUnifiedInbox, onStopAgent, primaryIsRunning, runningSiblingThreads]);
+  }, [
+    activeComposeTargetId,
+    chat,
+    handleStopSpecificThread,
+    isUnifiedInbox,
+    onStopAgent,
+    primaryIsRunning,
+    runningAgentIds,
+    runningSiblingThreads,
+  ]);
 
   const starters = useMemo(() => {
     if (isFocusedSubThread && focusedThreadTitle) {
       const proj = focusedThreadTitle;
+      if (isNewUnlinkedProject) {
+        return [
+          {
+            label: t("newProjectChipInit" as never),
+            icon: "FolderPlus",
+            prompt: `Call personal_bot_overview and read MEMORY.md first, then propose the best host and new repo directory for brand-new project "${proj}" and confirm with me before initializing its workspace.`,
+          },
+          {
+            label: t("newProjectChipPlan" as never),
+            icon: "ListChecks",
+            prompt: `Let's plan brand-new project "${proj}" first before touching any files: ask me 1–2 concise scoping questions on goals/stack and propose a crisp first milestone.`,
+          },
+          {
+            label: t("newProjectChipHosts" as never),
+            icon: "Globe",
+            prompt: `Call personal_bot_overview to list all connected hosts, existing project paths, and available machines so we can decide where to host "${proj}".`,
+          },
+        ];
+      }
       return [
         {
           label: t("projectChipOverview" as never),
@@ -2474,7 +3034,7 @@ export function BotChatView({
           "Inspect my hosts and projects with personal_bot_overview first, then ask me which project/workspace and task you should dispatch a worker agent to.",
       },
     ];
-  }, [focusedThreadTitle, isFocusedSubThread, t]);
+  }, [focusedThreadTitle, isFocusedSubThread, isNewUnlinkedProject, t]);
 
   const activeEmptyTasks = useMemo(
     () =>
@@ -2635,13 +3195,58 @@ export function BotChatView({
         </View>
       ) : null}
 
+      {hasMessages && unreadDecisionKeys.length > 0 ? (
+        <View
+          style={{
+            marginBottom: 6,
+            paddingHorizontal: 10,
+            paddingVertical: 5,
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surface1,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+          }}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            <View
+              style={{
+                width: 6.5,
+                height: 6.5,
+                borderRadius: 999,
+                backgroundColor: theme.colors.statusWarning,
+              }}
+            />
+            <Text style={{ color: theme.colors.foreground, fontSize: 11.5, fontWeight: "500" }}>
+              {`${unreadDecisionKeys.length} ${t("decisionUnreadBannerSuffix" as never)}`}
+            </Text>
+          </View>
+          <Pressable
+            onPress={markAllDecisionsRead}
+            style={({ pressed }) => ({
+              paddingHorizontal: 7,
+              paddingVertical: 2,
+              borderRadius: 6,
+              backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+            })}
+          >
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
+              {t("decisionMarkAllReadAction" as never)}
+            </Text>
+          </Pressable>
+        </View>
+      ) : null}
+
       <BotComposer
         theme={theme}
         typography={typography}
         compact={compact}
         botHostId={botHostId}
         hasMessages={hasMessages}
-        isRunning={isRunning}
+        isRunning={isTargetRunning}
         busy={busy}
         activeProvider={activeProvider}
         currentModelSpec={currentModelSpec}
@@ -2654,13 +3259,18 @@ export function BotChatView({
         replyQuote={replyQuote}
         insertRequest={effectiveInsert}
         hasQueuedItems={queuedItems.length > 0}
+        targetOptions={isInboxView ? inboxTargetOptions : undefined}
+        selectedTargetId={isInboxView ? inboxTargetAgentId : undefined}
+        onSelectTarget={isInboxView ? setInboxTargetAgentId : undefined}
         placeholderOverride={
           isFocusedSubThread && focusedThreadTitle
             ? `${t("projectChatPlaceholder" as never)} #${focusedThreadTitle}...`
-            : undefined
+            : isInboxView && inboxTargetAgentId
+              ? `${t("projectChatPlaceholder" as never)} #${inboxTargetOptions.find((o) => o.agentId === inboxTargetAgentId)?.label ?? ""}...`
+              : undefined
         }
         onClearReplyQuote={() => setReplyQuote(null)}
-        onSend={onSend}
+        onSend={handleComposerSend}
         onQueue={enqueueFollowUp}
         onSteerFirstQueued={steerFirstQueued}
         onStop={handleStop}
@@ -2713,33 +3323,41 @@ export function BotChatView({
                     gap: 8,
                   }}
                 >
-                  <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                    {botName}
-                  </Text>
-                  {hosts.map((h) => (
-                    <View
-                      key={h.serverId}
-                      style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
-                    >
-                      <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, opacity: 0.45 }}>
-                        ·
-                      </Text>
-                      <View
-                        style={{
-                          width: 5.5,
-                          height: 5.5,
-                          borderRadius: 999,
-                          backgroundColor:
-                            h.status === "online"
-                              ? theme.colors.statusSuccess
-                              : theme.colors.foregroundMuted,
-                        }}
-                      />
+                  {isNewUnlinkedProject ? (
+                    <Text style={{ color: theme.colors.accent, fontSize: 12, fontWeight: "500" }}>
+                      {t("newProjectUnlinkedHint" as never)}
+                    </Text>
+                  ) : (
+                    <>
                       <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
-                        {h.label}
+                        {botName}
                       </Text>
-                    </View>
-                  ))}
+                      {hosts.map((h) => (
+                        <View
+                          key={h.serverId}
+                          style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                        >
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, opacity: 0.45 }}>
+                            ·
+                          </Text>
+                          <View
+                            style={{
+                              width: 5.5,
+                              height: 5.5,
+                              borderRadius: 999,
+                              backgroundColor:
+                                h.status === "online"
+                                  ? theme.colors.statusSuccess
+                                  : theme.colors.foregroundMuted,
+                            }}
+                          />
+                          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12 }}>
+                            {h.label}
+                          </Text>
+                        </View>
+                      ))}
+                    </>
+                  )}
                 </View>
               </>
             ) : (
@@ -3022,6 +3640,8 @@ export function BotChatView({
               );
             }
             if (block.kind === "assistant") {
+              const isDecision = decisionKeySet.has(block.key);
+              const isDecisionRead = Boolean(decisionReadMap[block.key]);
               return wrapWithOrigin(
                 <AssistantMessageBlock
                   key={originHeader ? `${block.key}-inner` : block.key}
@@ -3030,19 +3650,32 @@ export function BotChatView({
                   typography={typography}
                   t={t}
                   compact={compact}
+                  bubbleMode={isInboxView}
+                  isDecision={isDecision}
+                  decisionRead={isDecisionRead}
+                  onToggleDecisionRead={
+                    isDecision
+                      ? () => markDecisionRead(block.key, !isDecisionRead)
+                      : undefined
+                  }
                   entityIndex={effectiveEntityIndex}
                   onOpenAgent={onOpenWorker}
                   onOpenWorkspace={onOpenWorkspace}
                   onOpenFile={onOpenFile}
                   onReply={(target) => {
+                    const decisionPatch = isDecision ? { decisionBlockKey: block.key } : {};
                     if (isUnifiedInbox && src && src.threadKind !== "general") {
                       setReplyQuote({
                         ...target,
+                        ...decisionPatch,
                         targetAgentId: src.agentId,
                         targetThreadTitle: originLabel,
                       });
                     } else {
-                      setReplyQuote(target);
+                      setReplyQuote({
+                        ...target,
+                        ...decisionPatch,
+                      });
                     }
                   }}
                 />,
@@ -3103,17 +3736,76 @@ export function BotChatView({
           {isRunning || pendingUserText ? (
             <View
               testID="op-thinking-streaming"
-              style={{ flexDirection: "row", alignItems: "center", gap: 7, paddingTop: 2 }}
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 7,
+                paddingTop: 2,
+              }}
             >
               <PaseoButterflyIcon size={14.5} flapping color={theme.colors.accent} />
-              <Text
-                testID="op-thinking-line"
-                style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}
-              >
-                {!primaryIsRunning && runningSiblingThreads.length > 0
-                  ? `# ${runningSiblingThreads[0]!.thread.projectName || runningSiblingThreads[0]!.thread.title} · ${t("thinkingLabel")}`
-                  : t("thinkingLabel")}
-              </Text>
+              {isUnifiedInbox && runningThreadsList.length > 0 ? (
+                runningThreadsList.map((rt) => (
+                  <View
+                    key={rt.agentId}
+                    style={{
+                      flexDirection: "row",
+                      alignItems: "center",
+                      gap: 5,
+                      paddingLeft: 8,
+                      paddingRight: 4,
+                      paddingVertical: 2.5,
+                      borderRadius: 999,
+                      borderWidth: 1,
+                      borderColor: theme.colors.border,
+                      backgroundColor: theme.colors.surface1,
+                    }}
+                  >
+                    <Pressable
+                      onPress={() => onSelectThread?.(rt.agentId)}
+                      style={{ flexDirection: "row", alignItems: "center", gap: 4 }}
+                    >
+                      <Icon
+                        name={rt.isGeneral ? "Inbox" : "Hash"}
+                        size={10.5}
+                        color={theme.colors.accent}
+                      />
+                      <Text
+                        style={{
+                          color: theme.colors.foreground,
+                          fontSize: 11.5,
+                          fontWeight: "500",
+                        }}
+                      >
+                        {rt.label}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => handleStopSpecificThread(rt.agentId)}
+                      accessibilityLabel={t("stopThreadAction" as never)}
+                      hitSlop={4}
+                      style={({ pressed }) => ({
+                        width: 18,
+                        height: 18,
+                        borderRadius: 999,
+                        alignItems: "center",
+                        justifyContent: "center",
+                        backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+                      })}
+                    >
+                      <Icon name="Square" size={9} color={theme.colors.statusDanger} />
+                    </Pressable>
+                  </View>
+                ))
+              ) : (
+                <Text
+                  testID="op-thinking-line"
+                  style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}
+                >
+                  {t("thinkingLabel")}
+                </Text>
+              )}
             </View>
           ) : null}
 

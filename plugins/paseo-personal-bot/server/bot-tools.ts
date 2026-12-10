@@ -21,6 +21,7 @@ import type { MultiHostBridge } from "./host-bridge";
 import {
   appendMemory,
   appendProjects,
+  MemoryConflictError,
   readMemory,
   readProjects,
   writeMemory,
@@ -44,10 +45,10 @@ export function buildPersonalBotSystemPrompt(
 ): string {
   const threadScopeLine =
     currentThread?.threadKind === "project" && currentThread.projectName
-      ? `Current Thread Scope: Project thread "#${currentThread.projectName}". Keep replies focused on "${currentThread.projectName}" unless the user explicitly asks about another project or global overview; worker updates for this project automatically land here. If the user casually mentions another project here, handle it directly without nagging them to switch threads (its worker updates will auto-route to that project's thread).`
+      ? `Current Thread Scope: Project thread "#${currentThread.projectName}". Keep replies focused on "${currentThread.projectName}" unless the user explicitly asks about another project or global overview; worker updates for this project automatically land here. If "${currentThread.projectName}" does not yet have an existing repo/workspace in personal_bot_overview, treat it as a BRAND-NEW project: NEVER force-fit it into another existing project's directory — inspect available hosts and preferred parent directories (from MEMORY.md / personal_bot_overview), confirm or propose the host & new project directory path in 1 concise line before creating files/workspaces, and add the new project track into PROJECTS.md once initialized. If the user casually mentions another project here, handle it directly without nagging them to switch threads (its worker updates will auto-route to that project's thread).`
       : currentThread?.threadKind === "custom"
         ? `Current Thread Scope: Custom topic thread "${currentThread.title}". Handle requests directly; project-specific worker completions automatically route to their respective project thread.`
-        : "Current Thread Scope: General Inbox (default cross-project entry). Handle ANY project request directly here without ever asking the user to switch threads; project-specific worker completions automatically route to their respective project thread (mention the destination `#project` briefly in 1 phrase when dispatching from General).";
+        : "Current Thread Scope: General Inbox (cross-project dispatcher & review entry). Handle cross-project overviews, cleanups, routines, and brand-new tasks/projects directly here without asking the user to switch threads; project-specific worker dispatches and completions automatically route to their respective project thread (mention the destination `#project` briefly in 1 phrase when dispatching from Inbox).";
 
   const base = [
     `You are "${settings.botName || "Vesper"}", the user's single persistent personal engineering Chief of Staff & commander across ALL connected Paseo hosts.`,
@@ -669,25 +670,48 @@ export function createPersonalBotTools(
         .string()
         .optional()
         .describe("Optional ## heading name when mode='append' (e.g. 'Active Goals & Milestones')"),
+      expectedRevision: z
+        .string()
+        .optional()
+        .describe("Optional revision from personal_bot_memory_read to guard mode='replace' against concurrent thread overwrites"),
     }),
     async execute(input) {
-      const snap =
-        input.mode === "replace"
-          ? await writeMemory(input.content)
-          : await appendMemory(input.content, input.section);
-      return {
-        text: JSON.stringify(
-          {
-            saved: true,
-            mode: input.mode,
-            charCount: snap.charCount,
-            updatedAt: snap.updatedAt,
-            filePath: snap.filePath,
-          },
-          null,
-          2,
-        ),
-      };
+      try {
+        const snap =
+          input.mode === "replace"
+            ? await writeMemory(input.content, { expectedRevision: input.expectedRevision })
+            : await appendMemory(input.content, input.section);
+        return {
+          text: JSON.stringify(
+            {
+              saved: true,
+              mode: input.mode,
+              revision: snap.revision,
+              charCount: snap.charCount,
+              updatedAt: snap.updatedAt,
+              filePath: snap.filePath,
+            },
+            null,
+            2,
+          ),
+        };
+      } catch (err) {
+        if (err instanceof MemoryConflictError) {
+          return {
+            text: JSON.stringify(
+              {
+                saved: false,
+                conflict: true,
+                error: err.message,
+                latest: err.latest,
+              },
+              null,
+              2,
+            ),
+          };
+        }
+        throw err;
+      }
     },
   });
 
@@ -717,25 +741,48 @@ export function createPersonalBotTools(
         .string()
         .optional()
         .describe("Optional ## heading name when mode='append' (e.g. 'Needs Your Call' or 'Active Projects')"),
+      expectedRevision: z
+        .string()
+        .optional()
+        .describe("Optional revision from personal_bot_projects_read to guard mode='replace' against concurrent thread overwrites"),
     }),
     async execute(input) {
-      const snap =
-        input.mode === "replace"
-          ? await writeProjects(input.content)
-          : await appendProjects(input.content, input.section);
-      return {
-        text: JSON.stringify(
-          {
-            saved: true,
-            mode: input.mode,
-            charCount: snap.charCount,
-            updatedAt: snap.updatedAt,
-            filePath: snap.filePath,
-          },
-          null,
-          2,
-        ),
-      };
+      try {
+        const snap =
+          input.mode === "replace"
+            ? await writeProjects(input.content, { expectedRevision: input.expectedRevision })
+            : await appendProjects(input.content, input.section);
+        return {
+          text: JSON.stringify(
+            {
+              saved: true,
+              mode: input.mode,
+              revision: snap.revision,
+              charCount: snap.charCount,
+              updatedAt: snap.updatedAt,
+              filePath: snap.filePath,
+            },
+            null,
+            2,
+          ),
+        };
+      } catch (err) {
+        if (err instanceof MemoryConflictError) {
+          return {
+            text: JSON.stringify(
+              {
+                saved: false,
+                conflict: true,
+                error: err.message,
+                latest: err.latest,
+              },
+              null,
+              2,
+            ),
+          };
+        }
+        throw err;
+      }
     },
   });
 

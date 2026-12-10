@@ -657,3 +657,25 @@ export function parseQuotedUserMessage(text: string): ParsedQuotedUserMessage | 
     body,
   };
 }
+
+const STRONG_DECISION_RE =
+  /Needs Your Call|需要你拍板|待拍板|一键拍板|请拍板|等你拍板|需要你决策|待决策|需要你确认|待你确认|请确认(?:下一步|是否)|ready for your decision|your call\b|please confirm\b|which option\b|approve before\b/i;
+
+const OPTION_PAIR_RE =
+  /(?:Option\s*A[\s\S]{1,400}Option\s*B|方案\s*A[\s\S]{1,400}方案\s*B|选项\s*A[\s\S]{1,400}选项\s*B|\b1A\b[\s\S]{1,400}\b1B\b)/i;
+
+const NO_ACTION_RE = /无需回复|无需操作|no reply needed|no action needed/i;
+
+/**
+ * Returns true when an assistant reply asks the user to make a decision / choose
+ * between options / confirm before proceeding so the UI can show a lightweight
+ * read/unread marker on decision-bearing bubbles.
+ */
+export function isDecisionRequestMessage(text: string): boolean {
+  const trimmed = text.trim();
+  if (trimmed.length < 12) return false;
+  if (STRONG_DECISION_RE.test(trimmed)) return true;
+  if (OPTION_PAIR_RE.test(trimmed)) return true;
+  if (NO_ACTION_RE.test(trimmed)) return false;
+  return false;
+}

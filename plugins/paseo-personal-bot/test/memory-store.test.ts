@@ -9,6 +9,7 @@ import { reconcileLoadedRoutines } from "../server/routine-scheduler";
 import {
   appendMemory,
   appendProjects,
+  MemoryConflictError,
   readMemory,
   readProjects,
   redactMemorySecrets,
@@ -189,6 +190,52 @@ describe("Memory snapshots, Undo rollback, and Security guardrails", () => {
       assert.match(prompt, /Anti-Mixup & New-Direction Routing Guardrail/);
       assert.match(prompt, /Tiered Autonomy/);
       assert.match(prompt, /hot_graphv3/);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes concurrent appendProjects writes without losing updates and guards replace via expectedRevision", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pb-mem-lock-"));
+    try {
+      const initial = await readProjects(tmpDir);
+      assert.ok(initial.revision && initial.revision.length === 12);
+
+      // Fire 4 concurrent appends across simulated parallel project threads
+      await Promise.all([
+        appendProjects("Track A update", "Active Projects", tmpDir),
+        appendProjects("Track B update", "Active Projects", tmpDir),
+        appendProjects("Track C update", "Active Projects", tmpDir),
+        appendProjects("Track D update", "Active Projects", tmpDir),
+      ]);
+
+      const afterAppends = await readProjects(tmpDir);
+      assert.match(afterAppends.content, /Track A update/);
+      assert.match(afterAppends.content, /Track B update/);
+      assert.match(afterAppends.content, /Track C update/);
+      assert.match(afterAppends.content, /Track D update/);
+
+      // Stale expectedRevision must throw MemoryConflictError with latest snapshot
+      await assert.rejects(
+        () =>
+          writeProjects("# Stale overwrite\n", {
+            baseDir: tmpDir,
+            expectedRevision: initial.revision,
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof MemoryConflictError);
+          assert.equal(err.latest.revision, afterAppends.revision);
+          return true;
+        },
+      );
+
+      // Matching expectedRevision succeeds cleanly
+      const merged = await writeProjects(`${afterAppends.content}\n- Merged cleanly\n`, {
+        baseDir: tmpDir,
+        expectedRevision: afterAppends.revision,
+      });
+      assert.match(merged.content, /Merged cleanly/);
+      assert.notEqual(merged.revision, afterAppends.revision);
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

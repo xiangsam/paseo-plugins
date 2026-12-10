@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   fileUrlToDisplayPath,
   formatReplyQuotePreview,
+  isDecisionRequestMessage,
   parseFileUrlTarget,
   parseMarkdownBlocks,
   parseMarkdownInline,
@@ -305,5 +306,31 @@ describe("Markdown parser & auto-report readability", () => {
 
     // Normal user messages without a quote prefix return null
     assert.equal(parseQuotedUserMessage("直接回复，没有引用"), null);
+  });
+
+  it("detects decision-requesting assistant messages accurately without flagging routine status acks", () => {
+    assert.equal(
+      isDecisionRequestMessage(
+        "巡检确认两项 Needs Your Call 均尚未推进，现汇总供你一键拍板（直接回如 1A 2A 即可）",
+      ),
+      true,
+    );
+    assert.equal(
+      isDecisionRequestMessage(
+        "需要你拍板：Option A（推荐）先快进推 main；或 Option B 暂缓发版。",
+      ),
+      true,
+    );
+    assert.equal(
+      isDecisionRequestMessage("请确认下一步：方案 A 直接切灰度，方案 B 继续观察 24h。"),
+      true,
+    );
+    assert.equal(
+      isDecisionRequestMessage(
+        "已在 VM-8-247-tencentos 派发任务。无需回复，完成后会自动回报生效状态与集群概况。",
+      ),
+      false,
+    );
+    assert.equal(isDecisionRequestMessage("好的"), false);
   });
 });
