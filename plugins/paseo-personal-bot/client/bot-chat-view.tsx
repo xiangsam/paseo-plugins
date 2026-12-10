@@ -932,6 +932,77 @@ function withColorAlpha(color: string, alpha: number): string {
   return color;
 }
 
+/**
+ * Ultra-slim borderless worker status row embedded INSIDE a Vesper Inbox bubble
+ * (zero outer boxes between chat bubbles, while preserving live status & 1-tap navigation).
+ */
+const InlineBubbleDispatchRow = memo(function InlineBubbleDispatchRow({
+  data,
+  botHostId,
+  theme,
+  t,
+  onOpenWorker,
+}: {
+  data: DispatchCardData;
+  botHostId: string;
+  theme: PluginTheme;
+  t: TranslateFn;
+  onOpenWorker: (hostId: string, agentId: string) => void;
+}) {
+  const targetHostId = data.hostId || botHostId;
+  const liveStatus = useLiveWorkerStatus(targetHostId, data.agentId, data.status);
+  const statusColor = resolveStatusColor(liveStatus, theme.colors);
+
+  return (
+    <Pressable
+      onPress={() => onOpenWorker(targetHostId, data.agentId)}
+      style={({ pressed }) => ({
+        flexDirection: "row",
+        alignItems: "center",
+        gap: 6,
+        paddingVertical: 3,
+        paddingHorizontal: 4,
+        marginHorizontal: -4,
+        borderRadius: 6,
+        backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+      })}
+    >
+      <View
+        style={{
+          width: 6,
+          height: 6,
+          borderRadius: 999,
+          backgroundColor: statusColor,
+          flexShrink: 0,
+        }}
+      />
+      <Text
+        style={{
+          color: statusColor,
+          fontSize: 11,
+          fontWeight: "600",
+          flexShrink: 0,
+        }}
+      >
+        {formatStatusLabel(liveStatus, t)}
+      </Text>
+      <Text
+        numberOfLines={1}
+        ellipsizeMode="tail"
+        style={{
+          flex: 1,
+          minWidth: 0,
+          color: theme.colors.foregroundMuted,
+          fontSize: 11.5,
+        }}
+      >
+        {data.taskTitle}
+      </Text>
+      <Icon name="ArrowUpRight" size={11} color={theme.colors.foregroundMuted} />
+    </Pressable>
+  );
+});
+
 const USER_MESSAGE_PREVIEW_MAX_HEIGHT = 240;
 
 const UserMessageBlock = memo(function UserMessageBlock({
@@ -941,6 +1012,7 @@ const UserMessageBlock = memo(function UserMessageBlock({
   t,
   compact = false,
   pending = false,
+  inlineMeta = false,
   originLabel,
   originIsProject = true,
   onPressOrigin,
@@ -951,6 +1023,7 @@ const UserMessageBlock = memo(function UserMessageBlock({
   t: TranslateFn;
   compact?: boolean;
   pending?: boolean;
+  inlineMeta?: boolean;
   originLabel?: string;
   originIsProject?: boolean;
   onPressOrigin?: () => void;
@@ -1040,6 +1113,99 @@ const UserMessageBlock = memo(function UserMessageBlock({
   const quotedMessage = parseQuotedUserMessage(text);
   const displayBody = quotedMessage ? quotedMessage.body : text;
 
+  const metaRow =
+    originLabel || quotedMessage ? (
+      <View
+        {...(Platform.OS === "web"
+          ? ({ dataSet: { pbReplyQuote: "1" } } as Record<string, unknown>)
+          : {})}
+        style={
+          inlineMeta
+            ? {
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 5,
+                marginBottom: 6,
+                paddingBottom: 5,
+                borderBottomWidth: 1,
+                borderBottomColor: withColorAlpha(theme.colors.border, 0.4),
+              }
+            : {
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "flex-end",
+                gap: 5,
+                marginBottom: 4,
+                paddingHorizontal: 4,
+                maxWidth: compact ? 280 : 420,
+              }
+        }
+      >
+        {originLabel ? (
+          <Pressable
+            onPress={onPressOrigin}
+            hitSlop={4}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 2.5,
+              flexShrink: 0,
+              opacity: pressed ? 1 : 0.84,
+            })}
+          >
+            <Icon
+              name={originIsProject ? "Hash" : "MessageSquare"}
+              size={10.5}
+              color={theme.colors.accent}
+            />
+            <Text
+              style={{
+                color: theme.colors.accent,
+                fontSize: 11,
+                fontWeight: "600",
+              }}
+            >
+              {originLabel}
+            </Text>
+          </Pressable>
+        ) : null}
+        {originLabel && quotedMessage ? (
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, opacity: 0.45 }}>
+            ·
+          </Text>
+        ) : null}
+        {quotedMessage ? (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              gap: 4,
+              flexShrink: 1,
+              minWidth: 0,
+              opacity: 0.62,
+            }}
+          >
+            <Icon name="CornerUpLeft" size={10.5} color={theme.colors.foregroundMuted} />
+            <Text
+              numberOfLines={1}
+              style={[
+                {
+                  flexShrink: 1,
+                  minWidth: 0,
+                  color: theme.colors.foregroundMuted,
+                  fontSize: 11.5,
+                  lineHeight: 15,
+                },
+                typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
+              ]}
+            >
+              {quotedMessage.quote}
+            </Text>
+          </View>
+        ) : null}
+      </View>
+    ) : null;
+
   return (
     <View
       style={{
@@ -1048,85 +1214,7 @@ const UserMessageBlock = memo(function UserMessageBlock({
         opacity: pending ? 0.85 : 1,
       }}
     >
-      {originLabel || quotedMessage ? (
-        <View
-          {...(Platform.OS === "web"
-            ? ({ dataSet: { pbReplyQuote: "1" } } as Record<string, unknown>)
-            : {})}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "flex-end",
-            gap: 5,
-            marginBottom: 4,
-            paddingHorizontal: 4,
-            maxWidth: compact ? 280 : 420,
-          }}
-        >
-          {originLabel ? (
-            <Pressable
-              onPress={onPressOrigin}
-              hitSlop={4}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 2.5,
-                flexShrink: 0,
-                opacity: pressed ? 1 : 0.76,
-              })}
-            >
-              <Icon
-                name={originIsProject ? "Hash" : "MessageSquare"}
-                size={10.5}
-                color={theme.colors.accent}
-              />
-              <Text
-                style={{
-                  color: theme.colors.accent,
-                  fontSize: 11,
-                  fontWeight: "500",
-                }}
-              >
-                {originLabel}
-              </Text>
-            </Pressable>
-          ) : null}
-          {originLabel && quotedMessage ? (
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, opacity: 0.4 }}>
-              ·
-            </Text>
-          ) : null}
-          {quotedMessage ? (
-            <View
-              style={{
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                flexShrink: 1,
-                minWidth: 0,
-                opacity: 0.56,
-              }}
-            >
-              <Icon name="CornerUpLeft" size={11} color={theme.colors.foregroundMuted} />
-              <Text
-                numberOfLines={1}
-                style={[
-                  {
-                    flexShrink: 1,
-                    minWidth: 0,
-                    color: theme.colors.foregroundMuted,
-                    fontSize: 11.5,
-                    lineHeight: 16,
-                  },
-                  typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
-                ]}
-              >
-                {quotedMessage.quote}
-              </Text>
-            </View>
-          ) : null}
-        </View>
-      ) : null}
+      {!inlineMeta ? metaRow : null}
       <View
         testID="user-message"
         style={{
@@ -1152,6 +1240,7 @@ const UserMessageBlock = memo(function UserMessageBlock({
               overflow: "hidden",
             }}
           >
+          {inlineMeta ? metaRow : null}
           <View
             style={
               overflows && !expanded
@@ -1252,6 +1341,9 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   originLabel,
   originIsProject = true,
   onPressOrigin,
+  wakeTag,
+  attachedDispatches,
+  botHostId,
   entityIndex,
   onOpenAgent,
   onOpenWorkspace,
@@ -1270,6 +1362,9 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   originLabel?: string;
   originIsProject?: boolean;
   onPressOrigin?: () => void;
+  wakeTag?: string;
+  attachedDispatches?: readonly DispatchCardData[];
+  botHostId?: string;
   entityIndex?: MarkdownEntityIndex;
   onOpenAgent?: (hostId: string, agentId: string) => void;
   onOpenWorkspace?: (hostId: string, workspaceId: string) => void;
@@ -1280,8 +1375,115 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   const showReply = Boolean(onReply && displayText.trim().length > 0);
   const showBubble = compact || bubbleMode;
   const unreadDecision = isDecision && !decisionRead;
-  // Keep action bar always visible on unread decision messages so the user can mark read in 1 click
-  const useWebHoverHide = Platform.OS === "web" && !compact && !unreadDecision;
+  // In bubble mode, actions tuck neatly inside the bubble footer; outside bubble mode, use hover reveal
+  const useWebHoverHide = Platform.OS === "web" && !compact && !showBubble && !unreadDecision;
+  const hasActions = Boolean((showReply && onReply) || (isDecision && onToggleDecisionRead));
+  const hasDispatches = Boolean(attachedDispatches && attachedDispatches.length > 0 && onOpenAgent);
+
+  const actionsRow = hasActions ? (
+    <View
+      testID={useWebHoverHide ? "pb-msg-actions" : undefined}
+      style={{
+        flexDirection: "row",
+        alignItems: "center",
+        justifyContent: showBubble
+          ? isDecision && onToggleDecisionRead
+            ? "space-between"
+            : "flex-end"
+          : compact
+            ? "flex-end"
+            : "flex-start",
+        gap: 8,
+        ...(showBubble
+          ? {
+              marginTop: 8,
+              paddingTop: 6,
+              borderTopWidth: 1,
+              borderTopColor: withColorAlpha(theme.colors.border, 0.32),
+            }
+          : {}),
+        ...(useWebHoverHide ? {} : unreadDecision ? { opacity: 0.96 } : { opacity: showBubble ? 0.72 : 0.55 }),
+      }}
+    >
+      {isDecision && onToggleDecisionRead ? (
+        <Pressable
+          onPress={onToggleDecisionRead}
+          hitSlop={4}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 5,
+            paddingHorizontal: unreadDecision ? 8 : 4,
+            paddingVertical: unreadDecision ? 2.5 : 1.5,
+            borderRadius: 999,
+            borderWidth: unreadDecision ? 1 : 0,
+            borderColor: unreadDecision
+              ? withColorAlpha(theme.colors.statusWarning, 0.65)
+              : "transparent",
+            backgroundColor: unreadDecision
+              ? pressed
+                ? theme.colors.surface2
+                : withColorAlpha(theme.colors.statusWarning, 0.08)
+              : pressed
+                ? theme.colors.surface2
+                : "transparent",
+          })}
+        >
+          {unreadDecision ? (
+            <View
+              style={{
+                width: 6,
+                height: 6,
+                borderRadius: 999,
+                backgroundColor: theme.colors.statusWarning,
+              }}
+            />
+          ) : (
+            <Icon name="Check" size={11} color={theme.colors.statusSuccess} />
+          )}
+          <Text
+            style={{
+              color: unreadDecision
+                ? theme.colors.statusWarning
+                : theme.colors.foregroundMuted,
+              fontSize: 11,
+              fontWeight: unreadDecision ? "600" : "400",
+            }}
+          >
+            {unreadDecision
+              ? `${t("decisionPendingBadge" as never)} · ${t("decisionMarkReadAction" as never)}`
+              : t("decisionReadBadge" as never)}
+          </Text>
+        </Pressable>
+      ) : null}
+
+      {showReply && onReply ? (
+        <Pressable
+          onPress={() =>
+            onReply({
+              role: "assistant",
+              preview: formatReplyQuotePreview(displayText, 96),
+            })
+          }
+          hitSlop={4}
+          style={({ pressed }) => ({
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 4,
+            paddingHorizontal: 4,
+            paddingVertical: 1,
+            borderRadius: 6,
+            ...(pressed ? { opacity: 1 } : {}),
+          })}
+        >
+          <Icon name="CornerUpLeft" size={11} color={theme.colors.foregroundMuted} />
+          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+            {t("replyAction")}
+          </Text>
+        </Pressable>
+      ) : null}
+    </View>
+  ) : null;
 
   return (
     <View
@@ -1324,134 +1526,103 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
               }
         }
       >
-        {originLabel ? (
-          <Pressable
-            onPress={onPressOrigin}
-            hitSlop={4}
-            style={({ pressed }) => ({
-              alignSelf: "flex-start",
+        {originLabel || wakeTag ? (
+          <View
+            style={{
               flexDirection: "row",
               alignItems: "center",
-              gap: 3,
+              flexWrap: "wrap",
+              gap: 5,
               marginBottom: 6,
-              opacity: pressed ? 1 : 0.78,
-            })}
+            }}
           >
-            <Icon
-              name={originIsProject ? "Hash" : "MessageSquare"}
-              size={10.5}
-              color={theme.colors.accent}
-            />
-            <Text
-              style={{
-                color: theme.colors.accent,
-                fontSize: 11.5,
-                fontWeight: "600",
-                letterSpacing: 0.1,
-              }}
-            >
-              {originLabel}
-            </Text>
-          </Pressable>
-        ) : null}
-        <MarkdownView
-          text={displayText}
-          theme={theme}
-          typography={typography}
-          entityIndex={entityIndex}
-          onOpenAgent={onOpenAgent}
-          onOpenWorkspace={onOpenWorkspace}
-          onOpenFile={onOpenFile}
-        />
-      </View>
-      {(showReply && onReply) || (isDecision && onToggleDecisionRead) ? (
-        <View
-          testID={useWebHoverHide ? "pb-msg-actions" : undefined}
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: compact ? "flex-end" : "flex-start",
-            gap: 8,
-            ...(useWebHoverHide ? {} : unreadDecision ? { opacity: 0.95 } : { opacity: 0.55 }),
-          }}
-        >
-          {isDecision && onToggleDecisionRead ? (
-            <Pressable
-              onPress={onToggleDecisionRead}
-              hitSlop={4}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 5,
-                paddingHorizontal: unreadDecision ? 8 : 5,
-                paddingVertical: unreadDecision ? 2.5 : 1.5,
-                borderRadius: 999,
-                borderWidth: unreadDecision ? 1 : 0,
-                borderColor: unreadDecision ? theme.colors.statusWarning : "transparent",
-                backgroundColor: unreadDecision
-                  ? pressed
-                    ? theme.colors.surface2
-                    : theme.colors.surface1
-                  : pressed
-                    ? theme.colors.surface2
-                    : "transparent",
-              })}
-            >
-              {unreadDecision ? (
-                <View
-                  style={{
-                    width: 6,
-                    height: 6,
-                    borderRadius: 999,
-                    backgroundColor: theme.colors.statusWarning,
-                  }}
+            {originLabel ? (
+              <Pressable
+                onPress={onPressOrigin}
+                hitSlop={4}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 3,
+                  opacity: pressed ? 1 : 0.82,
+                })}
+              >
+                <Icon
+                  name={originIsProject ? "Hash" : "MessageSquare"}
+                  size={10.5}
+                  color={theme.colors.accent}
                 />
-              ) : (
-                <Icon name="Check" size={11} color={theme.colors.statusSuccess} />
-              )}
+                <Text
+                  style={{
+                    color: theme.colors.accent,
+                    fontSize: 11.5,
+                    fontWeight: "600",
+                    letterSpacing: 0.1,
+                  }}
+                >
+                  {originLabel}
+                </Text>
+              </Pressable>
+            ) : null}
+            {originLabel && wakeTag ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11, opacity: 0.4 }}>
+                ·
+              </Text>
+            ) : null}
+            {wakeTag ? (
               <Text
+                numberOfLines={1}
                 style={{
-                  color: unreadDecision
-                    ? theme.colors.statusWarning
-                    : theme.colors.foregroundMuted,
+                  color: theme.colors.foregroundMuted,
                   fontSize: 11,
-                  fontWeight: unreadDecision ? "600" : "400",
+                  opacity: 0.68,
+                  flexShrink: 1,
                 }}
               >
-                {unreadDecision
-                  ? `${t("decisionPendingBadge" as never)} · ${t("decisionMarkReadAction" as never)}`
-                  : t("decisionReadBadge" as never)}
+                {wakeTag}
               </Text>
-            </Pressable>
-          ) : null}
+            ) : null}
+          </View>
+        ) : null}
 
-          {showReply && onReply ? (
-            <Pressable
-              onPress={() =>
-                onReply({
-                  role: "assistant",
-                  preview: formatReplyQuotePreview(displayText, 96),
-                })
-              }
-              hitSlop={4}
-              style={({ pressed }) => ({
-                flexDirection: "row",
-                alignItems: "center",
-                gap: 4,
-                paddingHorizontal: 4,
-                paddingVertical: 1,
-                borderRadius: 6,
-                ...(pressed ? { opacity: 1 } : {}),
-              })}
-            >
-              <Icon name="CornerUpLeft" size={11} color={theme.colors.foregroundMuted} />
-              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-                {t("replyAction")}
-              </Text>
-            </Pressable>
-          ) : null}
-        </View>
-      ) : null}
+        {displayText.trim().length > 0 ? (
+          <MarkdownView
+            text={displayText}
+            theme={theme}
+            typography={typography}
+            entityIndex={entityIndex}
+            onOpenAgent={onOpenAgent}
+            onOpenWorkspace={onOpenWorkspace}
+            onOpenFile={onOpenFile}
+          />
+        ) : null}
+
+        {hasDispatches ? (
+          <View
+            style={{
+              marginTop: displayText.trim().length > 0 ? 8 : 0,
+              paddingTop: displayText.trim().length > 0 ? 6 : 0,
+              borderTopWidth: displayText.trim().length > 0 ? 1 : 0,
+              borderTopColor: withColorAlpha(theme.colors.border, 0.35),
+              gap: 2,
+            }}
+          >
+            {attachedDispatches!.map((d, idx) => (
+              <InlineBubbleDispatchRow
+                key={`${d.agentId}-${idx}`}
+                data={d}
+                botHostId={botHostId || ""}
+                theme={theme}
+                t={t}
+                onOpenWorker={onOpenAgent!}
+              />
+            ))}
+          </View>
+        ) : null}
+
+        {showBubble ? actionsRow : null}
+      </View>
+      {!showBubble ? actionsRow : null}
     </View>
   );
 });
@@ -2583,7 +2754,12 @@ export function BotChatView({
     return list;
   }, [activeBotAgentId, chat.agent?.pendingPermissions, isUnifiedInbox, unifiedSiblingFeeds]);
 
-  const blocks = useMemo<MergedChatFeedBlock[]>(() => {
+  type InboxFoldedBlock = MergedChatFeedBlock & {
+    attachedDispatches?: DispatchCardData[];
+    attachedWakeTag?: string;
+  };
+
+  const blocks = useMemo<InboxFoldedBlock[]>(() => {
     let raw: MergedChatFeedBlock[];
     if (isUnifiedInbox && unifiedSiblingFeeds && activeBotAgentId) {
       const primaryMeta: ThreadFeedSourceMeta = {
@@ -2618,33 +2794,104 @@ export function BotChatView({
     } else {
       raw = groupTimelineEntries(chat.entries);
     }
-    // Keep Inbox as a pure, uncluttered bubble chat review feed:
-    // 1) Hide raw tool calls & reasoning groups (viewable by tapping `# project`).
-    // 2) Fold any worker/sync wake banner that follows a dispatch row from the same
-    //    thread (even when an activity group previously sat between them).
+
+    // Pure-bubble Inbox mode:
+    // Every visible item in Inbox is strictly a User bubble (right) or Vesper bubble (left).
+    // Hide raw tool/reasoning activity groups, and fold each thread's dispatch cards and
+    // system wake banners directly INSIDE the corresponding Vesper bubble!
     if (isInboxView) {
-      const cleaned: MergedChatFeedBlock[] = [];
+      const pendingDispatchesByThread = new Map<string, DispatchCardData[]>();
+      const pendingWakeByThread = new Map<string, string>();
+      const result: InboxFoldedBlock[] = [];
+
+      const formatWakeTag = (wake: NonNullable<ReturnType<typeof parseSystemWakeBanner>>): string => {
+        if (wake.kind === "routine") {
+          return wake.summary ? `${t("autoRoutineBannerLabel")} · ${wake.summary}` : t("autoRoutineBannerLabel");
+        }
+        if (wake.kind === "heartbeat") return t("autoHeartbeatBannerLabel");
+        if (wake.kind === "sync") return t("autoSyncBannerLabel");
+        return t("autoWakeBannerLabel");
+      };
+
+      const pushDispatch = (threadKey: string, data: DispatchCardData) => {
+        const list = pendingDispatchesByThread.get(threadKey) ?? [];
+        // Deduplicate by agentId within the same turn, keeping latest status
+        const existingIdx = list.findIndex((d) => d.agentId === data.agentId);
+        if (existingIdx >= 0) list[existingIdx] = data;
+        else list.push(data);
+        pendingDispatchesByThread.set(threadKey, list);
+      };
+
       for (const b of raw) {
         if (b.kind === "activity_group") continue;
+        const threadKey = b.sourceThread?.agentId ?? "__primary__";
+
+        if (b.kind === "dispatch") {
+          pushDispatch(threadKey, b.data);
+          continue;
+        }
+
         if (b.kind === "user") {
           const wake = parseSystemWakeBanner(b.text);
-          if (shouldFoldSystemWakeIntoDispatch(wake)) {
-            const prev = cleaned[cleaned.length - 1];
-            if (
-              prev &&
-              prev.kind === "dispatch" &&
-              prev.sourceThread?.agentId === b.sourceThread?.agentId
-            ) {
-              continue;
+          if (wake) {
+            if (!shouldFoldSystemWakeIntoDispatch(wake) || !pendingDispatchesByThread.has(threadKey)) {
+              pendingWakeByThread.set(threadKey, formatWakeTag(wake));
             }
+            continue;
           }
+          // Real user message — flush any orphan pending dispatches for this thread as a bubble first
+          const orphanDispatches = pendingDispatchesByThread.get(threadKey);
+          if (orphanDispatches && orphanDispatches.length > 0) {
+            pendingDispatchesByThread.delete(threadKey);
+            const orphanWake = pendingWakeByThread.get(threadKey);
+            pendingWakeByThread.delete(threadKey);
+            result.push({
+              kind: "assistant",
+              key: `${b.key}-pre-dispatch`,
+              text: "",
+              sourceThread: b.sourceThread,
+              attachedDispatches: orphanDispatches,
+              ...(orphanWake ? { attachedWakeTag: orphanWake } : {}),
+            });
+          }
+          result.push(b);
+          continue;
         }
-        cleaned.push(b);
+
+        if (b.kind === "assistant") {
+          const dispatches = pendingDispatchesByThread.get(threadKey);
+          pendingDispatchesByThread.delete(threadKey);
+          const wakeTag = pendingWakeByThread.get(threadKey);
+          pendingWakeByThread.delete(threadKey);
+          result.push({
+            ...b,
+            ...(dispatches && dispatches.length > 0 ? { attachedDispatches: dispatches } : {}),
+            ...(wakeTag ? { attachedWakeTag: wakeTag } : {}),
+          });
+        }
       }
-      return cleaned;
+
+      // Flush any trailing in-flight dispatches (before Vesper finishes streaming its reply)
+      // as a clean Vesper bubble so nothing ever renders outside bubbles!
+      for (const [threadKey, dispatches] of pendingDispatchesByThread.entries()) {
+        if (dispatches.length === 0) continue;
+        const sample = raw.find((r) => (r.sourceThread?.agentId ?? "__primary__") === threadKey);
+        const wakeTag = pendingWakeByThread.get(threadKey);
+        pendingWakeByThread.delete(threadKey);
+        result.push({
+          kind: "assistant",
+          key: `trailing-dispatch-${threadKey}-${dispatches[0]!.agentId}`,
+          text: "",
+          sourceThread: sample?.sourceThread,
+          attachedDispatches: dispatches,
+          ...(wakeTag ? { attachedWakeTag: wakeTag } : {}),
+        });
+      }
+
+      return result;
     }
     return raw;
-  }, [activeBotAgentId, activeThread?.title, botName, chat.entries, isInboxView, isUnifiedInbox, unifiedSiblingFeeds]);
+  }, [activeBotAgentId, activeThread?.title, botName, chat.entries, isInboxView, isUnifiedInbox, t, unifiedSiblingFeeds]);
 
   const decisionKeys = useMemo(() => {
     const keys: string[] = [];
@@ -2702,9 +2949,8 @@ export function BotChatView({
   const effectiveEntityIndex = useMemo<MarkdownEntityIndex | undefined>(() => {
     const mergedAgents = new Map(entityIndex?.agentsByKey ?? []);
     let added = false;
-    for (const block of blocks) {
-      if (block.kind !== "dispatch" || !block.data?.agentId) continue;
-      const d = block.data;
+    const indexDispatch = (d: DispatchCardData) => {
+      if (!d?.agentId) return;
       const prev = mergedAgents.get(d.agentId);
       const next = {
         agentId: d.agentId,
@@ -2719,6 +2965,16 @@ export function BotChatView({
         if (d.agentId.length >= 8) mergedAgents.set(d.agentId.slice(0, 8), next);
         if (d.agentId.length >= 7) mergedAgents.set(d.agentId.slice(0, 7), next);
         added = true;
+      }
+    };
+    for (const block of blocks) {
+      if (block.kind === "dispatch" && block.data) {
+        indexDispatch(block.data);
+      }
+      if (block.attachedDispatches) {
+        for (const d of block.attachedDispatches) {
+          indexDispatch(d);
+        }
       }
     }
     if (!added) return entityIndex;
@@ -3719,6 +3975,7 @@ export function BotChatView({
                   typography={typography}
                   t={t}
                   compact={compact}
+                  inlineMeta={isInboxView}
                   originLabel={isSystemWake ? undefined : originLabel || undefined}
                   originIsProject={originIsProject}
                   onPressOrigin={isSystemWake ? undefined : handlePressOrigin}
@@ -3747,26 +4004,33 @@ export function BotChatView({
                   originLabel={originLabel || undefined}
                   originIsProject={originIsProject}
                   onPressOrigin={handlePressOrigin}
+                  wakeTag={block.attachedWakeTag}
+                  attachedDispatches={block.attachedDispatches}
+                  botHostId={botHostId}
                   entityIndex={effectiveEntityIndex}
                   onOpenAgent={onOpenWorker}
                   onOpenWorkspace={onOpenWorkspace}
                   onOpenFile={onOpenFile}
-                  onReply={(target) => {
-                    const decisionPatch = isDecision ? { decisionBlockKey: block.key } : {};
-                    if (isUnifiedInbox && src && src.threadKind !== "general") {
-                      setReplyQuote({
-                        ...target,
-                        ...decisionPatch,
-                        targetAgentId: src.agentId,
-                        targetThreadTitle: originLabel,
-                      });
-                    } else {
-                      setReplyQuote({
-                        ...target,
-                        ...decisionPatch,
-                      });
-                    }
-                  }}
+                  onReply={
+                    block.text.trim().length > 0
+                      ? (target) => {
+                          const decisionPatch = isDecision ? { decisionBlockKey: block.key } : {};
+                          if (isUnifiedInbox && src && src.threadKind !== "general") {
+                            setReplyQuote({
+                              ...target,
+                              ...decisionPatch,
+                              targetAgentId: src.agentId,
+                              targetThreadTitle: originLabel,
+                            });
+                          } else {
+                            setReplyQuote({
+                              ...target,
+                              ...decisionPatch,
+                            });
+                          }
+                        }
+                      : undefined
+                  }
                 />
               );
             }
