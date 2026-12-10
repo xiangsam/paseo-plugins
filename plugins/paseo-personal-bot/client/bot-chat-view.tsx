@@ -4037,17 +4037,35 @@ export function BotChatView({
 
       {replyQuote ? (
         <View
-          style={{
-            marginBottom: 6,
-            borderRadius: 10,
-            backgroundColor: theme.colors.surface1,
-            paddingHorizontal: 10,
-            paddingVertical: 5,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-          }}
+          style={[
+            {
+              marginBottom: 6,
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: isDarkSurfaceColor(theme.colors.surface0)
+                ? "rgba(255, 255, 255, 0.072)"
+                : "rgba(15, 23, 42, 0.085)",
+              backgroundColor: withColorAlpha(
+                theme.colors.surface1,
+                isDarkSurfaceColor(theme.colors.surface0) ? 0.56 : 0.74,
+              ),
+              paddingHorizontal: 10,
+              paddingVertical: 5.5,
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            },
+            Platform.OS === "web"
+              ? ({
+                  backdropFilter: "blur(20px) saturate(160%)",
+                  WebkitBackdropFilter: "blur(20px) saturate(160%)",
+                  boxShadow: isDarkSurfaceColor(theme.colors.surface0)
+                    ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.09)"
+                    : "inset 0 0.5px 0 rgba(255, 255, 255, 0.88)",
+                } as Record<string, unknown>)
+              : null,
+          ]}
         >
           <View style={{ flex: 1, minWidth: 0, flexDirection: "row", alignItems: "center", gap: 6 }}>
             <Icon name="CornerUpLeft" size={12} color={theme.colors.foregroundMuted} />
@@ -4088,19 +4106,35 @@ export function BotChatView({
 
       {hasMessages && unreadDecisionKeys.length > 0 ? (
         <View
-          style={{
-            marginBottom: 6,
-            paddingHorizontal: 10,
-            paddingVertical: 5,
-            borderRadius: 10,
-            borderWidth: 1,
-            borderColor: theme.colors.border,
-            backgroundColor: theme.colors.surface1,
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "space-between",
-            gap: 8,
-          }}
+          style={[
+            {
+              marginBottom: 6,
+              paddingHorizontal: 10,
+              paddingVertical: 5.5,
+              borderRadius: 12,
+              borderWidth: 1,
+              borderColor: isDarkSurfaceColor(theme.colors.surface0)
+                ? "rgba(255, 255, 255, 0.072)"
+                : "rgba(15, 23, 42, 0.085)",
+              backgroundColor: withColorAlpha(
+                theme.colors.surface1,
+                isDarkSurfaceColor(theme.colors.surface0) ? 0.56 : 0.74,
+              ),
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+            },
+            Platform.OS === "web"
+              ? ({
+                  backdropFilter: "blur(20px) saturate(160%)",
+                  WebkitBackdropFilter: "blur(20px) saturate(160%)",
+                  boxShadow: isDarkSurfaceColor(theme.colors.surface0)
+                    ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.09)"
+                    : "inset 0 0.5px 0 rgba(255, 255, 255, 0.88)",
+                } as Record<string, unknown>)
+              : null,
+          ]}
         >
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
             <View
@@ -4717,23 +4751,39 @@ export function BotChatView({
       >
         {showScrollBottom ? (
           <Pressable
+            testID="scroll-to-bottom-button"
             onPress={() => scrollToBottom(true)}
             accessibilityLabel="Scroll to latest message"
-            style={({ pressed }) => ({
-              position: "absolute",
-              top: -36,
-              alignSelf: "center",
-              width: 30,
-              height: 30,
-              borderRadius: 999,
-              borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
-              alignItems: "center",
-              justifyContent: "center",
-              opacity: pressed ? 0.9 : 0.94,
-              zIndex: 40,
-            })}
+            style={({ pressed }) => [
+              {
+                position: "absolute",
+                top: -36,
+                alignSelf: "center",
+                width: 30,
+                height: 30,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: isDarkSurfaceColor(theme.colors.surface0)
+                  ? "rgba(255, 255, 255, 0.085)"
+                  : "rgba(15, 23, 42, 0.09)",
+                backgroundColor: withColorAlpha(
+                  pressed ? theme.colors.surface2 : theme.colors.surface1,
+                  isDarkSurfaceColor(theme.colors.surface0) ? 0.62 : 0.76,
+                ),
+                alignItems: "center",
+                justifyContent: "center",
+                zIndex: 40,
+              },
+              Platform.OS === "web"
+                ? ({
+                    backdropFilter: "blur(22px) saturate(165%)",
+                    WebkitBackdropFilter: "blur(22px) saturate(165%)",
+                    boxShadow: isDarkSurfaceColor(theme.colors.surface0)
+                      ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.12), 0 8px 22px -8px rgba(0, 0, 0, 0.54)"
+                      : "inset 0 0.5px 0 rgba(255, 255, 255, 0.90), 0 6px 18px -8px rgba(15, 23, 42, 0.12)",
+                  } as Record<string, unknown>)
+                : null,
+            ]}
           >
             <Icon name="ArrowDown" size={14} color={theme.colors.foreground} />
           </Pressable>

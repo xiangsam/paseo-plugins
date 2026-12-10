@@ -251,14 +251,36 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
 
   return (
     <View
-      style={{
-        marginBottom: 8,
-        borderRadius: expanded ? 16 : 18,
-        borderWidth: 1,
-        borderColor: waitingCount > 0 ? theme.colors.statusWarning : theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        overflow: "hidden",
-      }}
+      style={[
+        {
+          alignSelf: expanded ? "stretch" : "flex-start",
+          width: expanded ? "100%" : undefined,
+          maxWidth: "100%",
+          marginBottom: 8,
+          borderRadius: expanded ? 16 : 999,
+          borderWidth: 1,
+          borderColor:
+            waitingCount > 0
+              ? withAlpha(theme.colors.statusWarning, 0.45)
+              : dark
+                ? "rgba(255, 255, 255, 0.085)"
+                : "rgba(15, 23, 42, 0.085)",
+          backgroundColor: withAlpha(theme.colors.surface2, dark ? 0.42 : 0.78),
+          overflow: "hidden",
+        },
+        Platform.OS === "web"
+          ? ({
+              backgroundImage: dark
+                ? "linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, transparent 62%)"
+                : "linear-gradient(180deg, rgba(255, 255, 255, 0.65) 0%, transparent 62%)",
+              backdropFilter: "blur(22px) saturate(165%)",
+              WebkitBackdropFilter: "blur(22px) saturate(165%)",
+              boxShadow: dark
+                ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.11), 0 8px 24px -12px rgba(0, 0, 0, 0.52)"
+                : "inset 0 0.5px 0 rgba(255, 255, 255, 0.92), 0 6px 18px -10px rgba(15, 23, 42, 0.10)",
+            } as Record<string, unknown>)
+          : null,
+      ]}
     >
       <Pressable
         onPress={() => setExpanded((e) => !e)}
@@ -268,11 +290,24 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
           justifyContent: "space-between",
           gap: 8,
           paddingHorizontal: 11,
-          paddingVertical: 7,
-          backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+          paddingVertical: expanded ? 7 : 5.5,
+          backgroundColor: pressed
+            ? dark
+              ? "rgba(255, 255, 255, 0.06)"
+              : "rgba(15, 23, 42, 0.05)"
+            : "transparent",
         })}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 0 }}>
+        <View
+          style={{
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 7,
+            flex: expanded ? 1 : undefined,
+            minWidth: 0,
+            flexShrink: 1,
+          }}
+        >
           <StripRadarDot
             color={waitingCount > 0 ? theme.colors.statusWarning : theme.colors.accent}
             size={5.5}
@@ -311,7 +346,7 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
         <View
           style={{
             borderTopWidth: 1,
-            borderTopColor: theme.colors.border,
+            borderTopColor: dark ? "rgba(255, 255, 255, 0.065)" : "rgba(15, 23, 42, 0.075)",
             paddingHorizontal: 8,
             paddingVertical: 6,
             gap: 4,
@@ -433,18 +468,37 @@ export const QueuedMessagesStrip = memo(function QueuedMessagesStrip({
   onResume: () => void;
 }) {
   if (items.length === 0) return null;
+  const dark = isDarkSurface(theme.colors.surface0);
 
   return (
     <View
-      style={{
-        marginBottom: 8,
-        borderRadius: 11,
-        borderWidth: 1,
-        borderColor: pausedOnError ? theme.colors.statusWarning : theme.colors.border,
-        backgroundColor: theme.colors.surface1,
-        padding: 8,
-        gap: 6,
-      }}
+      style={[
+        {
+          marginBottom: 8,
+          borderRadius: 12,
+          borderWidth: 1,
+          borderColor: pausedOnError
+            ? withAlpha(theme.colors.statusWarning, 0.48)
+            : dark
+              ? "rgba(255, 255, 255, 0.072)"
+              : "rgba(15, 23, 42, 0.085)",
+          backgroundColor: withAlpha(theme.colors.surface1, dark ? 0.58 : 0.76),
+          padding: 8,
+          gap: 6,
+        },
+        Platform.OS === "web"
+          ? ({
+              backgroundImage: dark
+                ? "linear-gradient(180deg, rgba(255, 255, 255, 0.03) 0%, transparent 52%)"
+                : "linear-gradient(180deg, rgba(255, 255, 255, 0.58) 0%, transparent 52%)",
+              backdropFilter: "blur(22px) saturate(165%)",
+              WebkitBackdropFilter: "blur(22px) saturate(165%)",
+              boxShadow: dark
+                ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.09), 0 8px 24px -12px rgba(0, 0, 0, 0.50)"
+                : "inset 0 0.5px 0 rgba(255, 255, 255, 0.90), 0 6px 18px -10px rgba(15, 23, 42, 0.10)",
+            } as Record<string, unknown>)
+          : null,
+      ]}
     >
       <View
         style={{
