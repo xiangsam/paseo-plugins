@@ -334,6 +334,20 @@ describe("Markdown parser & auto-report readability", () => {
       ),
       false,
     );
+    // Passive Elevator Brief footer ("Needs your call? 无需回复...") must NOT trigger unread decision badge!
+    assert.equal(
+      isDecisionRequestMessage(
+        "已拉通 #sft 与 #hot_graphv3。\n\nNeeds your call? 无需回复，等只读盘点跑完后，我把逐字段精简清单与「仅改图谱输入 vs 图谱+SFT 同步改」方案一并带回来给你拍板。",
+      ),
+      false,
+    );
+    // Active Option A/B choice still triggers even when mentioning passive fallback for "if not changing"
+    assert.equal(
+      isDecisionRequestMessage(
+        "是否需要拍板：Worker 当前空闲，若暂不继续改动无需回复；如需立刻推进优化，请告诉我走 方案 A（推荐）：上游补全摘要，还是 方案 B：放宽兜底。",
+      ),
+      true,
+    );
     assert.equal(isDecisionRequestMessage("好的"), false);
   });
 

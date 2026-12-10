@@ -659,12 +659,16 @@ export function parseQuotedUserMessage(text: string): ParsedQuotedUserMessage | 
 }
 
 const STRONG_DECISION_RE =
-  /Needs Your Call|需要你拍板|待拍板|一键拍板|请拍板|等你拍板|需要你决策|待决策|需要你确认|待你确认|请确认(?:下一步|是否)|ready for your decision|your call\b|please confirm\b|which option\b|approve before\b/i;
+  /Needs Your Call(?!\??\s*(?:\*{0,2}\s*)?(?:无需|不用|暂无|不需要|no\s+(?:reply|action)\s+needed|none\b))|需要你拍板|待拍板|一键拍板|请拍板|等你拍板|需要你决策|待决策|需要你确认|待你确认|请确认(?:下一步|是否)|ready for your decision|please confirm\b|which option\b|approve before\b/i;
 
 const OPTION_PAIR_RE =
   /(?:Option\s*A[\s\S]{1,400}Option\s*B|方案\s*A[\s\S]{1,400}方案\s*B|选项\s*A[\s\S]{1,400}选项\s*B|\b1A\b[\s\S]{1,400}\b1B\b)/i;
 
-const NO_ACTION_RE = /无需回复|无需操作|no reply needed|no action needed/i;
+const PASSIVE_NO_ACTION_CALL_RE =
+  /(?:(?:\*{0,2})Needs\s+your\s+call\??(?:\*{0,2})|是否需要拍板[：:]?|需要你拍板吗[？?]?)\s*(?:[：:—–-]\s*)?(?:无需回复|不用回复|无需操作|暂无需|不需要回复|不需要操作|暂无|no\s+(?:reply|action)\s+needed|none\b)/i;
+
+const NO_ACTION_RE =
+  /(?:^|[\n。；！!]\s*)(?:无需回复|不用回复|无需操作|暂无需回复|no\s+reply\s+needed|no\s+action\s+needed)/i;
 
 /**
  * Returns true when an assistant reply asks the user to make a decision / choose
@@ -674,9 +678,9 @@ const NO_ACTION_RE = /无需回复|无需操作|no reply needed|no action needed
 export function isDecisionRequestMessage(text: string): boolean {
   const trimmed = text.trim();
   if (trimmed.length < 12) return false;
-  if (STRONG_DECISION_RE.test(trimmed)) return true;
   if (OPTION_PAIR_RE.test(trimmed)) return true;
-  if (NO_ACTION_RE.test(trimmed)) return false;
+  if (PASSIVE_NO_ACTION_CALL_RE.test(trimmed) || NO_ACTION_RE.test(trimmed)) return false;
+  if (STRONG_DECISION_RE.test(trimmed)) return true;
   return false;
 }
 

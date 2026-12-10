@@ -20,6 +20,7 @@ import {
   getCommanderThreadMeta,
   listCommanderAgents,
   readCommanderThreadMessages,
+  resolveCommanderThreadByQuery,
   resolveCommanderThreadForProject,
 } from "../server/bot-manager";
 import { buildPersonalBotSystemPrompt } from "../server/bot-tools";
@@ -633,6 +634,10 @@ describe("Project Threads & Auto-Routing", () => {
       assert.equal(byInboxAlias.thread.agentId, "bot-inbox");
     }
 
+    // Cross-thread resolution helper resolves #project names for mark_decisions_read too
+    const resolvedAnime = await resolveCommanderThreadByQuery(fakePaseo, "#anime_director");
+    assert.equal(resolvedAnime?.id, "bot-anime");
+
     const missing = await readCommanderThreadMessages(fakePaseo, {
       threadQuery: "nonexistent_proj",
     });
@@ -643,5 +648,6 @@ describe("Project Threads & Auto-Routing", () => {
 
     const prompt = buildPersonalBotSystemPrompt(DEFAULT_PERSONAL_BOT_SETTINGS);
     assert.match(prompt, /personal_bot_thread_read/);
+    assert.match(prompt, /Cross-thread from Inbox/);
   });
 });

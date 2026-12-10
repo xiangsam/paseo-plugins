@@ -15,6 +15,7 @@ import {
   listCommanderAgents,
   messageWorkerAcrossHosts,
   readCommanderThreadMessages,
+  resolveCommanderThreadByQuery,
   resolveCommanderThreadForProject,
   resolveProjectNameForWorker,
 } from "./bot-manager";
@@ -86,10 +87,11 @@ export function buildPersonalBotSystemPrompt(
     "7. Direct User-Session Respect & Anti-Context-Drift (CRITICAL):",
     "   - The user frequently chats directly inside individual worker/CLI sessions. By design, Personal Bot stays QUIET on normal direct user turns so it never floods this thread with stale 'next step' prompts.",
     "   - NEVER trust older replies in this thread or an older PROJECTS.md snapshot blindly when the user asks for status, next steps, or follow-up dispatches on an active track: ALWAYS check live state first via `personal_bot_overview` (pay attention to `recentDirectActivity` and workspace `updatedAt`) and/or `personal_bot_inspect_worker` on the relevant session, then silently sync any verified direct progress into `PROJECTS.md`.",
-    "8. Proactive Decision-Read Closure (`personal_bot_mark_decisions_read`):",
-    "   - When a thread has one or more prior assistant messages waiting on the user's call (Option A/B, approval questions, or pending decisions) and the user replies in one message addressing one, several, or all of them, ALWAYS call `personal_bot_mark_decisions_read` in the same turn (and clear resolved items from `PROJECTS.md` -> `## Needs Your Call`):",
-    "     * If the user's reply resolved ALL open decisions in this thread -> call `personal_bot_mark_decisions_read({ resolveAllPrior: true })`.",
-    "     * If multiple open decisions exist in this thread and the user's reply only handled a SUBSET -> call `personal_bot_mark_decisions_read({ keywords: [...] })` with 1–2 short verbatim distinctive phrases/identifiers copied from EACH handled decision bubble (so ONLY those handled bubbles become read, while unanswered ones stay unread).",
+    "8. Proactive Decision-Read Closure (`personal_bot_mark_decisions_read` — works BOTH in-thread AND cross-thread from Inbox!):",
+    "   - Whenever the user replies addressing/handling/superseding one or more open decisions (Option A/B, approval questions, or pending calls) — whether those decisions live in THIS thread OR in a sibling `#project` thread that you just read via `personal_bot_thread_read` and acted upon from Inbox — ALWAYS call `personal_bot_mark_decisions_read` in the SAME turn (and clear resolved items from `PROJECTS.md` -> `## Needs Your Call`):",
+    "     * In-thread (all open decisions handled) -> `personal_bot_mark_decisions_read({ resolveAllPrior: true })`.",
+    "     * In-thread (only a subset of multiple open decisions handled) -> `personal_bot_mark_decisions_read({ keywords: [...] })` with 1–2 short verbatim distinctive phrases copied from EACH handled decision bubble.",
+    "     * Cross-thread from Inbox (e.g. user replied in Inbox acting on `#sft` or coordinating `#sft` + `#hot_graphv3`) -> pass `thread: 'sft'` (or `threads: ['sft', 'hot_graphv3']`) alongside `resolveAllPrior: true` (or `keywords`) so those sibling threads' handled decision bubbles are cleared immediately!",
     "9. Cross-Thread Context Lookup (`personal_bot_threads_list` + `personal_bot_thread_read`):",
     "   - Each `#project` / topic thread keeps its own isolated chat history to avoid context bloat, BUT you CAN read any sibling thread on demand.",
     "   - Whenever the user refers to information, conclusions, errors, or replies from ANOTHER topic/project thread (or asks Inbox to coordinate two projects using what another thread just reported), NEVER claim you cannot see other threads — immediately call `personal_bot_thread_read({ thread: '<project or topic>' })` (and `personal_bot_threads_list` if unsure of the exact thread name) to pull the exact recent messages before acting.",
@@ -925,18 +927,31 @@ export function createPersonalBotTools(
 
   const markDecisionsReadTool = defineAgentTool({
     name: "personal_bot_mark_decisions_read",
-    title: "Mark handled decision messages in this thread as read",
+    title: "Mark handled decision messages in this or sibling threads as read",
     description:
-      "Proactively clears the unread 'Needs decision' badge on prior assistant decision messages once the user has replied to handle them. Pass resolveAllPrior=true when all prior open decisions in the thread were answered, OR pass keywords with 1–2 short verbatim phrases copied from each specific handled decision message when only a subset was answered.",
+      "Proactively clears the unread 'Needs decision' badge on prior assistant decision messages once the user has replied to handle or supersede them. Works both for the current thread AND cross-thread from Inbox (pass `thread: 'sft'` or `threads: ['sft', 'hot_graphv3']`). Pass resolveAllPrior=true when all prior open decisions in the target thread(s) were handled, OR pass keywords with 1–2 short verbatim phrases copied from each specific handled decision message when only a subset was answered.",
     input: z.object({
+      thread: z
+        .string()
+        .optional()
+        .describe(
+          "Optional target Vesper thread project name (e.g. 'sft', '#hot_graphv3'), topic title, 'inbox', or agentId. Omit to target the current thread.",
+        ),
+      threads: z
+        .array(z.string().min(1))
+        .max(10)
+        .optional()
+        .describe(
+          "Optional list of multiple target Vesper threads (project names, titles, or agentIds) when one Inbox reply handled decisions across multiple projects.",
+        ),
       threadAgentId: z
         .string()
         .optional()
-        .describe("Optional target Vesper thread agentId; defaults to the current thread."),
+        .describe("Optional explicit target Vesper thread agentId (alias for `thread`)."),
       resolveAllPrior: z
         .boolean()
         .optional()
-        .describe("Set true if the user's reply addressed ALL prior open decisions in this thread."),
+        .describe("Set true if the user's reply addressed ALL prior open decisions in the target thread(s)."),
       keywords: z
         .array(z.string().min(2))
         .max(12)
@@ -945,8 +960,7 @@ export function createPersonalBotTools(
           "Short verbatim distinctive phrases from EACH handled decision message (used when only a subset of multiple pending decisions was answered).",
         ),
     }),
-    async execute({ threadAgentId, resolveAllPrior, keywords }, { agent }) {
-      const targetId = threadAgentId?.trim() || agent.id;
+    async execute({ thread, threads, threadAgentId, resolveAllPrior, keywords }, { agent, paseo }) {
       const cleanKeywords = (keywords ?? [])
         .map((k) => k.trim())
         .filter((k) => k.length >= 2);
@@ -959,15 +973,66 @@ export function createPersonalBotTools(
           }),
         };
       }
-      const rule = await recordResolvedDecisionRule({
-        threadAgentId: targetId,
-        resolveAllPrior: Boolean(resolveAllPrior),
-        keywords: cleanKeywords,
-      });
+
+      const requestedQueries = Array.from(
+        new Set(
+          [
+            ...(threads ?? []),
+            ...(thread?.trim() ? [thread.trim()] : []),
+            ...(threadAgentId?.trim() ? [threadAgentId.trim()] : []),
+          ]
+            .map((q) => q.trim())
+            .filter(Boolean),
+        ),
+      );
+
+      const resolvedIds = new Map<string, string>();
+      const unresolved: string[] = [];
+
+      if (requestedQueries.length === 0) {
+        resolvedIds.set(agent.id, agent.title || agent.id);
+      } else {
+        const commanders = await listCommanderAgents(paseo);
+        for (const q of requestedQueries) {
+          const matched = await resolveCommanderThreadByQuery(paseo, q, commanders);
+          if (matched) {
+            const meta = getCommanderThreadMeta(matched);
+            resolvedIds.set(matched.id, meta.projectName || matched.title || matched.id);
+          } else {
+            unresolved.push(q);
+          }
+        }
+      }
+
+      if (resolvedIds.size === 0) {
+        return {
+          isError: true,
+          text: JSON.stringify({
+            ok: false,
+            error: `No matching Vesper thread found for: ${unresolved.join(", ")}`,
+          }),
+        };
+      }
+
+      const rules: Array<Awaited<ReturnType<typeof recordResolvedDecisionRule>>> = [];
+      for (const [targetId] of resolvedIds) {
+        const rule = await recordResolvedDecisionRule({
+          threadAgentId: targetId,
+          resolveAllPrior: Boolean(resolveAllPrior),
+          keywords: cleanKeywords,
+        });
+        rules.push(rule);
+      }
+
       return {
         text: JSON.stringify({
           ok: true,
-          rule,
+          markedThreads: Array.from(resolvedIds.entries()).map(([agentId, label]) => ({
+            agentId,
+            label,
+          })),
+          ...(unresolved.length > 0 ? { unresolved } : {}),
+          rules,
         }),
       };
     },

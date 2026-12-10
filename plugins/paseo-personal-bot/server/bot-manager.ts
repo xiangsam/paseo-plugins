@@ -215,6 +215,53 @@ export async function findCommanderAgent(paseo: PaseoApi): Promise<PaseoAgent | 
 }
 
 /**
+ * Resolves a Vesper commander thread by agentId, project name/key (with or without
+ * leading `#`/`@`), topic title, or Inbox alias ("inbox" / "general" / "收件箱" / "总控").
+ */
+export async function resolveCommanderThreadByQuery(
+  paseo: PaseoApi,
+  threadQuery: string,
+  preloadedCommanders?: readonly PaseoAgent[],
+): Promise<PaseoAgent | null> {
+  const rawQuery = threadQuery.trim();
+  if (!rawQuery) return null;
+  const commanders = preloadedCommanders ?? (await listCommanderAgents(paseo));
+  const stripped = rawQuery.replace(/^[#@＠\s]+/, "").trim();
+  const lower = stripped.toLowerCase();
+  const normKey = normalizeProjectThreadKey(stripped);
+
+  const isGeneralAlias =
+    lower === "inbox" ||
+    lower === "general" ||
+    lower === "收件箱" ||
+    lower === "总控";
+
+  return (
+    commanders.find((a) => a.id === rawQuery || a.id === stripped) ??
+    (isGeneralAlias
+      ? commanders.find((a) => getCommanderThreadMeta(a).threadKind === "general")
+      : undefined) ??
+    (normKey
+      ? commanders.find((a) => getCommanderThreadMeta(a).projectKey === normKey)
+      : undefined) ??
+    commanders.find((a) => {
+      const meta = getCommanderThreadMeta(a);
+      return (
+        (meta.projectName ?? "").trim().toLowerCase() === lower ||
+        (a.title ?? "").trim().toLowerCase() === lower
+      );
+    }) ??
+    commanders.find((a) => {
+      const meta = getCommanderThreadMeta(a);
+      const pName = (meta.projectName ?? "").trim().toLowerCase();
+      const title = (a.title ?? "").trim().toLowerCase();
+      return (pName && pName.includes(lower)) || (title && title.includes(lower));
+    }) ??
+    null
+  );
+}
+
+/**
  * Reads recent user/assistant conversation messages from another Vesper thread
  * (matched by agentId, project name/key, title, or "inbox"/"general") so Inbox
  * or any project thread can pull exact context across isolated topic threads
@@ -258,41 +305,7 @@ export async function readCommanderThreadMessages(
     }
 > {
   const commanders = await listCommanderAgents(paseo);
-  const rawQuery = input.threadQuery.trim();
-  const stripped = rawQuery.replace(/^[#@＠\s]+/, "").trim();
-  const lower = stripped.toLowerCase();
-  const normKey = normalizeProjectThreadKey(stripped);
-
-  const isGeneralAlias =
-    lower === "inbox" ||
-    lower === "general" ||
-    lower === "收件箱" ||
-    lower === "总控";
-
-  let matched: PaseoAgent | undefined;
-  if (rawQuery) {
-    matched =
-      commanders.find((a) => a.id === rawQuery || a.id === stripped) ??
-      (isGeneralAlias
-        ? commanders.find((a) => getCommanderThreadMeta(a).threadKind === "general")
-        : undefined) ??
-      (normKey
-        ? commanders.find((a) => getCommanderThreadMeta(a).projectKey === normKey)
-        : undefined) ??
-      commanders.find((a) => {
-        const meta = getCommanderThreadMeta(a);
-        return (
-          (meta.projectName ?? "").trim().toLowerCase() === lower ||
-          (a.title ?? "").trim().toLowerCase() === lower
-        );
-      }) ??
-      commanders.find((a) => {
-        const meta = getCommanderThreadMeta(a);
-        const pName = (meta.projectName ?? "").trim().toLowerCase();
-        const title = (a.title ?? "").trim().toLowerCase();
-        return (pName && pName.includes(lower)) || (title && title.includes(lower));
-      });
-  }
+  const matched = await resolveCommanderThreadByQuery(paseo, input.threadQuery, commanders);
 
   if (!matched) {
     return {
