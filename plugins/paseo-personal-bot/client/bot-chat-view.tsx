@@ -938,6 +938,24 @@ function withColorAlpha(color: string, alpha: number): string {
   return color;
 }
 
+function isDarkSurfaceColor(color: string): boolean {
+  const trimmed = color.trim();
+  const hex = trimmed.match(/^#([0-9a-f]{3}|[0-9a-f]{6})$/i);
+  if (hex) {
+    const raw = hex[1]!;
+    const full = raw.length === 3 ? raw.split("").map((c) => c + c).join("") : raw;
+    const r = Number.parseInt(full.slice(0, 2), 16);
+    const g = Number.parseInt(full.slice(2, 4), 16);
+    const b = Number.parseInt(full.slice(4, 6), 16);
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255 < 0.5;
+  }
+  const rgb = trimmed.match(/^rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)/i);
+  if (rgb) {
+    return (0.299 * Number(rgb[1]) + 0.587 * Number(rgb[2]) + 0.114 * Number(rgb[3])) / 255 < 0.5;
+  }
+  return true;
+}
+
 /**
  * Ultra-slim borderless worker status row embedded INSIDE a Vesper Inbox bubble
  * (zero outer boxes between chat bubbles, while preserving live status & 1-tap navigation).
@@ -1234,17 +1252,36 @@ const UserMessageBlock = memo(function UserMessageBlock({
             {...(Platform.OS === "web"
               ? ({ dataSet: { pbUserBubble: "1" } } as Record<string, unknown>)
               : {})}
-            style={{
-              backgroundColor: theme.colors.surface2,
-              borderRadius: compact ? 20 : 16,
-              borderTopRightRadius: 6,
-              paddingHorizontal: compact ? 15 : 16,
-              paddingVertical: compact ? 10 : 12,
-              minWidth: 0,
-              maxWidth: "100%",
-              flexShrink: 1,
-              overflow: "hidden",
-            }}
+            style={[
+              {
+                backgroundColor: withColorAlpha(
+                  theme.colors.surface2,
+                  isDarkSurfaceColor(theme.colors.surface0) ? 0.62 : 0.78,
+                ),
+                borderWidth: 1,
+                borderColor: isDarkSurfaceColor(theme.colors.surface0)
+                  ? "rgba(255, 255, 255, 0.06)"
+                  : "rgba(15, 23, 42, 0.075)",
+                borderRadius: compact ? 20 : 16,
+                borderTopRightRadius: 6,
+                paddingHorizontal: compact ? 15 : 16,
+                paddingVertical: compact ? 10 : 12,
+                minWidth: 0,
+                maxWidth: "100%",
+                flexShrink: 1,
+                overflow: "hidden",
+              },
+              Platform.OS === "web"
+                ? ({
+                    backgroundImage: isDarkSurfaceColor(theme.colors.surface0)
+                      ? "linear-gradient(180deg, rgba(255, 255, 255, 0.032) 0%, transparent 56%)"
+                      : "linear-gradient(180deg, rgba(255, 255, 255, 0.55) 0%, transparent 56%)",
+                    boxShadow: isDarkSurfaceColor(theme.colors.surface0)
+                      ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.08), 0 6px 20px -12px rgba(0, 0, 0, 0.48)"
+                      : "inset 0 0.5px 0 rgba(255, 255, 255, 0.85), 0 4px 14px -10px rgba(15, 23, 42, 0.10)",
+                  } as Record<string, unknown>)
+                : null,
+            ]}
           >
           {inlineMeta ? metaRow : null}
           <View
@@ -1507,23 +1544,48 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
     >
       <View
         testID="assistant-message"
+        {...(Platform.OS === "web" && showBubble
+          ? ({
+              dataSet: {
+                pbAssistantBubble: "1",
+                ...(unreadDecision ? { pbDecisionUnread: "1" } : {}),
+              },
+            } as Record<string, unknown>)
+          : {})}
         style={
           showBubble
-            ? {
-                alignSelf: "flex-start",
-                width: compact ? "100%" : undefined,
-                maxWidth: compact ? "100%" : "90%",
-                borderRadius: compact ? 20 : 16,
-                borderTopLeftRadius: 6,
-                borderWidth: 1,
-                borderColor: unreadDecision
-                  ? withColorAlpha(theme.colors.statusWarning, 0.45)
-                  : theme.colors.border,
-                backgroundColor: theme.colors.surface1,
-                paddingHorizontal: compact ? 15 : 16,
-                paddingVertical: compact ? 12 : 12,
-                overflow: "hidden",
-              }
+            ? [
+                {
+                  alignSelf: "flex-start",
+                  width: compact ? "100%" : undefined,
+                  maxWidth: compact ? "100%" : "90%",
+                  borderRadius: compact ? 20 : 16,
+                  borderTopLeftRadius: 6,
+                  borderWidth: 1,
+                  borderColor: unreadDecision
+                    ? withColorAlpha(theme.colors.statusWarning, 0.42)
+                    : isDarkSurfaceColor(theme.colors.surface0)
+                      ? "rgba(255, 255, 255, 0.06)"
+                      : "rgba(15, 23, 42, 0.075)",
+                  backgroundColor: withColorAlpha(
+                    theme.colors.surface1,
+                    isDarkSurfaceColor(theme.colors.surface0) ? 0.58 : 0.78,
+                  ),
+                  paddingHorizontal: compact ? 15 : 16,
+                  paddingVertical: compact ? 12 : 12,
+                  overflow: "hidden",
+                },
+                Platform.OS === "web"
+                  ? ({
+                      backgroundImage: isDarkSurfaceColor(theme.colors.surface0)
+                        ? "linear-gradient(180deg, rgba(255, 255, 255, 0.028) 0%, transparent 48%)"
+                        : "linear-gradient(180deg, rgba(255, 255, 255, 0.60) 0%, transparent 48%)",
+                      boxShadow: isDarkSurfaceColor(theme.colors.surface0)
+                        ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.075), 0 8px 24px -16px rgba(0, 0, 0, 0.52)"
+                        : "inset 0 0.5px 0 rgba(255, 255, 255, 0.90), 0 6px 18px -12px rgba(15, 23, 42, 0.09)",
+                    } as Record<string, unknown>)
+                  : null,
+              ]
             : {
                 width: "100%",
                 ...(unreadDecision
@@ -2309,17 +2371,26 @@ const BotComposer = memo(function BotComposer({
               minWidth: compact ? undefined : 230,
               maxWidth: compact ? undefined : 320,
               maxHeight: 220,
-              borderRadius: 12,
+              borderRadius: 14,
               borderWidth: 1,
-              borderColor: theme.colors.border,
-              backgroundColor: theme.colors.surface1,
+              borderColor: isDarkSurfaceColor(theme.colors.surface0)
+                ? "rgba(255, 255, 255, 0.08)"
+                : "rgba(15, 23, 42, 0.085)",
+              backgroundColor: withColorAlpha(
+                theme.colors.surface1,
+                isDarkSurfaceColor(theme.colors.surface0) ? 0.62 : 0.78,
+              ),
               paddingVertical: 5,
               zIndex: 60,
               overflow: "hidden",
             },
             Platform.OS === "web"
               ? ({
-                  boxShadow: "0 10px 28px rgba(0, 0, 0, 0.28)",
+                  backdropFilter: "blur(24px) saturate(170%)",
+                  WebkitBackdropFilter: "blur(24px) saturate(170%)",
+                  boxShadow: isDarkSurfaceColor(theme.colors.surface0)
+                    ? "0 14px 34px -10px rgba(0, 0, 0, 0.58), inset 0 0.5px 0 rgba(255, 255, 255, 0.12)"
+                    : "0 12px 28px -10px rgba(15, 23, 42, 0.12), inset 0 0.5px 0 rgba(255, 255, 255, 0.92)",
                 } as Record<string, unknown>)
               : null,
           ]}

@@ -1137,16 +1137,24 @@ export function PersonalBotHubScreen({
                   right: 22,
                   width: 224,
                   zIndex: 20,
-                  borderRadius: 12,
+                  borderRadius: 14,
                   borderWidth: 1,
-                  borderColor: withColorAlpha(theme.colors.border, 0.45),
-                  backgroundColor: withColorAlpha(theme.colors.surface1, 0.72),
+                  borderColor: isDarkHexOrRgb(theme.colors.surface0)
+                    ? "rgba(255, 255, 255, 0.075)"
+                    : "rgba(15, 23, 42, 0.085)",
+                  backgroundColor: withColorAlpha(
+                    theme.colors.surface1,
+                    isDarkHexOrRgb(theme.colors.surface0) ? 0.56 : 0.72,
+                  ),
                   overflow: "hidden",
                 },
                 Platform.OS === "web"
                   ? ({
-                      backdropFilter: "blur(16px) saturate(130%)",
-                      WebkitBackdropFilter: "blur(16px) saturate(130%)",
+                      backdropFilter: "blur(24px) saturate(170%)",
+                      WebkitBackdropFilter: "blur(24px) saturate(170%)",
+                      boxShadow: isDarkHexOrRgb(theme.colors.surface0)
+                        ? "0 12px 32px -12px rgba(0, 0, 0, 0.56), inset 0 0.5px 0 rgba(255, 255, 255, 0.11)"
+                        : "0 10px 26px -10px rgba(15, 23, 42, 0.10), inset 0 0.5px 0 rgba(255, 255, 255, 0.90)",
                     } as never)
                   : null,
               ]}
@@ -1722,34 +1730,34 @@ export function PersonalBotHubScreen({
         </ScrollView>
       ) : null}
 
-      {/* Unified floating frosted-glass pill overlay (desktop + mobile) with elevated glass rim contrast */}
+      {/* Unified floating liquid-glass pill overlay (desktop + mobile) */}
       {(() => {
         const dark = isDarkHexOrRgb(theme.colors.surface0);
         const glassTrackBg =
           Platform.OS === "web"
             ? dark
-              ? "rgba(34, 38, 46, 0.74)"
-              : "rgba(255, 255, 255, 0.80)"
-            : withColorAlpha(theme.colors.surface2, 0.94);
-        const glassBorder = dark ? "rgba(255, 255, 255, 0.14)" : "rgba(15, 23, 42, 0.12)";
-        const activePillBg = dark ? "rgba(255, 255, 255, 0.15)" : "rgba(15, 23, 42, 0.09)";
-        const pressedPillBg = dark ? "rgba(255, 255, 255, 0.10)" : "rgba(15, 23, 42, 0.06)";
+              ? "rgba(22, 25, 34, 0.54)"
+              : "rgba(255, 255, 255, 0.68)"
+            : withColorAlpha(theme.colors.surface2, 0.92);
+        const glassBorder = dark ? "rgba(255, 255, 255, 0.085)" : "rgba(15, 23, 42, 0.085)";
+        const activePillBg = dark ? "rgba(255, 255, 255, 0.105)" : "rgba(15, 23, 42, 0.075)";
+        const pressedPillBg = dark ? "rgba(255, 255, 255, 0.065)" : "rgba(15, 23, 42, 0.048)";
         const webGlassChrome =
           Platform.OS === "web"
             ? ({
-                backdropFilter: "blur(20px) saturate(160%)",
-                WebkitBackdropFilter: "blur(20px) saturate(160%)",
+                backdropFilter: "blur(26px) saturate(180%)",
+                WebkitBackdropFilter: "blur(26px) saturate(180%)",
                 boxShadow: dark
-                  ? "0 8px 24px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.12)"
-                  : "0 6px 20px rgba(15, 23, 42, 0.10), inset 0 1px 0 rgba(255, 255, 255, 0.85)",
+                  ? "0 10px 30px -8px rgba(0, 0, 0, 0.54), inset 0 0.5px 0 rgba(255, 255, 255, 0.14), inset 0 -0.5px 0 rgba(0, 0, 0, 0.28)"
+                  : "0 8px 24px -6px rgba(15, 23, 42, 0.10), inset 0 0.5px 0 rgba(255, 255, 255, 0.92)",
               } as never)
             : null;
         const webActiveChrome =
           Platform.OS === "web"
             ? ({
                 boxShadow: dark
-                  ? "inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 1px 3px rgba(0, 0, 0, 0.25)"
-                  : "0 1px 3px rgba(15, 23, 42, 0.08)",
+                  ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.14), 0 1px 4px rgba(0, 0, 0, 0.22)"
+                  : "inset 0 0.5px 0 rgba(255, 255, 255, 0.85), 0 1px 3px rgba(15, 23, 42, 0.07)",
               } as never)
             : null;
 
