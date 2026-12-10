@@ -3003,6 +3003,8 @@ export function BotChatView({
   const isUserDraggingRef = useRef(false);
   const lastContentHeightRef = useRef(0);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
+  const [workersExpanded, setWorkersExpanded] = useState(false);
+  const [bottomDockHeight, setBottomDockHeight] = useState(compact ? 132 : 164);
   const [decisionReadMap, setDecisionReadMap] = useState<Record<string, number>>(() =>
     loadPersistedDecisionRead(),
   );
@@ -3939,10 +3941,23 @@ export function BotChatView({
     [activeEmptyTasks, dispatchedWorkers],
   );
 
+  const hasActiveLiveWorkers = useMemo(
+    () =>
+      dispatchedWorkers.some((w) => w.status === "running" || w.status === "needs_input"),
+    [dispatchedWorkers],
+  );
+  const showStatusPillRow =
+    hasMessages &&
+    (hasActiveLiveWorkers || unreadDecisionKeys.length > 0 || showScrollBottom);
+  const darkSurface = isDarkSurfaceColor(theme.colors.surface0);
+
   const composerElement = (
-    <View style={{ width: "100%" }}>
-      {hasMessages ? (
+    <View pointerEvents="box-none" style={{ width: "100%" }}>
+      {hasMessages && hasActiveLiveWorkers ? (
         <LiveWorkerStrip
+          mode="panel"
+          expanded={workersExpanded}
+          onToggleExpanded={() => setWorkersExpanded((v) => !v)}
           workers={dispatchedWorkers}
           theme={theme}
           t={t as unknown as (key: string) => string}
@@ -3950,20 +3965,194 @@ export function BotChatView({
         />
       ) : null}
 
-      <QueuedMessagesStrip
-        items={queuedItems}
-        pausedOnError={queuePausedOnError}
-        theme={theme}
-        t={t as unknown as (key: string) => string}
-        onSteer={steerQueuedItem}
-        onEdit={editQueuedItem}
-        onRemove={removeQueuedItem}
-        onResume={() => {
-          setQueuePausedOnError(false);
-          const first = queuedItems[0];
-          if (first) steerQueuedItem(first.id);
+      <View
+        pointerEvents="box-none"
+        onLayout={(e) => {
+          const h = Math.ceil(e.nativeEvent?.layout?.height ?? 0);
+          if (h > 40 && Math.abs(h - bottomDockHeight) >= 4) {
+            setBottomDockHeight(h);
+          }
         }}
-      />
+        style={{ width: "100%" }}
+      >
+        {showStatusPillRow ? (
+          <View
+            pointerEvents="box-none"
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              marginBottom: 8,
+            }}
+          >
+            <View
+              pointerEvents="box-none"
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                flexWrap: "wrap",
+                gap: 6,
+                flex: 1,
+                minWidth: 0,
+              }}
+            >
+              {hasActiveLiveWorkers ? (
+                <LiveWorkerStrip
+                  mode="pill"
+                  expanded={workersExpanded}
+                  onToggleExpanded={() => setWorkersExpanded((v) => !v)}
+                  workers={dispatchedWorkers}
+                  theme={theme}
+                  t={t as unknown as (key: string) => string}
+                  onOpenWorker={onOpenWorker}
+                />
+              ) : null}
+
+              {unreadDecisionKeys.length > 0 ? (
+                <View
+                  style={[
+                    {
+                      flexDirection: "row",
+                      alignItems: "center",
+                      minHeight: 28,
+                      paddingLeft: 10.5,
+                      paddingRight: 5,
+                      paddingVertical: 3.5,
+                      borderRadius: 999,
+                      borderWidth: 1,
+                      borderColor: darkSurface
+                        ? "rgba(245, 158, 11, 0.28)"
+                        : "rgba(217, 119, 6, 0.26)",
+                      backgroundColor: withColorAlpha(
+                        theme.colors.surface2,
+                        darkSurface ? 0.44 : 0.78,
+                      ),
+                      gap: 7,
+                    },
+                    Platform.OS === "web"
+                      ? ({
+                          backgroundImage: darkSurface
+                            ? "linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, transparent 62%)"
+                            : "linear-gradient(180deg, rgba(255, 255, 255, 0.65) 0%, transparent 62%)",
+                          backdropFilter: "blur(24px) saturate(170%)",
+                          WebkitBackdropFilter: "blur(24px) saturate(170%)",
+                          boxShadow: darkSurface
+                            ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.12), 0 10px 28px -12px rgba(0, 0, 0, 0.56)"
+                            : "inset 0 0.5px 0 rgba(255, 255, 255, 0.92), 0 8px 22px -10px rgba(15, 23, 42, 0.12)",
+                        } as Record<string, unknown>)
+                      : null,
+                  ]}
+                >
+                  <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 999,
+                        backgroundColor: theme.colors.statusWarning,
+                      }}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: theme.colors.foreground,
+                        fontSize: 11.5,
+                        fontWeight: "500",
+                      }}
+                    >
+                      {`${unreadDecisionKeys.length} ${t("decisionUnreadBannerSuffix" as never)}`}
+                    </Text>
+                  </View>
+                  <View
+                    style={{
+                      width: 1,
+                      height: 12,
+                      backgroundColor: darkSurface
+                        ? "rgba(255, 255, 255, 0.10)"
+                        : "rgba(15, 23, 42, 0.12)",
+                    }}
+                  />
+                  <Pressable
+                    onPress={markAllDecisionsRead}
+                    style={({ pressed }) => ({
+                      paddingHorizontal: 7,
+                      paddingVertical: 2.5,
+                      borderRadius: 999,
+                      backgroundColor: pressed
+                        ? darkSurface
+                          ? "rgba(255, 255, 255, 0.10)"
+                          : "rgba(15, 23, 42, 0.08)"
+                        : "transparent",
+                    })}
+                  >
+                    <Text
+                      style={{
+                        color: theme.colors.foregroundMuted,
+                        fontSize: 11,
+                        fontWeight: "500",
+                      }}
+                    >
+                      {t("decisionMarkAllReadAction" as never)}
+                    </Text>
+                  </Pressable>
+                </View>
+              ) : null}
+            </View>
+
+            {showScrollBottom ? (
+              <Pressable
+                testID="scroll-to-bottom-button"
+                onPress={() => scrollToBottom(true)}
+                accessibilityLabel="Scroll to latest message"
+                style={({ pressed }) => [
+                  {
+                    width: 28,
+                    height: 28,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: darkSurface
+                      ? "rgba(255, 255, 255, 0.09)"
+                      : "rgba(15, 23, 42, 0.09)",
+                    backgroundColor: withColorAlpha(
+                      pressed ? theme.colors.surface2 : theme.colors.surface2,
+                      darkSurface ? (pressed ? 0.62 : 0.46) : pressed ? 0.88 : 0.78,
+                    ),
+                    alignItems: "center",
+                    justifyContent: "center",
+                    flexShrink: 0,
+                  },
+                  Platform.OS === "web"
+                    ? ({
+                        backdropFilter: "blur(24px) saturate(170%)",
+                        WebkitBackdropFilter: "blur(24px) saturate(170%)",
+                        boxShadow: darkSurface
+                          ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.12), 0 8px 22px -8px rgba(0, 0, 0, 0.54)"
+                          : "inset 0 0.5px 0 rgba(255, 255, 255, 0.90), 0 6px 18px -8px rgba(15, 23, 42, 0.12)",
+                      } as Record<string, unknown>)
+                    : null,
+                ]}
+              >
+                <Icon name="ArrowDown" size={13.5} color={theme.colors.foreground} />
+              </Pressable>
+            ) : null}
+          </View>
+        ) : null}
+
+        <QueuedMessagesStrip
+          items={queuedItems}
+          pausedOnError={queuePausedOnError}
+          theme={theme}
+          t={t as unknown as (key: string) => string}
+          onSteer={steerQueuedItem}
+          onEdit={editQueuedItem}
+          onRemove={removeQueuedItem}
+          onResume={() => {
+            setQueuePausedOnError(false);
+            const first = queuedItems[0];
+            if (first) steerQueuedItem(first.id);
+          }}
+        />
 
       {failedSend ? (
         <View
@@ -4104,67 +4293,6 @@ export function BotChatView({
         </View>
       ) : null}
 
-      {hasMessages && unreadDecisionKeys.length > 0 ? (
-        <View
-          style={[
-            {
-              marginBottom: 6,
-              paddingHorizontal: 10,
-              paddingVertical: 5.5,
-              borderRadius: 12,
-              borderWidth: 1,
-              borderColor: isDarkSurfaceColor(theme.colors.surface0)
-                ? "rgba(255, 255, 255, 0.072)"
-                : "rgba(15, 23, 42, 0.085)",
-              backgroundColor: withColorAlpha(
-                theme.colors.surface1,
-                isDarkSurfaceColor(theme.colors.surface0) ? 0.56 : 0.74,
-              ),
-              flexDirection: "row",
-              alignItems: "center",
-              justifyContent: "space-between",
-              gap: 8,
-            },
-            Platform.OS === "web"
-              ? ({
-                  backdropFilter: "blur(20px) saturate(160%)",
-                  WebkitBackdropFilter: "blur(20px) saturate(160%)",
-                  boxShadow: isDarkSurfaceColor(theme.colors.surface0)
-                    ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.09)"
-                    : "inset 0 0.5px 0 rgba(255, 255, 255, 0.88)",
-                } as Record<string, unknown>)
-              : null,
-          ]}
-        >
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            <View
-              style={{
-                width: 6.5,
-                height: 6.5,
-                borderRadius: 999,
-                backgroundColor: theme.colors.statusWarning,
-              }}
-            />
-            <Text style={{ color: theme.colors.foreground, fontSize: 11.5, fontWeight: "500" }}>
-              {`${unreadDecisionKeys.length} ${t("decisionUnreadBannerSuffix" as never)}`}
-            </Text>
-          </View>
-          <Pressable
-            onPress={markAllDecisionsRead}
-            style={({ pressed }) => ({
-              paddingHorizontal: 7,
-              paddingVertical: 2,
-              borderRadius: 6,
-              backgroundColor: pressed ? theme.colors.surface2 : "transparent",
-            })}
-          >
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
-              {t("decisionMarkAllReadAction" as never)}
-            </Text>
-          </Pressable>
-        </View>
-      ) : null}
-
       <BotComposer
         theme={theme}
         typography={typography}
@@ -4202,6 +4330,7 @@ export function BotChatView({
         onSelectModel={onSelectModel}
         onSelectThinking={onSelectThinking}
       />
+      </View>
     </View>
   );
 
@@ -4450,6 +4579,7 @@ export function BotChatView({
       ref={containerRef}
       style={{
         flex: 1,
+        position: "relative",
         paddingBottom: keyboardOverlap,
       }}
     >
@@ -4472,7 +4602,7 @@ export function BotChatView({
         contentContainerStyle={{
           paddingHorizontal: compact ? 14 : 28,
           paddingTop: compact ? 54 : 60,
-          paddingBottom: 24,
+          paddingBottom: bottomDockHeight + (compact ? 28 : 34),
           alignItems: "center",
         }}
       >
@@ -4737,10 +4867,14 @@ export function BotChatView({
         </View>
       </ScrollView>
 
-      {/* Pinned bottom composer */}
+      {/* Floating bottom composer dock overlaid on ScrollView (zero dead-black cutoff band) */}
       <View
+        pointerEvents="box-none"
         style={{
-          position: "relative",
+          position: "absolute",
+          left: 0,
+          right: 0,
+          bottom: keyboardOverlap,
           paddingHorizontal: compact ? 14 : 28,
           paddingTop: 8,
           paddingBottom: keyboardOverlap > 0 ? 8 : compact ? 14 : 18,
@@ -4749,46 +4883,27 @@ export function BotChatView({
           overflow: "visible",
         }}
       >
-        {showScrollBottom ? (
-          <Pressable
-            testID="scroll-to-bottom-button"
-            onPress={() => scrollToBottom(true)}
-            accessibilityLabel="Scroll to latest message"
-            style={({ pressed }) => [
+        {Platform.OS === "web" ? (
+          <View
+            pointerEvents="none"
+            style={
               {
                 position: "absolute",
-                top: -36,
-                alignSelf: "center",
-                width: 30,
-                height: 30,
-                borderRadius: 999,
-                borderWidth: 1,
-                borderColor: isDarkSurfaceColor(theme.colors.surface0)
-                  ? "rgba(255, 255, 255, 0.085)"
-                  : "rgba(15, 23, 42, 0.09)",
-                backgroundColor: withColorAlpha(
-                  pressed ? theme.colors.surface2 : theme.colors.surface1,
-                  isDarkSurfaceColor(theme.colors.surface0) ? 0.62 : 0.76,
-                ),
-                alignItems: "center",
-                justifyContent: "center",
-                zIndex: 40,
-              },
-              Platform.OS === "web"
-                ? ({
-                    backdropFilter: "blur(22px) saturate(165%)",
-                    WebkitBackdropFilter: "blur(22px) saturate(165%)",
-                    boxShadow: isDarkSurfaceColor(theme.colors.surface0)
-                      ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.12), 0 8px 22px -8px rgba(0, 0, 0, 0.54)"
-                      : "inset 0 0.5px 0 rgba(255, 255, 255, 0.90), 0 6px 18px -8px rgba(15, 23, 42, 0.12)",
-                  } as Record<string, unknown>)
-                : null,
-            ]}
-          >
-            <Icon name="ArrowDown" size={14} color={theme.colors.foreground} />
-          </Pressable>
+                left: 0,
+                right: 0,
+                bottom: 0,
+                height: compact ? 84 : 104,
+                backgroundImage: `linear-gradient(to top, ${withColorAlpha(theme.colors.surface0, 0.86)} 0%, ${withColorAlpha(theme.colors.surface0, 0.42)} 54%, rgba(0, 0, 0, 0) 100%)`,
+              } as Record<string, unknown>
+            }
+          />
         ) : null}
-        <View style={{ width: "100%", maxWidth: typography.contentMaxWidth }}>{composerElement}</View>
+        <View
+          pointerEvents="box-none"
+          style={{ width: "100%", maxWidth: typography.contentMaxWidth }}
+        >
+          {composerElement}
+        </View>
       </View>
     </View>
   );

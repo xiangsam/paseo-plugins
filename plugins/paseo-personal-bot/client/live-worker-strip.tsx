@@ -223,13 +223,21 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
   theme,
   t,
   onOpenWorker,
+  mode = "auto",
+  expanded: controlledExpanded,
+  onToggleExpanded,
 }: {
   workers: readonly HubWorkerItem[];
   theme: PluginTheme;
   t: (key: string) => string;
   onOpenWorker: (hostId: string, agentId: string) => void;
+  mode?: "auto" | "pill" | "panel";
+  expanded?: boolean;
+  onToggleExpanded?: () => void;
 }) {
-  const [expanded, setExpanded] = useState(false);
+  const [internalExpanded, setInternalExpanded] = useState(false);
+  const expanded = controlledExpanded ?? internalExpanded;
+  const toggleExpanded = onToggleExpanded ?? (() => setInternalExpanded((e) => !e));
   const dark = isDarkSurface(theme.colors.surface0);
 
   useEffect(() => {
@@ -249,6 +257,204 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
   const runningCount = activeWorkers.filter((w) => w.status === "running").length;
   const waitingCount = activeWorkers.filter((w) => w.status === "needs_input").length;
 
+  const glassStyle =
+    Platform.OS === "web"
+      ? ({
+          backgroundImage: dark
+            ? "linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, transparent 62%)"
+            : "linear-gradient(180deg, rgba(255, 255, 255, 0.65) 0%, transparent 62%)",
+          backdropFilter: "blur(24px) saturate(170%)",
+          WebkitBackdropFilter: "blur(24px) saturate(170%)",
+          boxShadow: dark
+            ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.12), 0 10px 28px -12px rgba(0, 0, 0, 0.56)"
+            : "inset 0 0.5px 0 rgba(255, 255, 255, 0.92), 0 8px 22px -10px rgba(15, 23, 42, 0.12)",
+        } as Record<string, unknown>)
+      : null;
+
+  const borderColor =
+    waitingCount > 0
+      ? withAlpha(theme.colors.statusWarning, 0.45)
+      : dark
+        ? "rgba(255, 255, 255, 0.09)"
+        : "rgba(15, 23, 42, 0.085)";
+
+  const renderWorkerRows = () => (
+    <View style={{ paddingHorizontal: 8, paddingVertical: 6, gap: 4 }}>
+      {activeWorkers.map((w) => {
+        const isWaiting = w.status === "needs_input";
+        const badgeColor = isWaiting ? theme.colors.statusWarning : theme.colors.accent;
+        const elapsed = formatElapsedShort(w.updatedAt);
+        const iconColor = harnessTint(w.provider, dark, theme.colors.foregroundMuted);
+        return (
+          <Pressable
+            key={`${w.hostId}:${w.agentId}`}
+            onPress={() => onOpenWorker(w.hostId, w.agentId)}
+            style={({ pressed }) => ({
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 8,
+              paddingHorizontal: 8,
+              paddingVertical: 6,
+              borderRadius: 8,
+              backgroundColor: pressed
+                ? dark
+                  ? "rgba(255, 255, 255, 0.07)"
+                  : "rgba(15, 23, 42, 0.05)"
+                : "transparent",
+            })}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
+              <View style={{ width: 18, height: 18, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
+                {w.provider && ProviderIcon ? (
+                  <ProviderIcon
+                    provider={w.provider.split("/")[0] || w.provider}
+                    hostId={w.hostId}
+                    size={14.5}
+                    color={iconColor}
+                  />
+                ) : (
+                  <Icon name="Bot" size={14} color={theme.colors.foregroundMuted} />
+                )}
+              </View>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <Text
+                  numberOfLines={1}
+                  style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}
+                >
+                  {w.taskTitle}
+                </Text>
+                <Text
+                  numberOfLines={1}
+                  style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
+                >
+                  {w.hostLabel} · {w.workspaceName}
+                </Text>
+              </View>
+            </View>
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
+              <View
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 4.5,
+                  paddingHorizontal: 6,
+                  paddingVertical: 2,
+                  borderRadius: 999,
+                  backgroundColor: withAlpha(badgeColor, dark ? 0.14 : 0.1),
+                }}
+              >
+                {isWaiting ? (
+                  <StripRadarDot color={badgeColor} size={4.5} />
+                ) : (
+                  <StripOrbitSpinner color={badgeColor} size={10} />
+                )}
+                <Text
+                  style={{
+                    color: badgeColor,
+                    fontSize: 10.5,
+                    fontWeight: "500",
+                    fontVariant: ["tabular-nums"],
+                  }}
+                >
+                  {isWaiting ? t("statusNeedsInput") : elapsed || t("statusRunning")}
+                </Text>
+              </View>
+              <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
+                <Text style={{ color: theme.colors.accent, fontSize: 11.5, fontWeight: "500" }}>
+                  {t("openWorkerAction")}
+                </Text>
+                <Icon name="ArrowUpRight" size={12} color={theme.colors.accent} />
+              </View>
+            </View>
+          </Pressable>
+        );
+      })}
+    </View>
+  );
+
+  if (mode === "panel") {
+    if (!expanded) return null;
+    return (
+      <View
+        style={[
+          {
+            width: "100%",
+            marginBottom: 6,
+            borderRadius: 16,
+            borderWidth: 1,
+            borderColor,
+            backgroundColor: withAlpha(theme.colors.surface1, dark ? 0.62 : 0.80),
+            overflow: "hidden",
+          },
+          glassStyle,
+        ]}
+      >
+        {renderWorkerRows()}
+      </View>
+    );
+  }
+
+  if (mode === "pill") {
+    return (
+      <Pressable
+        onPress={toggleExpanded}
+        style={({ pressed }) => [
+          {
+            flexDirection: "row",
+            alignItems: "center",
+            gap: 6.5,
+            minHeight: 28,
+            paddingHorizontal: 11,
+            paddingVertical: 4.5,
+            borderRadius: 999,
+            borderWidth: 1,
+            borderColor: expanded
+              ? withAlpha(theme.colors.accent, 0.42)
+              : borderColor,
+            backgroundColor: pressed
+              ? withAlpha(theme.colors.surface2, dark ? 0.58 : 0.86)
+              : withAlpha(theme.colors.surface2, dark ? 0.44 : 0.78),
+            maxWidth: "100%",
+          },
+          glassStyle,
+        ]}
+      >
+        <StripRadarDot
+          color={waitingCount > 0 ? theme.colors.statusWarning : theme.colors.accent}
+          size={5.5}
+        />
+        <Text
+          numberOfLines={1}
+          style={{ color: theme.colors.foreground, fontSize: 11.5, fontWeight: "600" }}
+        >
+          {t("liveStripTitle")}
+        </Text>
+        <Text
+          numberOfLines={1}
+          style={{
+            color: waitingCount > 0 ? theme.colors.statusWarning : theme.colors.accent,
+            fontSize: 11.5,
+            fontWeight: "500",
+            flexShrink: 1,
+          }}
+        >
+          {[
+            runningCount > 0 ? `${runningCount} ${t("statusRunning")}` : "",
+            waitingCount > 0 ? `${waitingCount} ${t("statusNeedsInput")}` : "",
+          ]
+            .filter(Boolean)
+            .join(" · ")}
+        </Text>
+        <Icon
+          name={expanded ? "ChevronDown" : "ChevronUp"}
+          size={12.5}
+          color={theme.colors.foregroundMuted}
+        />
+      </Pressable>
+    );
+  }
+
   return (
     <View
       style={[
@@ -259,31 +465,15 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
           marginBottom: 8,
           borderRadius: expanded ? 16 : 999,
           borderWidth: 1,
-          borderColor:
-            waitingCount > 0
-              ? withAlpha(theme.colors.statusWarning, 0.45)
-              : dark
-                ? "rgba(255, 255, 255, 0.085)"
-                : "rgba(15, 23, 42, 0.085)",
+          borderColor,
           backgroundColor: withAlpha(theme.colors.surface2, dark ? 0.42 : 0.78),
           overflow: "hidden",
         },
-        Platform.OS === "web"
-          ? ({
-              backgroundImage: dark
-                ? "linear-gradient(180deg, rgba(255, 255, 255, 0.045) 0%, transparent 62%)"
-                : "linear-gradient(180deg, rgba(255, 255, 255, 0.65) 0%, transparent 62%)",
-              backdropFilter: "blur(22px) saturate(165%)",
-              WebkitBackdropFilter: "blur(22px) saturate(165%)",
-              boxShadow: dark
-                ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.11), 0 8px 24px -12px rgba(0, 0, 0, 0.52)"
-                : "inset 0 0.5px 0 rgba(255, 255, 255, 0.92), 0 6px 18px -10px rgba(15, 23, 42, 0.10)",
-            } as Record<string, unknown>)
-          : null,
+        glassStyle,
       ]}
     >
       <Pressable
-        onPress={() => setExpanded((e) => !e)}
+        onPress={toggleExpanded}
         style={({ pressed }) => ({
           flexDirection: "row",
           alignItems: "center",
@@ -347,97 +537,9 @@ export const LiveWorkerStrip = memo(function LiveWorkerStrip({
           style={{
             borderTopWidth: 1,
             borderTopColor: dark ? "rgba(255, 255, 255, 0.065)" : "rgba(15, 23, 42, 0.075)",
-            paddingHorizontal: 8,
-            paddingVertical: 6,
-            gap: 4,
           }}
         >
-          {activeWorkers.map((w) => {
-            const isWaiting = w.status === "needs_input";
-            const badgeColor = isWaiting ? theme.colors.statusWarning : theme.colors.accent;
-            const elapsed = formatElapsedShort(w.updatedAt);
-            const iconColor = harnessTint(w.provider, dark, theme.colors.foregroundMuted);
-            return (
-              <Pressable
-                key={`${w.hostId}:${w.agentId}`}
-                onPress={() => onOpenWorker(w.hostId, w.agentId)}
-                style={({ pressed }) => ({
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 8,
-                  paddingHorizontal: 8,
-                  paddingVertical: 6,
-                  borderRadius: 8,
-                  backgroundColor: pressed ? theme.colors.surface2 : "transparent",
-                })}
-              >
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flex: 1, minWidth: 0 }}>
-                  <View style={{ width: 18, height: 18, alignItems: "center", justifyContent: "center", flexShrink: 0 }}>
-                    {w.provider && ProviderIcon ? (
-                      <ProviderIcon
-                        provider={w.provider.split("/")[0] || w.provider}
-                        hostId={w.hostId}
-                        size={14.5}
-                        color={iconColor}
-                      />
-                    ) : (
-                      <Icon name="Bot" size={14} color={theme.colors.foregroundMuted} />
-                    )}
-                  </View>
-                  <View style={{ flex: 1, minWidth: 0 }}>
-                    <Text
-                      numberOfLines={1}
-                      style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "500" }}
-                    >
-                      {w.taskTitle}
-                    </Text>
-                    <Text
-                      numberOfLines={1}
-                      style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}
-                    >
-                      {w.hostLabel} · {w.workspaceName}
-                    </Text>
-                  </View>
-                </View>
-                <View style={{ flexDirection: "row", alignItems: "center", gap: 8, flexShrink: 0 }}>
-                  <View
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "center",
-                      gap: 4.5,
-                      paddingHorizontal: 6,
-                      paddingVertical: 2,
-                      borderRadius: 999,
-                      backgroundColor: withAlpha(badgeColor, dark ? 0.14 : 0.1),
-                    }}
-                  >
-                    {isWaiting ? (
-                      <StripRadarDot color={badgeColor} size={4.5} />
-                    ) : (
-                      <StripOrbitSpinner color={badgeColor} size={10} />
-                    )}
-                    <Text
-                      style={{
-                        color: badgeColor,
-                        fontSize: 10.5,
-                        fontWeight: "500",
-                        fontVariant: ["tabular-nums"],
-                      }}
-                    >
-                      {isWaiting ? t("statusNeedsInput") : elapsed || t("statusRunning")}
-                    </Text>
-                  </View>
-                  <View style={{ flexDirection: "row", alignItems: "center", gap: 3 }}>
-                    <Text style={{ color: theme.colors.accent, fontSize: 11.5, fontWeight: "500" }}>
-                      {t("openWorkerAction")}
-                    </Text>
-                    <Icon name="ArrowUpRight" size={12} color={theme.colors.accent} />
-                  </View>
-                </View>
-              </Pressable>
-            );
-          })}
+          {renderWorkerRows()}
         </View>
       ) : null}
     </View>
