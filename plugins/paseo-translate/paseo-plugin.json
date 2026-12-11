@@ -1,0 +1,8 @@
+{
+  "id": "paseo-translate",
+  "name": "Paseo Translate",
+  "media": [],
+  "requirements": {
+    "paseo": ">=0.19.1"
+  }
+}

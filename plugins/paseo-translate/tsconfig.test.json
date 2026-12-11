@@ -1,0 +1,36 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "CommonJS",
+    "moduleResolution": "Node",
+    "baseUrl": ".",
+    "paths": {
+      "@getpaseo/plugin": [
+        "./node_modules/@getpaseo/plugin/dist/index.d.ts"
+      ],
+      "@getpaseo/plugin/server": [
+        "./node_modules/@getpaseo/plugin/dist/server/index.d.ts"
+      ]
+    },
+    "lib": [
+      "ES2023"
+    ],
+    "types": [
+      "node"
+    ],
+    "strict": true,
+    "noImplicitAny": false,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "allowSyntheticDefaultImports": true,
+    "outDir": ".test-dist",
+    "rootDir": "."
+  },
+  "include": [
+    "shared/contracts.ts",
+    "shared/markdown-protect.ts",
+    "server/cache-store.ts",
+    "server/translator.ts",
+    "test/**/*.test.ts"
+  ]
+}
