@@ -1172,7 +1172,7 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
     }
   });
 
-  it("stays silent on completed/needs_input user-driven external sessions, records deduped direct activity, preserves unread dots, and alerts only on failure", async () => {
+  it("stays completely silent on user-driven external sessions (completions, needs_input, AND failures), records deduped direct activity, and preserves unread dots", async () => {
     const { dir, file } = await makeTempStoragePath("external-quiet");
     let nowMs = Date.parse("2026-12-09T03:10:00Z");
     const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
@@ -1330,7 +1330,7 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
       assert.equal(monitor.listRecentDirectActivity().length, 1, "direct activity must dedupe per session");
       assert.match(monitor.listRecentDirectActivity()[0]!.summary ?? "", /全部通过/);
 
-      // 4) Unexpected failure on an external session DOES alert Personal Bot
+      // 4) Failures on an unmanaged external session stay completely silent (never wake Vesper)
       nowMs += 10_000;
       monitor.adoptRunningWorkers([
         {
@@ -1347,10 +1347,11 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
         },
       ]);
       await monitor.pollNow();
-      assert.equal(cards.length, 1);
-      assert.equal(sentPrompts.length, 1);
-      assert.match(sentPrompts[0]!.prompt, /CUDA OOM/);
+      assert.equal(cards.length, 0, "must NOT emit DispatchCard for unmanaged session failure");
+      assert.equal(sentPrompts.length, 0, "must NOT wake Vesper for unmanaged session failure");
+      assert.equal(notices.length, 0, "must NOT send OS notification for unmanaged session failure");
       assert.equal(clearedAgents.length, 0);
+      assert.equal(monitor.listTracked().length, 0, "unmanaged failed session must be evicted after silent drop");
     } finally {
       bridgeAc.abort();
       monitor.dispose();

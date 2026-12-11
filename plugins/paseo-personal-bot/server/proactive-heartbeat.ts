@@ -97,6 +97,11 @@ export interface ProactiveHeartbeatOptions {
     projectName: string,
     fallbackBotAgentId: string,
   ) => Promise<string | null>;
+  /**
+   * Optional ownership predicate. Only Vesper-managed / handed-off sessions are eligible for
+   * proactive failed-worker triage; direct user sessions stay completely silent.
+   */
+  isManagedSession?: (hostId: string, agentId: string) => boolean;
 }
 
 const PLACEHOLDER_RE =
@@ -214,8 +219,8 @@ export function buildProactiveHeartbeatPrompt(input: {
  * - Wakes Personal Bot only when:
  *   (a) PROJECTS.md has unresolved `## Needs Your Call` items AND both the item and Personal Bot
  *       have been idle for >= 1 hour (with a 4h cooldown & max 2 nudges per unchanged item), OR
- *   (b) A non-commander worker across any online host entered `failed` (`error`) state and has not
- *       yet been investigated.
+ *   (b) A Vesper-managed (dispatched or handed-off) worker across any online host entered `failed`
+ *       (`error`) state and has not yet been investigated.
  */
 export class ProactiveHeartbeat {
   private livePaseo: PaseoApi | null = null;
@@ -246,6 +251,7 @@ export class ProactiveHeartbeat {
     projectName: string,
     fallbackBotAgentId: string,
   ) => Promise<string | null>;
+  private readonly isManagedSessionFn: ((hostId: string, agentId: string) => boolean) | null;
 
   constructor(
     private readonly readSettings: () => Promise<PersonalBotSettings>,
@@ -323,6 +329,7 @@ export class ProactiveHeartbeat {
         ).catch(() => null);
         return routed?.agentId ?? null;
       });
+    this.isManagedSessionFn = options?.isManagedSession ?? null;
   }
 
   attachPaseo(paseo: PaseoApi): void {
@@ -442,13 +449,19 @@ export class ProactiveHeartbeat {
         }
       }
 
-      // 2. Scan for uninvestigated failed/error workers across all hosts
+      // 2. Scan for uninvestigated failed/error Vesper-managed workers across all hosts.
+      // Unmanaged / direct user sessions are strictly ignored so Vesper is never interrupted by
+      // errors in sessions the user is driving directly.
       const activeErrorSignatures = new Set<string>();
       const failedWorkers: FailedWorkerSignal[] = [];
 
       for (const ws of hub.workspaces) {
         for (const ag of ws.agents ?? []) {
           if (ag.status !== "failed") continue;
+          const managed = this.isManagedSessionFn
+            ? this.isManagedSessionFn(ws.hostId, ag.agentId)
+            : Boolean(ag.isDispatched);
+          if (!managed) continue;
           const sig = `${ws.hostId}:${ag.agentId}@${ag.updatedAt}`;
           activeErrorSignatures.add(sig);
           if (!(sig in state.investigatedErrors)) {

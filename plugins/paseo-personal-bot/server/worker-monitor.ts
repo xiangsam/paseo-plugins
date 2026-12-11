@@ -1425,22 +1425,23 @@ export class RemoteWorkerMonitor {
         }
 
         // Terminal status: "completed" | "failed"
-        // For user-driven direct sessions (external / user-resumed), stay completely silent on
-        // clean completions (no DispatchCard, no Commander LLM wake, no stale "next step" noise,
-        // and preserve Paseo's native unread dot) while recording a compact deduped freshness note.
-        // Unexpected failures still surface to Personal Bot for autonomous triage.
-        if (isExternal && nextStatus === "completed") {
-          this.recordDirectActivity({
-            hostId: entry.hostId,
-            hostLabel: entry.hostLabel,
-            workspaceId: entry.workspaceId,
-            workspaceName: entry.workspaceName,
-            agentId: entry.agentId,
-            taskTitle: entry.taskTitle,
-            provider: entry.provider || undefined,
-            finishedAt: remoteUpdatedAt ?? new Date(now).toISOString(),
-            summary,
-          });
+        // For unmanaged user-driven sessions (external / user-resumed), stay completely silent
+        // on BOTH completions AND failures — never emit DispatchCards, OS notifications, or wake
+        // Vesper for sessions that are not handed off to Vesper.
+        if (isExternal) {
+          if (nextStatus === "completed") {
+            this.recordDirectActivity({
+              hostId: entry.hostId,
+              hostLabel: entry.hostLabel,
+              workspaceId: entry.workspaceId,
+              workspaceName: entry.workspaceName,
+              agentId: entry.agentId,
+              taskTitle: entry.taskTitle,
+              provider: entry.provider || undefined,
+              finishedAt: remoteUpdatedAt ?? new Date(now).toISOString(),
+              summary,
+            });
+          }
           const latestEntry = this.tracked.get(key);
           if (latestEntry && latestEntry.roundId === entry.roundId) {
             this.tracked.delete(key);

@@ -115,7 +115,13 @@ export default function contribute(server: PluginServerContext) {
       });
     },
   });
-  const heartbeat = new ProactiveHeartbeat(readSettings, bridge);
+  const heartbeat = new ProactiveHeartbeat(readSettings, bridge, {
+    isManagedSession: (hostId, agentId) => {
+      const key = `${hostId}:${agentId}`;
+      if (workerMonitor.isSessionReleased(hostId, agentId)) return false;
+      return workerMonitor.listManagedSessionKeys(hostId).includes(key);
+    },
+  });
   const commanderTools = createPersonalBotTools(readSettings, bridge, workerMonitor);
 
   cleanups.push(
@@ -250,11 +256,10 @@ export default function contribute(server: PluginServerContext) {
       const workspaceId = agent.workspaceId ?? "";
       const workspaceName = path.basename(agent.cwd) || workspaceId;
 
-      // For local sessions the user is actively chatting in directly (including previously
-      // Bot-dispatched sessions that the user later resumed in their own tab), stay silent on
-      // normal completions (recording only a compact freshness note) and interrupt Personal Bot
-      // only on unexpected failures.
-      if (isExternalSession && outcome.kind !== "failed") {
+      // For unmanaged/direct user sessions (not handed off to Vesper), stay completely silent
+      // on completions, cancellations, AND errors — never interrupt Vesper or emit DispatchCards
+      // for sessions the user is driving directly. Record only a compact freshness note on clean completion.
+      if (isExternalSession) {
         if (outcome.kind === "completed") {
           const tail = await paseo.agents
             .ref(agent.id)

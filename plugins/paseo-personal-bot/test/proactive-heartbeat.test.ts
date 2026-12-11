@@ -134,7 +134,7 @@ describe("ProactiveHeartbeat (1h-idle decision nudges & autonomous error triage)
     }
   });
 
-  it("autonomously triages uninvestigated failed/error workers once per error timestamp", async () => {
+  it("autonomously triages uninvestigated failed/error Vesper-managed workers once per error timestamp and ignores unmanaged sessions", async () => {
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pb-hb-error-"));
     const statePath = path.join(tmpDir, "heartbeat-state.json");
     let nowMs = Date.parse("2026-12-08T08:00:00Z");
@@ -182,6 +182,15 @@ describe("ProactiveHeartbeat (1h-idle decision nudges & autonomous error triage)
                     provider: "claude/gemini-4-neon",
                     status: "failed",
                     updatedAt: "2026-12-08T07:55:00Z",
+                    isDispatched: true,
+                    isStale: false,
+                  },
+                  {
+                    agentId: "unmanaged-user-err-001",
+                    title: "用户自己聊天的报错会话",
+                    provider: "claude/opus-5.5",
+                    status: "failed",
+                    updatedAt: "2026-12-08T07:56:00Z",
                     isDispatched: false,
                     isStale: false,
                   },
@@ -196,12 +205,15 @@ describe("ProactiveHeartbeat (1h-idle decision nudges & autonomous error triage)
       );
       hb.attachPaseo(mockPaseo);
 
-      // First tick detects uninvestigated error session and wakes immediately
+      // First tick detects ONLY the Vesper-managed failed worker and ignores the unmanaged user session
       const r1 = await hb.tick();
       assert.equal(r1.triggered, true);
       assert.equal(r1.reason, "failed_workers");
+      assert.equal(r1.failedWorkers.length, 1);
+      assert.equal(r1.failedWorkers[0]!.agentId, "c1e526d4-62ca-43f4-8982-f56ca46a81b2");
       assert.equal(wakes.length, 1);
       assert.match(wakes[0]!, /c1e526d4/);
+      assert.doesNotMatch(wakes[0]!, /unmanaged-user-err-001/);
 
       // Second tick with same error timestamp does NOT re-wake
       nowMs += 15 * 60 * 1000;
