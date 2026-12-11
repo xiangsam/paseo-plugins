@@ -793,38 +793,60 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
   }
 
   // 2) Completed Assistant Reply block
-  // On desktop web, hide the ghost translate trigger until hover (0 visual clutter across long chats),
-  // while keeping it pinned when translating or displaying a translation.
+  // On desktop web, float the unpinned hover-reveal Translate trigger in the top-right
+  // corner (`position: "absolute"`) so it adds 0px vertical height below the reply and
+  // never pushes Paseo's native bottom action bar (Copy / Fork / Stats) downward.
+  const floatHoverOnWeb = !isControlsPinned && Platform.OS === "web";
+
   return (
     <View
       testID="paseo-translate-reply"
       style={{
+        position: "relative",
         alignSelf: "stretch",
         width: "100%",
         minWidth: 0,
         paddingTop: 6,
-        paddingBottom: isControlsPinned || layout.compact ? 6 : 2,
-        gap: 4,
+        paddingBottom: isControlsPinned ? 4 : 0,
+        gap: isControlsPinned || errorText ? 6 : 0,
       }}
     >
       {renderMarkdownBody()}
       {renderErrorBar()}
       {featureEnabled ? (
-        <View
-          testID={
-            !isControlsPinned && Platform.OS === "web"
-              ? "paseo-translate-hover-bar"
-              : undefined
-          }
-          style={{
-            flexDirection: "row",
-            alignItems: "center",
-            justifyContent: "flex-start",
-            minHeight: isControlsPinned ? 26 : 20,
-          }}
-        >
-          {renderControls()}
-        </View>
+        floatHoverOnWeb ? (
+          <View
+            testID="paseo-translate-hover-bar"
+            style={{
+              position: "absolute",
+              top: 4,
+              right: 0,
+              zIndex: 5,
+              borderRadius: 999,
+              borderWidth: 1,
+              borderColor: pillBorder,
+              backgroundColor: dark
+                ? "rgba(22, 25, 36, 0.78)"
+                : "rgba(255, 255, 255, 0.88)",
+              paddingHorizontal: 3,
+              paddingVertical: 1,
+              ...(glassPillWeb ?? {}),
+            }}
+          >
+            {renderControls()}
+          </View>
+        ) : (
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "flex-start",
+              paddingTop: 2,
+            }}
+          >
+            {renderControls()}
+          </View>
+        )
       ) : null}
     </View>
   );
