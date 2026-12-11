@@ -270,9 +270,23 @@ describe("Workspace vs. Agent Tab dispatch policy & prompt tone", () => {
     assert.match(medPrompt, /- Verified:/);
 
     const sysPrompt = buildPersonalBotSystemPrompt(DEFAULT_PERSONAL_BOT_SETTINGS);
+    assert.match(sysPrompt, /HARD ROLE BOUNDARY/);
+    assert.match(sysPrompt, /NEVER fetch MR diffs/);
     assert.match(sysPrompt, /Follow Paseo's Workspace vs. Agent Tab philosophy/);
     assert.match(sysPrompt, /Write worker prompts like a direct engineering teammate/);
     assert.match(sysPrompt, /用户需要你/);
     assert.match(sysPrompt, /personal_bot_message_worker/);
+
+    const customThreadPrompt = buildPersonalBotSystemPrompt(
+      DEFAULT_PERSONAL_BOT_SETTINGS,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      { title: "MR Review", threadKind: "custom" },
+    );
+    assert.doesNotMatch(customThreadPrompt, /Handle requests directly/);
+    assert.match(customThreadPrompt, /delegating all hands-on execution/);
   });
 });
