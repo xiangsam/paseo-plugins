@@ -1,7 +1,7 @@
 import { defineRpc, defineSettings } from "@getpaseo/plugin";
 import { z } from "zod";
 
-export const TRANSLATE_TIMELINE_KIND = "paseo-translate.block" as const;
+export const TRANSLATE_TIMELINE_KIND = "paseo-translate-block" as const;
 export const TRANSLATE_TIMELINE_VERSION = 1 as const;
 
 export const TranslateSourceTypeSchema = z.enum(["reasoning", "assistant_message"]);

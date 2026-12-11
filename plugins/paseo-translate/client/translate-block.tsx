@@ -153,7 +153,11 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
     memoryCache.has(memKey) ? settings.defaultDisplayMode : "original",
   );
   const [expanded, setExpanded] = useState<boolean>(() =>
-    isReasoning ? settings.autoExpandReasoning || memoryCache.has(memKey) : true,
+    isReasoning ? settings.autoExpandReasoning : true,
+  );
+  const preview = useMemo(
+    () => (isReasoning ? buildThoughtPreview(text) : ""),
+    [isReasoning, text],
   );
   const [loading, setLoading] = useState(false);
   const [errorText, setErrorText] = useState<string | null>(null);
@@ -608,7 +612,6 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
 
   // 1) Completed Thinking / Reasoning block
   if (isReasoning) {
-    const preview = useMemo(() => buildThoughtPreview(text), [text]);
     return (
       <View
         testID="paseo-translate-thinking"

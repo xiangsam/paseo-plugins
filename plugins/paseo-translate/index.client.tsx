@@ -21,8 +21,6 @@ function adjustCompletedReasoningClaim(delta: 1 | -1): void {
 
 const contribute: PluginClientContribution = (client) => {
   const cleanups: Array<() => void | Promise<void>> = [];
-  adjustCompletedReasoningClaim(1);
-  cleanups.push(() => adjustCompletedReasoningClaim(-1));
 
   cleanups.push(
     client.addSettingsScreen({
@@ -92,6 +90,10 @@ const contribute: PluginClientContribution = (client) => {
       },
     }),
   );
+
+  // Only signal paseo-obsidian-prism AFTER every renderer/transformer succeeded!
+  adjustCompletedReasoningClaim(1);
+  cleanups.push(() => adjustCompletedReasoningClaim(-1));
 
   return () => {
     for (const cleanup of cleanups) {
