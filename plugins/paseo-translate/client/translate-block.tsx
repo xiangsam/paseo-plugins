@@ -793,9 +793,9 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
   }
 
   // 2) Completed Assistant Reply block
-  // On desktop web, float the unpinned hover-reveal Translate trigger in the top-right
-  // corner (`position: "absolute"`) so it adds 0px vertical height below the reply and
-  // never pushes Paseo's native bottom action bar (Copy / Fork / Stats) downward.
+  // On desktop web, float the unpinned hover-reveal Translate trigger in the bottom-right
+  // corner (`position: "absolute"`) so it adds 0px vertical height below the reply, avoids
+  // covering the full-width opening line, and sits naturally near Paseo's bottom action bar.
   const floatHoverOnWeb = !isControlsPinned && Platform.OS === "web";
 
   return (
@@ -819,7 +819,7 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
             testID="paseo-translate-hover-bar"
             style={{
               position: "absolute",
-              top: 4,
+              bottom: 0,
               right: 0,
               zIndex: 5,
               borderRadius: 999,
