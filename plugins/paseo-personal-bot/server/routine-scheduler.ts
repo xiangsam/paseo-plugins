@@ -127,6 +127,7 @@ export class RoutineScheduler {
   private livePaseo: PaseoApi | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private ticking = false;
+  private disposed = false;
 
   constructor(
     private readonly readSettings: () => Promise<PersonalBotSettings>,
@@ -134,6 +135,9 @@ export class RoutineScheduler {
   ) {}
 
   attachPaseo(paseo: PaseoApi): void {
+    // A stale (reloaded) instance must never resurrect its 30s interval, e.g. when dispose()
+    // lands mid-tick and the in-flight tick's runNow() re-attaches.
+    if (this.disposed) return;
     this.livePaseo = paseo;
     if (!this.timer) {
       this.timer = setInterval(() => {
@@ -331,12 +335,13 @@ export class RoutineScheduler {
   }
 
   private async tick(): Promise<void> {
-    if (this.ticking || !this.livePaseo) return;
+    if (this.ticking || this.disposed || !this.livePaseo) return;
     this.ticking = true;
     try {
       const items = await this.load();
       const nowMs = Date.now();
       for (const routine of items) {
+        if (this.disposed || !this.livePaseo) break;
         if (!routine.enabled) continue;
         const dueMs = routine.nextRunAt ? Date.parse(routine.nextRunAt) : 0;
         if (!Number.isFinite(dueMs) || dueMs <= nowMs) {
@@ -351,6 +356,7 @@ export class RoutineScheduler {
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.timer) {
       clearInterval(this.timer);
       this.timer = null;

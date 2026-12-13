@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useSyncExternalStore } from "react";
 import { Platform } from "react-native";
 import {
   readWebAppearanceOverrides,
@@ -90,20 +90,65 @@ export function resolvePaseoTypography(
   };
 }
 
+function sameOverrides(a: WebAppearanceOverrides, b: WebAppearanceOverrides): boolean {
+  if (a === b) return true;
+  const keysA = Object.keys(a) as Array<keyof WebAppearanceOverrides>;
+  if (keysA.length !== Object.keys(b).length) return false;
+  return keysA.every((k) => a[k] === b[k]);
+}
+
+// One shared appearance store for every typography consumer (each MarkdownView bubble calls
+// this hook). Previously every mounted bubble registered its own window focus/storage
+// listeners and re-parsed localStorage on every window focus, producing a fresh overrides
+// object that re-rendered the entire long-context transcript on each focus.
+let sharedOverrides: WebAppearanceOverrides | null = null;
+let sharedUnsubscribe: (() => void) | null = null;
+const sharedListeners = new Set<() => void>();
+const resolvedTypographyCache = new Map<boolean, PaseoTypography>();
+
+function getSharedOverrides(): WebAppearanceOverrides {
+  if (sharedOverrides === null) sharedOverrides = readWebAppearanceOverrides();
+  return sharedOverrides;
+}
+
+function refreshSharedOverrides(): void {
+  const next = readWebAppearanceOverrides();
+  if (sharedOverrides !== null && sameOverrides(sharedOverrides, next)) return;
+  sharedOverrides = next;
+  resolvedTypographyCache.clear();
+  for (const listener of Array.from(sharedListeners)) listener();
+}
+
+function subscribeSharedOverrides(listener: () => void): () => void {
+  sharedListeners.add(listener);
+  if (!sharedUnsubscribe) {
+    sharedUnsubscribe = subscribeWebAppearanceChanges(refreshSharedOverrides);
+    // Pick up preference changes made while no consumer was mounted.
+    refreshSharedOverrides();
+  }
+  return () => {
+    sharedListeners.delete(listener);
+    if (sharedListeners.size === 0 && sharedUnsubscribe) {
+      sharedUnsubscribe();
+      sharedUnsubscribe = null;
+    }
+  };
+}
+
 export function usePaseoTypography(compact = false): PaseoTypography {
-  const [overrides, setOverrides] = useState<WebAppearanceOverrides>(() =>
-    readWebAppearanceOverrides(),
+  const overrides = useSyncExternalStore(
+    subscribeSharedOverrides,
+    getSharedOverrides,
+    getSharedOverrides,
   );
 
-  useEffect(() => {
-    setOverrides(readWebAppearanceOverrides());
-    return subscribeWebAppearanceChanges(() => {
-      setOverrides(readWebAppearanceOverrides());
-    });
-  }, []);
-
-  return useMemo(
-    () => resolvePaseoTypography(compact, overrides),
-    [compact, overrides],
-  );
+  return useMemo(() => {
+    if (overrides !== sharedOverrides) return resolvePaseoTypography(compact, overrides);
+    let resolved = resolvedTypographyCache.get(compact);
+    if (!resolved) {
+      resolved = resolvePaseoTypography(compact, overrides);
+      resolvedTypographyCache.set(compact, resolved);
+    }
+    return resolved;
+  }, [compact, overrides]);
 }

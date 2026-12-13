@@ -89,6 +89,15 @@ function formatAge(iso: string | null): string {
   return `${Math.floor(hours / 24)}d`;
 }
 
+function reuseIfJsonEqual<T>(prev: T | undefined, next: T): T {
+  if (prev === undefined || prev === next) return next;
+  try {
+    return JSON.stringify(prev) === JSON.stringify(next) ? prev : next;
+  } catch {
+    return next;
+  }
+}
+
 // Module-level warm cache so switching back into Personal Bot never flashes empty or re-scrolls from top
 const hubStateCache = new Map<string, HubData>();
 const selectedBotCache = new Map<string, string>();
@@ -264,6 +273,11 @@ export function PersonalBotHubScreen({
   const [selectedHostId, setSelectedHostId] = useState<string>("all");
   const [expandedWorkspaces, setExpandedWorkspaces] = useState<Record<string, boolean>>({});
   const [filePreviewTarget, setFilePreviewTarget] = useState<FilePreviewRequest | null>(null);
+  // Stable identity: this flows into every MarkdownView bubble; an inline arrow here re-rendered
+  // (and re-parsed) the entire transcript on every hub render / streaming delta.
+  const openFilePreview = useCallback((target: FilePreviewRequest) => {
+    setFilePreviewTarget(target);
+  }, []);
   const [composerInsert, setComposerInsert] = useState<ComposerInsertRequest | null>(null);
   const [failedSend, setFailedSend] = useState<FailedSendState | null>(null);
   const [liveComposer, setLiveComposer] = useState<PluginComposer | null>(null);
@@ -300,18 +314,32 @@ export function PersonalBotHubScreen({
         }).catch(() => undefined);
       }
       const res = await fetchHub({});
+      // Structural sharing across the 12s poll: keep the previous reference for every
+      // unchanged slice so threads / sibling feeds / entity index / decision rules do not
+      // churn and re-render (and re-merge) the whole long-context transcript every poll.
+      const prevHub = hubStateCache.get(host.id);
       const nextHub: HubData = {
-        bot: res.bot,
-        botChats: res.botChats,
-        hosts: res.hosts,
-        summary: res.summary,
-        dispatchedWorkers: res.dispatchedWorkers,
-        workspaces: res.workspaces,
-        projects: res.projects ?? [],
-        resolvedDecisionRules: res.resolvedDecisionRules ?? [],
+        bot: reuseIfJsonEqual(prevHub?.bot, res.bot),
+        botChats: reuseIfJsonEqual(prevHub?.botChats, res.botChats),
+        hosts: reuseIfJsonEqual(prevHub?.hosts, res.hosts),
+        summary: reuseIfJsonEqual(prevHub?.summary, res.summary),
+        dispatchedWorkers: reuseIfJsonEqual(prevHub?.dispatchedWorkers, res.dispatchedWorkers),
+        workspaces: reuseIfJsonEqual(prevHub?.workspaces, res.workspaces),
+        projects: reuseIfJsonEqual(prevHub?.projects, res.projects ?? []),
+        resolvedDecisionRules: reuseIfJsonEqual(
+          prevHub?.resolvedDecisionRules,
+          res.resolvedDecisionRules ?? [],
+        ),
       };
-      hubStateCache.set(host.id, nextHub);
-      setData(nextHub);
+      const unchanged =
+        prevHub !== undefined &&
+        (Object.keys(nextHub) as Array<keyof HubData>).every((k) => nextHub[k] === prevHub[k]);
+      if (!unchanged) {
+        hubStateCache.set(host.id, nextHub);
+        setData(nextHub);
+      } else {
+        setData((prev) => (prev === prevHub ? prev : prevHub));
+      }
       // Seed read baseline for threads observed on first load so historical or empty
       // 0-message threads NEVER falsely show unread dots, while truly newly-created
       // message-bearing threads arriving AFTER initial hydration DO light up!
@@ -1125,7 +1153,7 @@ export function PersonalBotHubScreen({
             onSelectThinking={(choice) => void handleSelectThinking(choice)}
             onOpenWorker={openWorkerPreservingSidebar}
             onOpenWorkspace={openWorkspacePreservingSidebar}
-            onOpenFile={(target) => setFilePreviewTarget(target)}
+            onOpenFile={openFilePreview}
             onWorkerPermissionResponded={() => void loadHub()}
           />
 
@@ -1718,7 +1746,7 @@ export function PersonalBotHubScreen({
               entityIndex={markdownEntityIndex}
               onOpenAgent={openWorkerPreservingSidebar}
               onOpenWorkspace={openWorkspacePreservingSidebar}
-              onOpenFile={(target) => setFilePreviewTarget(target)}
+              onOpenFile={openFilePreview}
               onTidyStarted={(agentId) => {
                 selectedBotCache.set(host.id, agentId);
                 setSelectedBotAgentId(agentId);

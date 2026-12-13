@@ -90,6 +90,29 @@ describe("Markdown format protection & chunking", () => {
     assert.equal(chunks.join("\n"), doc);
   });
 
+  it("masks pathological long lines in linear time (no catastrophic backtracking)", () => {
+    const hostile = [
+      "<a" + " ".repeat(200_000) + "x",
+      "[".repeat(200_000),
+      "see [docs" + "[".repeat(100_000) + "](https://x)",
+    ];
+    const startedAt = Date.now();
+    for (const line of hostile) maskInlineMarkdownTokens(line);
+    // Previously ~5s each at this size (O(n^2)); linear versions finish in a few ms
+    assert.ok(Date.now() - startedAt < 1_000, `masking took ${Date.now() - startedAt}ms`);
+
+    // Semantics unchanged for normal inline HTML and links
+    const { masked, tokens } = maskInlineMarkdownTokens(
+      'Press <kbd>Cmd</kbd> or <a  href="x"  >go</a> then [a[b](u) and [Guide](https://g).',
+    );
+    assert.deepEqual(tokens, ["(u)", "(https://g)", "<kbd>", "</kbd>", '<a  href="x"  >', "</a>"]);
+    assert.equal(
+      restoreInlineMarkdownTokens(masked, tokens),
+      'Press <kbd>Cmd</kbd> or <a  href="x"  >go</a> then [a[b](u) and [Guide](https://g).',
+    );
+    assert.match(masked, /\[a\[b\]@@PT\d+@@/);
+  });
+
   it("detects dominant Chinese vs English prose ignoring code blocks", () => {
     const mostlyEn = "Refactored `译文` helper and verified `测试` edge cases in parser.";
     const mostlyZh = "已完成 `translator.ts` 重构并补充了全部单元测试，验证保格式翻译通过。";

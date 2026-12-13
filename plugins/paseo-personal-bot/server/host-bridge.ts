@@ -178,17 +178,7 @@ export class MultiHostBridge {
     hostQuery?: string,
   ): Promise<HubHostItem | null> {
     const { hosts } = await this.listKnownHosts(paseo);
-    const trimmed = hostQuery?.trim();
-    if (!trimmed) {
-      return hosts.find((h) => h.isSelf) ?? hosts[0] ?? null;
-    }
-    const lower = trimmed.toLowerCase();
-    return (
-      hosts.find((h) => h.serverId === trimmed) ??
-      hosts.find((h) => h.label.toLowerCase() === lower) ??
-      hosts.find((h) => h.label.toLowerCase().includes(lower)) ??
-      null
-    );
+    return findKnownHost(hosts, hostQuery);
   }
 
   dispose(): void {
@@ -199,4 +189,26 @@ export class MultiHostBridge {
     this.pending.clear();
     this.subscribers.clear();
   }
+}
+
+/**
+ * Resolves a host query (server id, exact label, or label substring; empty -> self host)
+ * against an already-fetched host list, so callers holding a fresh list avoid a second
+ * `hosts.list` round trip.
+ */
+export function findKnownHost(
+  hosts: readonly HubHostItem[],
+  hostQuery?: string,
+): HubHostItem | null {
+  const trimmed = hostQuery?.trim();
+  if (!trimmed) {
+    return hosts.find((h) => h.isSelf) ?? hosts[0] ?? null;
+  }
+  const lower = trimmed.toLowerCase();
+  return (
+    hosts.find((h) => h.serverId === trimmed) ??
+    hosts.find((h) => h.label.toLowerCase() === lower) ??
+    hosts.find((h) => h.label.toLowerCase().includes(lower)) ??
+    null
+  );
 }

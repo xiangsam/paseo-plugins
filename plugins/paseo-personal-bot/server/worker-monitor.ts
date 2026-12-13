@@ -29,6 +29,7 @@ const MANAGED_SESSIONS_FILENAME = "managed-sessions.json";
 const MAX_MANAGED_SESSION_ENTRIES = 200;
 const TRACK_EXPIRE_MS = 12 * 3_600_000;
 const DIRECT_ACTIVITY_EXPIRE_MS = 24 * 3_600_000;
+const MAX_INSPECTED_MARKS = 256;
 const MAX_DIRECT_ACTIVITY_ENTRIES = 16;
 const DEFAULT_POLL_INTERVAL_MS = 5_000;
 const DEFAULT_STARTUP_GRACE_MS = 45_000;
@@ -181,7 +182,10 @@ export class RemoteWorkerMonitor {
   private handedOffSessions = new Set<string>();
   private managedMeta = new Map<string, ManagedSessionMeta>();
   private releasedSessions = new Set<string>();
+  // Only consulted while the persisted managed-sessions file is loading; cleared and no longer
+  // grown afterwards so it can't accumulate every session key over days of uptime.
   private mutatedManagedKeys = new Set<string>();
+  private managedLoadSettled = false;
   private livePaseo: PaseoApi | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private ambientTimer: ReturnType<typeof setInterval> | null = null;
@@ -305,7 +309,7 @@ export class RemoteWorkerMonitor {
     for (const k of this.managedMeta.keys()) {
       if (!this.handedOffSessions.has(k)) this.managedMeta.delete(k);
     }
-    this.mutatedManagedKeys.add(key);
+    this.noteManagedMutation(key);
     return !hadManaged || removedReleased || metaChanged;
   }
 
@@ -318,7 +322,7 @@ export class RemoteWorkerMonitor {
     }
     this.releasedSessions.add(key);
     this.capSet(this.releasedSessions);
-    this.mutatedManagedKeys.add(key);
+    this.noteManagedMutation(key);
     return removedManaged || !hadReleased;
   }
 
@@ -378,7 +382,7 @@ export class RemoteWorkerMonitor {
   unmarkHandedOff(hostId: string, agentId: string): void {
     if (!hostId || !agentId) return;
     const key = `${hostId}:${agentId}`;
-    this.mutatedManagedKeys.add(key);
+    this.noteManagedMutation(key);
     this.managedMeta.delete(key);
     if (this.handedOffSessions.delete(key)) {
       void this.persistManaged();
@@ -631,7 +635,15 @@ export class RemoteWorkerMonitor {
   markInspected(hostId: string | undefined, agentId: string): void {
     if (this.disposed || !agentId) return;
     const key = `${hostId || "local"}:${agentId}`;
-    this.inspectedAtByAgent.set(key, this.nowFn());
+    const now = this.nowFn();
+    this.inspectedAtByAgent.set(key, now);
+    // Bounded over long uptimes: an inspect mark older than the direct-activity window can
+    // never suppress a (non-expired) activity record, so dropping it is behavior-preserving.
+    if (this.inspectedAtByAgent.size > MAX_INSPECTED_MARKS) {
+      for (const [k, at] of this.inspectedAtByAgent) {
+        if (now - at > DIRECT_ACTIVITY_EXPIRE_MS) this.inspectedAtByAgent.delete(k);
+      }
+    }
   }
 
   clearDirectActivity(hostId: string | undefined, agentId: string): void {
@@ -659,6 +671,10 @@ export class RemoteWorkerMonitor {
     }
     const inspectedAt = this.inspectedAtByAgent.get(key) ?? 0;
     return entry.recordedAt > inspectedAt ? entry.item : null;
+  }
+
+  private noteManagedMutation(key: string): void {
+    if (!this.managedLoadSettled) this.mutatedManagedKeys.add(key);
   }
 
   private ensureLoaded(): Promise<void> {
@@ -786,7 +802,10 @@ export class RemoteWorkerMonitor {
       } catch {
         // No persisted tracked workers yet
       }
-    })();
+    })().finally(() => {
+      this.managedLoadSettled = true;
+      this.mutatedManagedKeys.clear();
+    });
     return this.loadPromise;
   }
 
@@ -1042,6 +1061,10 @@ export class RemoteWorkerMonitor {
   private ensureTimer(): void {
     if (this.disposed || this.timer || this.tracked.size === 0) return;
     this.timer = setInterval(() => {
+      // A periodic tick landing mid-poll is simply skipped (the next tick follows the normal
+      // cadence). Only explicit pollNow() triggers request an immediate follow-up re-poll,
+      // so slow inspects of many workers can't turn the monitor into a continuous busy loop.
+      if (this.polling) return;
       void this.pollNow();
     }, this.pollIntervalMs);
   }
@@ -1093,7 +1116,7 @@ export class RemoteWorkerMonitor {
         if (record.archivedAt || isDelegatedSubagent(record)) {
           this.tracked.delete(key);
           this.handedOffSessions.delete(key);
-          this.mutatedManagedKeys.add(key);
+          this.noteManagedMutation(key);
           mutated = true;
           continue;
         }
@@ -1317,9 +1340,20 @@ export class RemoteWorkerMonitor {
 
         const isExternal = entry.source === "external";
 
+        // Only resolve routing on ticks that will actually emit a card / wake below. A worker
+        // parked in needs_input (or awaiting a wake retry) otherwise re-ran the multi-RPC
+        // project resolution every poll for up to TRACK_EXPIRE_MS.
+        const willEmitThisTick =
+          nextStatus === "needs_input"
+            ? nextStatus !== entry.lastStatus ||
+              pendingPermissions !== entry.lastPermissionCount ||
+              Boolean(entry.pendingNeedsInputWakeKey)
+            : nextStatus !== entry.lastStatus ||
+              entry.terminalCardSentForRound === entry.roundId;
+
         // Auto-route managed worker reports into their project's dedicated Vesper thread
         // (creating the project thread on demand when needed).
-        if (!isExternal && this.resolveReportBotAgentIdFn) {
+        if (!isExternal && willEmitThisTick && this.resolveReportBotAgentIdFn) {
           const routedBotId = await this.resolveReportBotAgentIdFn(
             this.livePaseo,
             settings,

@@ -241,6 +241,9 @@ export function useWorkerPendingPermissions(workers: readonly HubWorkerItem[]): 
 
     let cancelled = false;
     const unsubs: Array<() => void> = [];
+    // Last live subscription event per worker: the 5s safety poll only issues a refresh RPC for
+    // workers whose live stream has been quiet, instead of N redundant RPCs every 5s.
+    const lastLiveAtByKey = new Map<string, number>();
 
     const updateKey = (key: string, raw: readonly unknown[] | null | undefined) => {
       if (cancelled) return;
@@ -285,6 +288,7 @@ export function useWorkerPendingPermissions(workers: readonly HubWorkerItem[]): 
         const unsub = handle.subscribe(() => {
           const snap = handle.current();
           if (snap) {
+            lastLiveAtByKey.set(key, Date.now());
             updateKey(key, (snap as { pendingPermissions?: readonly unknown[] }).pendingPermissions);
           }
         });
@@ -296,7 +300,9 @@ export function useWorkerPendingPermissions(workers: readonly HubWorkerItem[]): 
     }
 
     const pollTimer = setInterval(() => {
+      const now = Date.now();
       for (const key of keys) {
+        if (now - (lastLiveAtByKey.get(key) ?? 0) < 5_000) continue;
         const worker = workersByKeyRef.current.get(key);
         if (worker) void refreshOne(key, worker.hostId, worker.agentId);
       }

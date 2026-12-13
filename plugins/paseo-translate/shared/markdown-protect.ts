@@ -139,9 +139,11 @@ export function maskInlineMarkdownTokens(line: string): ProtectedInlineResult {
   // 3. Markdown images ![alt](url) -> keep verbatim
   out = out.replace(/!\[[^\]]*\]\([^)\s]+(?:\s+"[^"]*")?\)/g, (m) => stash(m));
 
-  // 4. Markdown links [label](dest) -> protect destination so label can still translate cleanly
+  // 4. Markdown links [label](dest) -> protect destination so label can still translate cleanly.
+  //    The label excludes "[" so a run of unmatched "[" cannot rescan to end of line per
+  //    bracket (O(n^2)); output is unchanged because the label is re-emitted verbatim.
   out = out.replace(
-    /(\[[^\]]+\])(\([^)\n]+\))/g,
+    /(\[[^\[\]]+\])(\([^)\n]+\))/g,
     (_m, labelPart: string, destPart: string) => `${labelPart}${stash(destPart)}`,
   );
 
@@ -151,8 +153,9 @@ export function maskInlineMarkdownTokens(line: string): ProtectedInlineResult {
     (m) => stash(m),
   );
 
-  // 6. Inline HTML tags (<kbd>, </kbd>, <br/>, etc.)
-  out = out.replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s+[^<>]*)?\/?>/g, (m) => stash(m));
+  // 6. Inline HTML tags (<kbd>, </kbd>, <br/>, etc.). `\s[^<>]*` (not `\s+[^<>]*`, whose two
+  //    quantifiers both match whitespace) keeps long whitespace runs linear; same matches.
+  out = out.replace(/<\/?[a-zA-Z][a-zA-Z0-9-]*(?:\s[^<>]*)?\/?>/g, (m) => stash(m));
 
   return { masked: out, tokens };
 }

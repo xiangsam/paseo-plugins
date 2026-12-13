@@ -15,9 +15,30 @@ const contribute: PluginServerContribution = (server) => {
   const settingsHandle = server.registerSettings(translateSettings);
   const cache = new TranslationCacheStore();
 
-  const readSettings = async (): Promise<TranslateSettings> => {
-    const state = await settingsHandle.read();
-    return state.status === "ready" ? state.values : DEFAULT_TRANSLATE_SETTINGS;
+  // Opening a long conversation fires one passive lookup RPC per completed block; memoize the
+  // settings read instead of hitting the settings store thousands of times. The subscription
+  // keeps it fresh; non-ready states just invalidate so the next call re-reads.
+  let settingsMemo: Promise<TranslateSettings> | null = null;
+  const unsubscribeSettings = settingsHandle.subscribe((state) => {
+    settingsMemo = state.status === "ready" ? Promise.resolve(state.values) : null;
+  });
+
+  const readSettings = (): Promise<TranslateSettings> => {
+    if (settingsMemo) return settingsMemo;
+    const pending = settingsHandle
+      .read()
+      .then((state) => (state.status === "ready" ? state.values : DEFAULT_TRANSLATE_SETTINGS));
+    settingsMemo = pending;
+    // Only memoize successful ready reads; retry on failure or a not-yet-ready store
+    pending.then(
+      (values) => {
+        if (settingsMemo === pending && values === DEFAULT_TRANSLATE_SETTINGS) settingsMemo = null;
+      },
+      () => {
+        if (settingsMemo === pending) settingsMemo = null;
+      },
+    );
+    return pending;
   };
 
   server.handle(translateTextRpc, async (input) => {
@@ -69,8 +90,9 @@ const contribute: PluginServerContribution = (server) => {
     return { ok: true, cleared };
   });
 
-  return () => {
-    // Nothing to tear down
+  return async () => {
+    await unsubscribeSettings();
+    await cache.flush();
   };
 };
 

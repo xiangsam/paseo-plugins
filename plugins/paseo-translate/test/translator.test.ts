@@ -131,6 +131,55 @@ describe("Translator engines & persistent cache", () => {
     }
   });
 
+  it("shares one upstream call between identical concurrent translations, but not with forceRefresh", async () => {
+    const { dir, cache } = await makeTempCache();
+    let calls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const slowFetch: FetchLike = async () => {
+      calls++;
+      await gate;
+      return new Response(JSON.stringify({ choices: [{ message: { content: "译文" } }] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+    const settings: TranslateSettings = {
+      ...DEFAULT_TRANSLATE_SETTINGS,
+      engine: "openai",
+      apiBaseUrl: "https://gateway.local/v1",
+      model: "gpt-4o-mini",
+    };
+    const req = (forceRefresh = false) =>
+      translateMarkdownBlock({
+        text: "Same block",
+        sourceType: "assistant_message",
+        forceRefresh,
+        settings,
+        cache,
+        fetchImpl: slowFetch,
+      });
+
+    try {
+      const a = req();
+      const b = req();
+      // Let a/b miss the cache and register (a) / join (b) before the forced request starts
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      const forced = req(true);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      release();
+      const [ra, rb, rf] = await Promise.all([a, b, forced]);
+      assert.equal(ra.translatedText, "译文");
+      assert.equal(rb.translatedText, "译文");
+      assert.equal(rf.translatedText, "译文");
+      assert.equal(calls, 2, "identical non-forced requests dedupe; forceRefresh runs its own call");
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it("translates via Anthropic Messages API and keyless free engine preserving code fences", async () => {
     const { dir, cache } = await makeTempCache();
 

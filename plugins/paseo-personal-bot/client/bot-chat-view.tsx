@@ -1,6 +1,15 @@
 import { type PluginScreenProps, useTranslation } from "@getpaseo/plugin/client";
 import { Icon, Modal, ProviderIcon, ScrollView, TextInput, useToast } from "@getpaseo/plugin/client/ui";
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  type ComponentProps,
+  memo,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { ActivityIndicator, Animated, Easing, Keyboard, Platform, Pressable, Text, type TextInput as NativeTextInput, View } from "react-native";
 import {
   type BotChatThread,
@@ -41,6 +50,7 @@ import {
   stripLeadingRouteEchoLine,
   stripMentionRange,
 } from "../shared/markdown-parser";
+import { reuseStableKeyedItems, structurallyEqual } from "../shared/structural-sharing";
 import {
   type AnsweredReceipt,
   AnsweredReceiptsRow,
@@ -1742,6 +1752,110 @@ const AssistantMessageBlock = memo(function AssistantMessageBlock({
   );
 });
 
+/**
+ * Stable, identity-preserving action dispatchers shared by every timeline row. Rows derive
+ * their per-bubble callbacks from primitive props, so parent re-renders (every streaming
+ * delta / hub poll) no longer hand each historical bubble brand-new inline closures that
+ * defeat `memo` and force the whole long-context transcript to re-render.
+ */
+interface TimelineRowActions {
+  selectThread: (agentId: string) => void;
+  toggleDecisionRead: (canonicalKey: string, read: boolean, rawFallbackKey?: string) => void;
+  stopThread: (agentId: string) => void;
+  reply: (quote: ReplyQuoteTarget) => void;
+}
+
+const TimelineAssistantRow = memo(function TimelineAssistantRow({
+  actions,
+  blockKey,
+  decisionCanonicalKey,
+  originAgentId,
+  stopAgentId,
+  replyEnabled,
+  replyTargetAgentId,
+  replyTargetThreadTitle,
+  ...rest
+}: Omit<
+  ComponentProps<typeof AssistantMessageBlock>,
+  "onToggleDecisionRead" | "onPressOrigin" | "onStopStreaming" | "onReply"
+> & {
+  actions: TimelineRowActions;
+  blockKey: string;
+  decisionCanonicalKey?: string;
+  originAgentId?: string;
+  stopAgentId?: string;
+  replyEnabled: boolean;
+  replyTargetAgentId?: string;
+  replyTargetThreadTitle?: string;
+}) {
+  const decisionRead = rest.decisionRead ?? false;
+  const onToggleDecisionRead = useMemo(
+    () =>
+      decisionCanonicalKey
+        ? () => actions.toggleDecisionRead(decisionCanonicalKey, !decisionRead, blockKey)
+        : undefined,
+    [actions, blockKey, decisionCanonicalKey, decisionRead],
+  );
+  const onPressOrigin = useMemo(
+    () => (originAgentId ? () => actions.selectThread(originAgentId) : undefined),
+    [actions, originAgentId],
+  );
+  const onStopStreaming = useMemo(
+    () => (stopAgentId ? () => actions.stopThread(stopAgentId) : undefined),
+    [actions, stopAgentId],
+  );
+  const onReply = useMemo(
+    () =>
+      replyEnabled
+        ? (target: ReplyQuoteTarget) =>
+            actions.reply({
+              ...target,
+              ...(decisionCanonicalKey ? { decisionBlockKey: decisionCanonicalKey } : {}),
+              ...(replyTargetAgentId !== undefined
+                ? { targetAgentId: replyTargetAgentId, targetThreadTitle: replyTargetThreadTitle }
+                : {}),
+            })
+        : undefined,
+    [actions, decisionCanonicalKey, replyEnabled, replyTargetAgentId, replyTargetThreadTitle],
+  );
+  return (
+    <AssistantMessageBlock
+      {...rest}
+      onToggleDecisionRead={onToggleDecisionRead}
+      onPressOrigin={onPressOrigin}
+      onStopStreaming={onStopStreaming}
+      onReply={onReply}
+    />
+  );
+});
+
+const TimelineUserRow = memo(function TimelineUserRow({
+  actions,
+  originAgentId,
+  ...rest
+}: Omit<ComponentProps<typeof UserMessageBlock>, "onPressOrigin"> & {
+  actions: TimelineRowActions;
+  originAgentId?: string;
+}) {
+  const onPressOrigin = useMemo(
+    () => (originAgentId ? () => actions.selectThread(originAgentId) : undefined),
+    [actions, originAgentId],
+  );
+  return <UserMessageBlock {...rest} onPressOrigin={onPressOrigin} />;
+});
+
+// Decision-badge regex scans (with up-to-400-char lookahead spans) are cached per stable
+// block object, so streaming deltas only re-scan the changed tail bubble instead of every
+// historical assistant message in a long transcript / Unified Inbox.
+const decisionRequestByBlock = new WeakMap<object, boolean>();
+function isDecisionRequestMessageCached(block: { text: string }): boolean {
+  const cached = decisionRequestByBlock.get(block);
+  if (cached !== undefined) return cached;
+  const result = isDecisionRequestMessage(block.text);
+  decisionRequestByBlock.set(block, result);
+  return result;
+}
+
 function groupTimelineEntries(entries: BotChatEntry[]): ChatFeedBlock[] {
   return buildChatFeedBlocks(
     entries.map((entry) => {
@@ -3141,7 +3255,7 @@ export function BotChatView({
     attachedWakeTag?: string;
   };
 
-  const blocks = useMemo<InboxFoldedBlock[]>(() => {
+  const computedBlocks = useMemo<InboxFoldedBlock[]>(() => {
     let raw: MergedChatFeedBlock[];
     if (isUnifiedInbox && unifiedSiblingFeeds && activeBotAgentId) {
       const primaryMeta: ThreadFeedSourceMeta = {
@@ -3276,6 +3390,17 @@ export function BotChatView({
     return raw;
   }, [activeBotAgentId, activeThread?.title, botName, chat.entries, isInboxView, isUnifiedInbox, t, unifiedSiblingFeeds]);
 
+  // Structural sharing across recomputes: every streaming delta (or hub poll) rebuilds the
+  // whole feed with fresh block objects. Reusing the previous reference for every unchanged
+  // block keeps `items` / `data` / `attachedDispatches` props identical so memoized
+  // historical rows (and their Markdown) skip re-rendering; only the live tail re-renders.
+  const prevBlocksRef = useRef<readonly InboxFoldedBlock[]>([]);
+  const blocks = useMemo(() => {
+    const stable = reuseStableKeyedItems(prevBlocksRef.current, computedBlocks);
+    prevBlocksRef.current = stable;
+    return stable;
+  }, [computedBlocks]);
+
   const lastBlockByThread = useMemo(() => {
     const map = new Map<string, { key: string; kind: InboxFoldedBlock["kind"] }>();
     for (const b of blocks) {
@@ -3312,7 +3437,7 @@ export function BotChatView({
       }
     >();
     for (const b of blocks) {
-      if (b.kind === "assistant" && isDecisionRequestMessage(b.text)) {
+      if (b.kind === "assistant" && isDecisionRequestMessageCached(b)) {
         const canonicalKey = getCanonicalDecisionKey(b);
         map.set(b.key, {
           canonicalKey,
@@ -3443,6 +3568,23 @@ export function BotChatView({
   const isHydrating =
     hubLoading || (Boolean(activeBotAgentId) && !chat.hydrated);
 
+  // Historical DispatchCards in this conversation, kept referentially stable while their
+  // content is unchanged so the derived entity index below does not churn on every
+  // streaming delta (a new index object re-renders every Markdown bubble in the transcript).
+  const prevHistoricalDispatchesRef = useRef<readonly DispatchCardData[]>([]);
+  const historicalDispatches = useMemo(() => {
+    const list: DispatchCardData[] = [];
+    for (const block of blocks) {
+      if (block.kind === "dispatch" && block.data) list.push(block.data);
+      if (block.attachedDispatches) list.push(...block.attachedDispatches);
+    }
+    if (structurallyEqual(prevHistoricalDispatchesRef.current, list, 3)) {
+      return prevHistoricalDispatchesRef.current;
+    }
+    prevHistoricalDispatchesRef.current = list;
+    return list;
+  }, [blocks]);
+
   // Augment live entityIndex with historical DispatchCards in this conversation so archived
   // or older worker mentions still resolve their exact harness icon and unified member name.
   const effectiveEntityIndex = useMemo<MarkdownEntityIndex | undefined>(() => {
@@ -3466,15 +3608,8 @@ export function BotChatView({
         added = true;
       }
     };
-    for (const block of blocks) {
-      if (block.kind === "dispatch" && block.data) {
-        indexDispatch(block.data);
-      }
-      if (block.attachedDispatches) {
-        for (const d of block.attachedDispatches) {
-          indexDispatch(d);
-        }
-      }
+    for (const d of historicalDispatches) {
+      indexDispatch(d);
     }
     if (!added) return entityIndex;
     return {
@@ -3482,7 +3617,7 @@ export function BotChatView({
       agentsByKey: mergedAgents,
       workspacesById: entityIndex?.workspacesById ?? new Map(),
     };
-  }, [blocks, botHostId, entityIndex]);
+  }, [botHostId, entityIndex, historicalDispatches]);
 
   const activeProvider =
     chat.agent?.provider ||
@@ -3893,6 +4028,23 @@ export function BotChatView({
       }
     },
     [activeBotAgentId, chat, onStopAgent],
+  );
+
+  // Identity-stable row actions that always call the latest handlers (handleStopSpecificThread
+  // changes with every `chat` snapshot; onSelectThread with every hub refresh).
+  const timelineLatestRef = useRef({ onSelectThread, markDecisionRead, handleStopSpecificThread });
+  useLayoutEffect(() => {
+    timelineLatestRef.current = { onSelectThread, markDecisionRead, handleStopSpecificThread };
+  });
+  const timelineActions = useMemo<TimelineRowActions>(
+    () => ({
+      selectThread: (agentId) => timelineLatestRef.current.onSelectThread?.(agentId),
+      toggleDecisionRead: (canonicalKey, read, rawFallbackKey) =>
+        timelineLatestRef.current.markDecisionRead(canonicalKey, read, rawFallbackKey),
+      stopThread: (agentId) => timelineLatestRef.current.handleStopSpecificThread(agentId),
+      reply: (quote) => setReplyQuote(quote),
+    }),
+    [],
   );
 
   const handleStop = useCallback(() => {
@@ -4679,14 +4831,14 @@ export function BotChatView({
             const isProjectOrigin = Boolean(isUnifiedInbox && src && src.threadKind !== "general");
             const originLabel = isProjectOrigin ? src?.projectName || src?.title || "" : "";
             const originIsProject = src?.threadKind === "project";
-            const handlePressOrigin =
-              src && originLabel ? () => onSelectThread?.(src.agentId) : undefined;
+            const originAgentId = src && originLabel ? src.agentId : undefined;
 
             if (block.kind === "user") {
               const isSystemWake = Boolean(parseSystemWakeBanner(block.text));
               return (
-                <UserMessageBlock
+                <TimelineUserRow
                   key={block.key}
+                  actions={timelineActions}
                   text={block.text}
                   theme={theme}
                   typography={typography}
@@ -4695,7 +4847,7 @@ export function BotChatView({
                   inlineMeta={isInboxView}
                   originLabel={isSystemWake ? undefined : originLabel || undefined}
                   originIsProject={originIsProject}
-                  onPressOrigin={isSystemWake ? undefined : handlePressOrigin}
+                  originAgentId={isSystemWake ? undefined : originAgentId}
                 />
               );
             }
@@ -4710,9 +4862,14 @@ export function BotChatView({
                 isInboxView &&
                 Boolean(ownerId && runningAgentIds.has(ownerId)) &&
                 lastBlockByThread.get(ownerId)?.key === block.key;
+              const replyToProjectThread = Boolean(
+                isUnifiedInbox && src && src.threadKind !== "general",
+              );
               return (
-                <AssistantMessageBlock
+                <TimelineAssistantRow
                   key={block.key}
+                  actions={timelineActions}
+                  blockKey={block.key}
                   text={block.text}
                   theme={theme}
                   typography={typography}
@@ -4721,50 +4878,22 @@ export function BotChatView({
                   bubbleMode={isInboxView}
                   isDecision={isDecision}
                   decisionRead={isDecisionRead}
-                  onToggleDecisionRead={
-                    decMeta
-                      ? () =>
-                          markDecisionRead(decMeta.canonicalKey, !isDecisionRead, block.key)
-                      : undefined
-                  }
+                  decisionCanonicalKey={decMeta?.canonicalKey}
                   originLabel={originLabel || undefined}
                   originIsProject={originIsProject}
-                  onPressOrigin={handlePressOrigin}
+                  originAgentId={originAgentId}
                   wakeTag={block.attachedWakeTag}
                   attachedDispatches={block.attachedDispatches}
                   streaming={isStreamingTailOfThread}
-                  onStopStreaming={
-                    isStreamingTailOfThread && ownerId
-                      ? () => handleStopSpecificThread(ownerId)
-                      : undefined
-                  }
+                  stopAgentId={isStreamingTailOfThread && ownerId ? ownerId : undefined}
                   botHostId={botHostId}
                   entityIndex={effectiveEntityIndex}
                   onOpenAgent={onOpenWorker}
                   onOpenWorkspace={onOpenWorkspace}
                   onOpenFile={onOpenFile}
-                  onReply={
-                    block.text.trim().length > 0
-                      ? (target) => {
-                          const decisionPatch = decMeta
-                            ? { decisionBlockKey: decMeta.canonicalKey }
-                            : {};
-                          if (isUnifiedInbox && src && src.threadKind !== "general") {
-                            setReplyQuote({
-                              ...target,
-                              ...decisionPatch,
-                              targetAgentId: src.agentId,
-                              targetThreadTitle: originLabel,
-                            });
-                          } else {
-                            setReplyQuote({
-                              ...target,
-                              ...decisionPatch,
-                            });
-                          }
-                        }
-                      : undefined
-                  }
+                  replyEnabled={block.text.trim().length > 0}
+                  replyTargetAgentId={replyToProjectThread && src ? src.agentId : undefined}
+                  replyTargetThreadTitle={replyToProjectThread ? originLabel : undefined}
                 />
               );
             }

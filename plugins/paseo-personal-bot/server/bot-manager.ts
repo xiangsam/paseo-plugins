@@ -38,7 +38,7 @@ import {
   pickWorkerModeId,
   shouldCreateWorktreeForDispatch,
 } from "../shared/worker-mode";
-import type { MultiHostBridge } from "./host-bridge";
+import { findKnownHost, type MultiHostBridge } from "./host-bridge";
 import { readResolvedDecisionRules } from "./memory-store";
 import { resolveWorkerProfileRouting } from "./worker-profiles";
 
@@ -1714,6 +1714,28 @@ function formatInspectMessages(
   return formattedReversed.reverse();
 }
 
+// Short-lived shared snapshot of a host's active agent list for the subagent scan below.
+// The worker monitor inspects every tracked worker sequentially each 5s poll; without this
+// each inspect pulled the host's full active agent list (N workers -> N full lists per tick).
+const ACTIVE_AGENT_LIST_TTL_MS = 2_000;
+type ActiveAgentList = Awaited<ReturnType<PaseoApi["agents"]["list"]>>;
+const activeAgentListCache = new WeakMap<object, { at: number; promise: Promise<ActiveAgentList> }>();
+
+function listActiveAgentsShared(api: PaseoApi): Promise<ActiveAgentList> {
+  const now = Date.now();
+  const cached = activeAgentListCache.get(api);
+  if (cached && now - cached.at < ACTIVE_AGENT_LIST_TTL_MS) return cached.promise;
+  const promise = api.agents.list({
+    scope: "active",
+    includeBackground: true,
+  } as Parameters<typeof api.agents.list>[0]);
+  activeAgentListCache.set(api, { at: now, promise });
+  promise.catch(() => {
+    if (activeAgentListCache.get(api)?.promise === promise) activeAgentListCache.delete(api);
+  });
+  return promise;
+}
+
 async function inspectDirectOnApi(
   api: PaseoApi,
   agentId: string,
@@ -1737,10 +1759,7 @@ async function inspectDirectOnApi(
   let activeSubagentCount = 0;
   let latestSubagentUpdatedAt: string | null = null;
   try {
-    const activeList = await api.agents.list({
-      scope: "active",
-      includeBackground: true,
-    } as Parameters<typeof api.agents.list>[0]);
+    const activeList = await listActiveAgentsShared(api);
     for (const entry of activeList.entries) {
       const child = entry.agent;
       if (child.archivedAt || child.id === refreshed.agent.id) continue;
@@ -1925,12 +1944,11 @@ export async function inspectWorkerAcrossHosts(
     messageLimit?: number;
   },
 ) {
+  // One host directory lookup per inspect (resolveHost() would list all hosts a second time).
   const { hosts } = await bridge.listKnownHosts(paseo);
   const trimmedHost = input.hostQuery?.trim() ?? "";
   const candidates = trimmedHost
-    ? [await bridge.resolveHost(paseo, trimmedHost)].filter(
-        (h): h is HubHostItem => Boolean(h),
-      )
+    ? [findKnownHost(hosts, trimmedHost)].filter((h): h is HubHostItem => Boolean(h))
     : hosts.filter((h) => h.status === "online");
 
   const inspectOpts = {

@@ -61,6 +61,18 @@ function entryFingerprint(e: BotChatEntry): string {
   return `${e.seqStart}:${e.seqEnd}:${type}:${status}:${name}:${id}:${text.length}:${text.slice(-32)}${detailTag}`;
 }
 
+// Retained entries are reused by reference across refetches, so their fingerprints are cached
+// instead of being recomputed for the whole tail on every streaming refresh.
+const fingerprintCache = new WeakMap<BotChatEntry, string>();
+function cachedEntryFingerprint(e: BotChatEntry): string {
+  let fp = fingerprintCache.get(e);
+  if (fp === undefined) {
+    fp = entryFingerprint(e);
+    fingerprintCache.set(e, fp);
+  }
+  return fp;
+}
+
 /**
  * Structural sharing: reuses the exact prior entry reference for every unchanged
  * historical message so React.memo skips re-rendering all unchanged timeline rows.
@@ -69,7 +81,7 @@ function stabilizeEntries(prev: BotChatEntry[], next: BotChatEntry[]): BotChatEn
   if (prev.length === 0) return next;
   const prevBySeq = new Map<number, { entry: BotChatEntry; fp: string }>();
   for (const e of prev) {
-    prevBySeq.set(e.seqStart, { entry: e, fp: entryFingerprint(e) });
+    prevBySeq.set(e.seqStart, { entry: e, fp: cachedEntryFingerprint(e) });
   }
   let changed = prev.length !== next.length;
   const result = next.map((e, idx) => {
@@ -480,7 +492,12 @@ export function useUnifiedThreadFeeds(
     return initial;
   });
 
-  const fetchOne = useCallback(
+  // Per-thread in-flight coalescing (mirrors useBotChat's busy/queued guard): without it a
+  // slow host plus a fast-streaming sibling thread stacked overlapping 80-entry refetches
+  // every ~220ms that could also resolve out of order.
+  const inFlightRef = useRef(new Map<string, boolean>());
+
+  const fetchOneUnguarded = useCallback(
     async (targetAgentId: string) => {
       if (!hostId || !targetAgentId) return;
       try {
@@ -510,6 +527,28 @@ export function useUnifiedThreadFeeds(
       }
     },
     [hostId],
+  );
+
+  const fetchOne = useCallback(
+    async (targetAgentId: string) => {
+      if (!hostId || !targetAgentId) return;
+      const flightKey = `${hostId}:${targetAgentId}`;
+      const inFlight = inFlightRef.current;
+      if (inFlight.has(flightKey)) {
+        // Coalesce: the running fetch re-runs once more after it settles.
+        inFlight.set(flightKey, true);
+        return;
+      }
+      try {
+        do {
+          inFlight.set(flightKey, false);
+          await fetchOneUnguarded(targetAgentId);
+        } while (inFlight.get(flightKey) === true);
+      } finally {
+        inFlight.delete(flightKey);
+      }
+    },
+    [fetchOneUnguarded, hostId],
   );
 
   useEffect(() => {

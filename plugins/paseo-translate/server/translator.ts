@@ -377,7 +377,9 @@ async function translateViaFreeEngine(
       googleCode,
       timeoutMs,
     );
-    const splitParts = translatedJoined.split(/\n?\s*@\s*@\s*P\s*S\s*E\s*P\s*9\s*9\s*@\s*@\s*\n?/i);
+    // Anchor on "@" (no leading/trailing `\n?\s*`): every part is trimmed below anyway, and a
+    // leading whitespace prefix made each position of a long whitespace run rescan it (O(n^2)).
+    const splitParts = translatedJoined.split(/@\s*@\s*P\s*S\s*E\s*P\s*9\s*9\s*@\s*@/i);
     if (splitParts.length === batch.length) {
       return splitParts.map((s) => s.trim());
     }
@@ -427,7 +429,7 @@ export async function lookupCachedTranslation(input: {
   };
 }
 
-export async function translateMarkdownBlock(input: {
+type TranslateBlockInput = {
   text: string;
   sourceType: TranslateSourceType;
   targetLang?: TranslateSettings["targetLang"];
@@ -435,9 +437,20 @@ export async function translateMarkdownBlock(input: {
   settings: TranslateSettings;
   cache: TranslationCacheStore;
   fetchImpl?: FetchLike;
-}): Promise<TranslateExecutionResult> {
+};
+
+// In-flight translations per cache store, keyed by cache key. Identical concurrent requests
+// (same block translated from desktop + mobile, double clicks, repeated short replies) share
+// one upstream LLM / MT call instead of each paying for its own.
+const inFlightByCache = new WeakMap<
+  TranslationCacheStore,
+  Map<string, Promise<TranslateExecutionResult>>
+>();
+
+export async function translateMarkdownBlock(
+  input: TranslateBlockInput,
+): Promise<TranslateExecutionResult> {
   const startedAt = Date.now();
-  const fetchImpl = input.fetchImpl ?? fetch;
   const effectiveLang = resolveEffectiveTargetLang(
     input.targetLang ?? input.settings.targetLang,
     input.text,
@@ -450,6 +463,12 @@ export async function translateMarkdownBlock(input: {
     targetLang: effectiveLang,
     engineSignature,
   });
+
+  let inFlight = inFlightByCache.get(input.cache);
+  if (!inFlight) {
+    inFlight = new Map();
+    inFlightByCache.set(input.cache, inFlight);
+  }
 
   if (!input.forceRefresh) {
     const cached = await input.cache.get(cacheKey);
@@ -464,7 +483,39 @@ export async function translateMarkdownBlock(input: {
         durationMs: Date.now() - startedAt,
       };
     }
+    const pending = inFlight.get(cacheKey);
+    if (pending) {
+      const shared = await pending;
+      return { ...shared, durationMs: Date.now() - startedAt };
+    }
   }
+
+  // forceRefresh never joins an existing request, but later non-forced callers may join it
+  const run = runUncachedTranslation(input, {
+    startedAt,
+    effectiveLang,
+    kind,
+    cacheKey,
+  });
+  inFlight.set(cacheKey, run);
+  try {
+    return await run;
+  } finally {
+    if (inFlight.get(cacheKey) === run) inFlight.delete(cacheKey);
+  }
+}
+
+async function runUncachedTranslation(
+  input: TranslateBlockInput,
+  ctx: {
+    startedAt: number;
+    effectiveLang: Exclude<TranslateSettings["targetLang"], "auto">;
+    kind: ResolvedEngineKind;
+    cacheKey: string;
+  },
+): Promise<TranslateExecutionResult> {
+  const { startedAt, effectiveLang, kind, cacheKey } = ctx;
+  const fetchImpl = input.fetchImpl ?? fetch;
 
   try {
     let translatedText: string;
@@ -501,13 +552,16 @@ export async function translateMarkdownBlock(input: {
       }
     }
 
-    await input.cache.set({
-      key: cacheKey,
-      translatedText,
-      engineUsed: kind,
-      modelUsed,
-      targetLang: effectiveLang,
-    });
+    // A failed cache persist must not discard a translation the user already paid for
+    await input.cache
+      .set({
+        key: cacheKey,
+        translatedText,
+        engineUsed: kind,
+        modelUsed,
+        targetLang: effectiveLang,
+      })
+      .catch(() => undefined);
 
     return {
       ok: true,

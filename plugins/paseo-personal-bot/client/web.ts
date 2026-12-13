@@ -269,6 +269,10 @@ export function ensureWebButterflyStyles(): void {
   border-color: transparent !important;
 }
 `;
+  // Every flapping butterfly / live spinner mount calls this. Re-assigning textContent and
+  // re-appending an existing <style> node invalidates styles for the whole document, so only
+  // touch the DOM when the sheet is missing or its CSS actually changed.
+  if (existing && style.textContent === css) return;
   style.textContent = css;
-  doc.head.appendChild(style);
+  if (!existing) doc.head.appendChild(style);
 }

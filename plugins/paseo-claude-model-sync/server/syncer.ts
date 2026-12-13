@@ -11,8 +11,20 @@ import {
 } from "../shared/contracts";
 import { parseClaudeSettings, resolveClaudeSettingsPath } from "./parser";
 
+// Key-order-insensitive JSON so a Paseo config store that re-serializes model objects with a
+// different key order is still recognised as "already in sync" (otherwise every unforced sync
+// would re-patch the config and re-run the provider refresh).
 function stableJson(value: unknown): string {
-  return JSON.stringify(value ?? null);
+  return JSON.stringify(value ?? null, (_key, v: unknown) => {
+    if (v && typeof v === "object" && !Array.isArray(v)) {
+      const sorted: Record<string, unknown> = {};
+      for (const k of Object.keys(v as Record<string, unknown>).sort()) {
+        sorted[k] = (v as Record<string, unknown>)[k];
+      }
+      return sorted;
+    }
+    return v;
+  });
 }
 
 export class ClaudeModelSyncController {
@@ -31,6 +43,7 @@ export class ClaudeModelSyncController {
   private watchedDir: string | null = null;
   private watchedFile: string | null = null;
   private debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  private watcherPathStale = false;
   private activeSubscribers = new Map<
     number,
     { paseo: PaseoApi; push: (status: SyncStatus) => Promise<void> }
@@ -44,8 +57,16 @@ export class ClaudeModelSyncController {
     return this.lastStatus;
   }
 
+  private lastBroadcastJson: string | null = null;
+
   private broadcast(status: SyncStatus): void {
     this.lastStatus = status;
+    // Identical repeat statuses (e.g. "Up to date." after every touch of settings.json) are not
+    // re-pushed to every connected client. New subscribers get the status explicitly in
+    // addSubscriber, so nobody misses the current state.
+    const json = JSON.stringify(status);
+    if (json === this.lastBroadcastJson) return;
+    this.lastBroadcastJson = json;
     for (const sub of this.activeSubscribers.values()) {
       void sub.push(status).catch(() => undefined);
     }
@@ -91,16 +112,17 @@ export class ClaudeModelSyncController {
   }
 
   async onSettingsChanged(): Promise<void> {
-    const settings = await this.readSettings().catch(() => DEFAULT_CLAUDE_MODEL_SYNC_SETTINGS);
-    const settingsPath = resolveClaudeSettingsPath(settings.settingsPath);
-    if (this.activeSubscribers.size > 0) {
-      this.ensureWatcher(settingsPath);
-      const paseo = this.getActivePaseo();
-      if (paseo) {
-        this.lastFingerprint = null;
-        await this.sync(paseo, true);
-      }
-    }
+    if (this.activeSubscribers.size === 0) return;
+    // Previously every settings save ran a *forced* sync: paseo.config.patch + a Claude
+    // provider refresh, even when nothing affecting the output changed, and once per keystroke
+    // while typing the settings.json path. Now: drop the cached file/fingerprint state so the
+    // next sync re-reads and re-parses with the new options, then coalesce bursts through the
+    // debounce. Unforced sync still patches whenever the parsed models differ from Paseo's
+    // config (mode / capabilities / aliases / enabled / path changes), and skips otherwise.
+    this.lastFingerprint = null;
+    this.lastMtimeMs = null;
+    this.watcherPathStale = true;
+    this.scheduleDebouncedSync();
   }
 
   private ensureWatcher(settingsPath: string): void {
@@ -148,10 +170,21 @@ export class ClaudeModelSyncController {
     if (this.debounceTimer) clearTimeout(this.debounceTimer);
     this.debounceTimer = setTimeout(() => {
       this.debounceTimer = null;
-      const paseo = this.getActivePaseo();
-      if (!paseo) return;
-      void this.sync(paseo, false);
+      void this.runDebouncedSync();
     }, 450);
+  }
+
+  private async runDebouncedSync(): Promise<void> {
+    if (this.watcherPathStale) {
+      this.watcherPathStale = false;
+      const settings = await this.readSettings().catch(() => DEFAULT_CLAUDE_MODEL_SYNC_SETTINGS);
+      // Subscribers may all have left while settings were being read
+      if (this.activeSubscribers.size === 0) return;
+      this.ensureWatcher(resolveClaudeSettingsPath(settings.settingsPath));
+    }
+    const paseo = this.getActivePaseo();
+    if (!paseo) return;
+    await this.sync(paseo, false).catch(() => undefined);
   }
 
   sync(paseo: PaseoApi, force: boolean): Promise<SyncStatus> {

@@ -3,7 +3,7 @@ import {
   type PluginScreenProps,
 } from "@getpaseo/plugin/client";
 import { copyText, Icon, ProviderIcon, useToast } from "@getpaseo/plugin/client/ui";
-import { Fragment, memo, useMemo, useState, type ReactNode } from "react";
+import { Fragment, memo, useMemo, useRef, useState, type ReactNode } from "react";
 import { Platform, Pressable, Text, View } from "react-native";
 import {
   fileUrlToDisplayPath,
@@ -12,9 +12,11 @@ import {
   parseMarkdownInline,
   parsePaseoDeepLink,
   resolveAgentMentionDisplay,
+  type MarkdownBlock,
   type MarkdownInlineNode,
   type ParsedFileUrlTarget,
 } from "../shared/markdown-parser";
+import { structurallyEqual } from "../shared/structural-sharing";
 import { PASEO_BUTTERFLY_ICON } from "./butterfly-icon";
 import {
   resolvePaseoTypography,
@@ -465,6 +467,318 @@ function bulletForDepth(depth: number): string {
   return "–";
 }
 
+interface MarkdownRenderContext {
+  theme: PluginTheme;
+  typo: PaseoTypography;
+  handlers: InlineHandlers;
+  showToast: (message: string) => void;
+}
+
+/**
+ * One memoized Markdown block. While a long reply streams, `parseMarkdownBlocks` yields fresh
+ * block objects every delta; structurally unchanged earlier blocks skip inline re-parsing and
+ * reconciliation so only the growing tail block re-renders.
+ */
+const MarkdownBlockView = memo(
+  function MarkdownBlockView({
+    block,
+    bi,
+    ctx,
+  }: {
+    block: MarkdownBlock;
+    bi: number;
+    ctx: MarkdownRenderContext;
+  }) {
+    const { theme, typo, handlers } = ctx;
+    const uiFont = typo.uiFontFamily ? { fontFamily: typo.uiFontFamily } : undefined;
+    const renderInline = (inlineText: string, keyPrefix: string) =>
+      renderInlineNodes(parseMarkdownInline(inlineText), theme, typo, keyPrefix, handlers);
+    const toast = { show: (message: string, _options?: unknown) => ctx.showToast(message) };
+
+    if (block.type === "heading") {
+      const size = typo.headingSize(block.level);
+      const lineHeight = typo.headingLineHeight(block.level);
+      return (
+        <Text
+          key={`h-${bi}`}
+          selectable
+          style={[
+            {
+              color:
+                block.level >= 5
+                  ? theme.colors.foregroundMuted
+                  : theme.colors.foreground,
+              fontSize: size,
+              fontWeight: "700",
+              lineHeight,
+              marginTop: bi > 0 ? 8 : 0,
+            },
+            uiFont,
+          ]}
+        >
+          {renderInline(block.text, `h-${bi}`)}
+        </Text>
+      );
+    }
+
+    if (block.type === "hr") {
+      return (
+        <View
+          key={`hr-${bi}`}
+          style={{
+            height: 1,
+            backgroundColor: theme.colors.border,
+            marginVertical: 4,
+          }}
+        />
+      );
+    }
+
+    if (block.type === "code") {
+      const dark = isDarkSurface(theme.colors.surface0);
+      return (
+        <View
+          key={`code-${bi}`}
+          {...(Platform.OS === "web"
+            ? ({ dataSet: { paseoMarkdownTag: "pre" } } as Record<string, unknown>)
+            : {})}
+          style={{
+            borderRadius: 10,
+            borderWidth: 1,
+            borderColor: withAlpha(theme.colors.accent, dark ? 0.16 : 0.14),
+            backgroundColor: dark ? "#07080C" : theme.colors.surface0,
+            overflow: "hidden",
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              paddingHorizontal: 10,
+              paddingVertical: 5,
+              borderBottomWidth: 1,
+              borderBottomColor: withAlpha(theme.colors.accent, dark ? 0.12 : 0.1),
+              backgroundColor: withAlpha(theme.colors.accent, dark ? 0.055 : 0.045),
+            }}
+          >
+            <Text
+              style={{
+                color: theme.colors.foregroundMuted,
+                fontSize: typo.xs,
+                fontFamily: typo.monoFontFamily,
+              }}
+            >
+              {block.lang || "code"}
+            </Text>
+            <Pressable
+              onPress={() => {
+                void copyText(block.content);
+                toast.show("Copied", { variant: "success" });
+              }}
+              style={{ flexDirection: "row", alignItems: "center", gap: 4, padding: 2 }}
+            >
+              <Icon name="Copy" size={12} color={theme.colors.foregroundMuted} />
+            </Pressable>
+          </View>
+          <Text
+            selectable
+            style={{
+              padding: 12,
+              fontFamily: typo.monoFontFamily,
+              fontSize: typo.code,
+              lineHeight: typo.codeLineHeight,
+              color: theme.colors.foreground,
+            }}
+          >
+            {block.content}
+          </Text>
+        </View>
+      );
+    }
+
+    if (block.type === "quote") {
+      return (
+        <View
+          key={`q-${bi}`}
+          style={{
+            borderLeftWidth: 3,
+            borderLeftColor: theme.colors.accent,
+            paddingLeft: 10,
+            paddingVertical: 2,
+            gap: 4,
+          }}
+        >
+          {block.lines.map((line, qi) => (
+            <Text
+              key={`ql-${qi}`}
+              selectable
+              style={[
+                {
+                  color: theme.colors.foregroundMuted,
+                  fontSize: typo.content,
+                  lineHeight: typo.contentLineHeight,
+                },
+                uiFont,
+              ]}
+            >
+              {renderInline(line, `q-${bi}-${qi}`)}
+            </Text>
+          ))}
+        </View>
+      );
+    }
+
+    if (block.type === "list") {
+      return (
+        <View key={`l-${bi}`} style={{ gap: 5, paddingLeft: 2 }}>
+          {block.items.map((item, li) => {
+            const indentPx = item.depth === 0 ? 0 : 18 + (item.depth - 1) * 16;
+            const topGap = li > 0 && item.depth === 0 ? 4 : 0;
+            return (
+              <View
+                key={`li-${li}`}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "flex-start",
+                  gap: 8,
+                  paddingLeft: indentPx,
+                  marginTop: topGap,
+                }}
+              >
+                <Text
+                  style={[
+                    {
+                      color: theme.colors.foregroundMuted,
+                      opacity: item.depth === 0 ? 0.9 : 0.72,
+                      fontSize: typo.content,
+                      lineHeight: typo.contentLineHeight,
+                      minWidth: item.ordered ? 20 : 12,
+                    },
+                    uiFont,
+                  ]}
+                >
+                  {item.ordered ? item.marker : bulletForDepth(item.depth)}
+                </Text>
+                <Text
+                  selectable
+                  style={[
+                    {
+                      flex: 1,
+                      color: theme.colors.foreground,
+                      fontSize: typo.content,
+                      lineHeight: typo.contentLineHeight,
+                    },
+                    uiFont,
+                  ]}
+                >
+                  {renderInline(item.text, `l-${bi}-${li}`)}
+                </Text>
+              </View>
+            );
+          })}
+        </View>
+      );
+    }
+
+    if (block.type === "table") {
+      return (
+        <View
+          key={`tb-${bi}`}
+          style={{
+            borderRadius: 8,
+            borderWidth: 1,
+            borderColor: theme.colors.border,
+            overflow: "hidden",
+          }}
+        >
+          <View
+            style={{
+              flexDirection: "row",
+              backgroundColor: theme.colors.surface2,
+              borderBottomWidth: 1,
+              borderBottomColor: theme.colors.border,
+              paddingHorizontal: 10,
+              paddingVertical: 7,
+              gap: 8,
+            }}
+          >
+            {block.headers.map((h, hi) => (
+              <Text
+                key={`th-${hi}`}
+                style={[
+                  {
+                    flex: 1,
+                    color: theme.colors.foreground,
+                    fontSize: typo.base,
+                    lineHeight: Math.round(typo.base * 1.4),
+                    fontWeight: "600",
+                  },
+                  uiFont,
+                ]}
+              >
+                {renderInline(h, `th-${bi}-${hi}`)}
+              </Text>
+            ))}
+          </View>
+          {block.rows.map((row, ri) => (
+            <View
+              key={`tr-${ri}`}
+              style={{
+                flexDirection: "row",
+                borderTopWidth: ri > 0 ? 1 : 0,
+                borderTopColor: theme.colors.border,
+                paddingHorizontal: 10,
+                paddingVertical: 7,
+                gap: 8,
+              }}
+            >
+              {block.headers.map((_h, ci) => (
+                <Text
+                  key={`td-${ci}`}
+                  selectable
+                  style={[
+                    {
+                      flex: 1,
+                      color: theme.colors.foreground,
+                      fontSize: typo.base,
+                      lineHeight: Math.round(typo.base * 1.4),
+                    },
+                    uiFont,
+                  ]}
+                >
+                  {renderInline(row[ci] ?? "", `td-${bi}-${ri}-${ci}`)}
+                </Text>
+              ))}
+            </View>
+          ))}
+        </View>
+      );
+    }
+
+    return (
+      <Text
+        key={`p-${bi}`}
+        selectable
+        style={[
+          {
+            color: theme.colors.foreground,
+            fontSize: typo.content,
+            lineHeight: typo.contentLineHeight,
+          },
+          uiFont,
+        ]}
+      >
+        {renderInline(block.text, `p-${bi}`)}
+      </Text>
+    );
+  },
+  (prev, next) =>
+    prev.bi === next.bi &&
+    prev.ctx === next.ctx &&
+    structurallyEqual(prev.block, next.block, 4),
+);
+
 export const MarkdownView = memo(function MarkdownView({
   text,
   theme,
@@ -483,311 +797,41 @@ export const MarkdownView = memo(function MarkdownView({
   onOpenFile?: (target: ParsedFileUrlTarget) => void;
 }) {
   const toast = useToast();
+  const toastRef = useRef(toast);
+  toastRef.current = toast;
   const defaultTypo = usePaseoTypography(false);
   const typo = explicitTypography ?? defaultTypo ?? resolvePaseoTypography(false);
   const blocks = useMemo(() => parseMarkdownBlocks(text), [text]);
-  const uiFont = typo.uiFontFamily ? { fontFamily: typo.uiFontFamily } : undefined;
 
-  const handlers: InlineHandlers = {
-    entityIndex,
-    onOpenAgent,
-    onOpenWorkspace,
-    onOpenFileLink: (target) => {
-      if (onOpenFile) {
-        onOpenFile(target);
-        return;
-      }
-      const cleanPath = fileUrlToDisplayPath(target.path);
-      void copyText(cleanPath);
-      const shortName = cleanPath.split("/").pop() || cleanPath;
-      toast.show(`Copied ${shortName}`, { variant: "success" });
-    },
-  };
-
-  const renderInline = (inlineText: string, keyPrefix: string) =>
-    renderInlineNodes(parseMarkdownInline(inlineText), theme, typo, keyPrefix, handlers);
+  const ctx = useMemo<MarkdownRenderContext>(
+    () => ({
+      theme,
+      typo,
+      handlers: {
+        entityIndex,
+        onOpenAgent,
+        onOpenWorkspace,
+        onOpenFileLink: (target) => {
+          if (onOpenFile) {
+            onOpenFile(target);
+            return;
+          }
+          const cleanPath = fileUrlToDisplayPath(target.path);
+          void copyText(cleanPath);
+          const shortName = cleanPath.split("/").pop() || cleanPath;
+          toastRef.current.show(`Copied ${shortName}`, { variant: "success" });
+        },
+      },
+      showToast: (message) => toastRef.current.show(message, { variant: "success" }),
+    }),
+    [entityIndex, onOpenAgent, onOpenFile, onOpenWorkspace, theme, typo],
+  );
 
   return (
     <View style={{ gap: 11, width: "100%" }}>
-      {blocks.map((block, bi) => {
-        if (block.type === "heading") {
-          const size = typo.headingSize(block.level);
-          const lineHeight = typo.headingLineHeight(block.level);
-          return (
-            <Text
-              key={`h-${bi}`}
-              selectable
-              style={[
-                {
-                  color:
-                    block.level >= 5
-                      ? theme.colors.foregroundMuted
-                      : theme.colors.foreground,
-                  fontSize: size,
-                  fontWeight: "700",
-                  lineHeight,
-                  marginTop: bi > 0 ? 8 : 0,
-                },
-                uiFont,
-              ]}
-            >
-              {renderInline(block.text, `h-${bi}`)}
-            </Text>
-          );
-        }
-
-        if (block.type === "hr") {
-          return (
-            <View
-              key={`hr-${bi}`}
-              style={{
-                height: 1,
-                backgroundColor: theme.colors.border,
-                marginVertical: 4,
-              }}
-            />
-          );
-        }
-
-        if (block.type === "code") {
-          const dark = isDarkSurface(theme.colors.surface0);
-          return (
-            <View
-              key={`code-${bi}`}
-              {...(Platform.OS === "web"
-                ? ({ dataSet: { paseoMarkdownTag: "pre" } } as Record<string, unknown>)
-                : {})}
-              style={{
-                borderRadius: 10,
-                borderWidth: 1,
-                borderColor: withAlpha(theme.colors.accent, dark ? 0.16 : 0.14),
-                backgroundColor: dark ? "#07080C" : theme.colors.surface0,
-                overflow: "hidden",
-              }}
-            >
-              <View
-                style={{
-                  flexDirection: "row",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  paddingHorizontal: 10,
-                  paddingVertical: 5,
-                  borderBottomWidth: 1,
-                  borderBottomColor: withAlpha(theme.colors.accent, dark ? 0.12 : 0.1),
-                  backgroundColor: withAlpha(theme.colors.accent, dark ? 0.055 : 0.045),
-                }}
-              >
-                <Text
-                  style={{
-                    color: theme.colors.foregroundMuted,
-                    fontSize: typo.xs,
-                    fontFamily: typo.monoFontFamily,
-                  }}
-                >
-                  {block.lang || "code"}
-                </Text>
-                <Pressable
-                  onPress={() => {
-                    void copyText(block.content);
-                    toast.show("Copied", { variant: "success" });
-                  }}
-                  style={{ flexDirection: "row", alignItems: "center", gap: 4, padding: 2 }}
-                >
-                  <Icon name="Copy" size={12} color={theme.colors.foregroundMuted} />
-                </Pressable>
-              </View>
-              <Text
-                selectable
-                style={{
-                  padding: 12,
-                  fontFamily: typo.monoFontFamily,
-                  fontSize: typo.code,
-                  lineHeight: typo.codeLineHeight,
-                  color: theme.colors.foreground,
-                }}
-              >
-                {block.content}
-              </Text>
-            </View>
-          );
-        }
-
-        if (block.type === "quote") {
-          return (
-            <View
-              key={`q-${bi}`}
-              style={{
-                borderLeftWidth: 3,
-                borderLeftColor: theme.colors.accent,
-                paddingLeft: 10,
-                paddingVertical: 2,
-                gap: 4,
-              }}
-            >
-              {block.lines.map((line, qi) => (
-                <Text
-                  key={`ql-${qi}`}
-                  selectable
-                  style={[
-                    {
-                      color: theme.colors.foregroundMuted,
-                      fontSize: typo.content,
-                      lineHeight: typo.contentLineHeight,
-                    },
-                    uiFont,
-                  ]}
-                >
-                  {renderInline(line, `q-${bi}-${qi}`)}
-                </Text>
-              ))}
-            </View>
-          );
-        }
-
-        if (block.type === "list") {
-          return (
-            <View key={`l-${bi}`} style={{ gap: 5, paddingLeft: 2 }}>
-              {block.items.map((item, li) => {
-                const indentPx = item.depth === 0 ? 0 : 18 + (item.depth - 1) * 16;
-                const topGap = li > 0 && item.depth === 0 ? 4 : 0;
-                return (
-                  <View
-                    key={`li-${li}`}
-                    style={{
-                      flexDirection: "row",
-                      alignItems: "flex-start",
-                      gap: 8,
-                      paddingLeft: indentPx,
-                      marginTop: topGap,
-                    }}
-                  >
-                    <Text
-                      style={[
-                        {
-                          color: theme.colors.foregroundMuted,
-                          opacity: item.depth === 0 ? 0.9 : 0.72,
-                          fontSize: typo.content,
-                          lineHeight: typo.contentLineHeight,
-                          minWidth: item.ordered ? 20 : 12,
-                        },
-                        uiFont,
-                      ]}
-                    >
-                      {item.ordered ? item.marker : bulletForDepth(item.depth)}
-                    </Text>
-                    <Text
-                      selectable
-                      style={[
-                        {
-                          flex: 1,
-                          color: theme.colors.foreground,
-                          fontSize: typo.content,
-                          lineHeight: typo.contentLineHeight,
-                        },
-                        uiFont,
-                      ]}
-                    >
-                      {renderInline(item.text, `l-${bi}-${li}`)}
-                    </Text>
-                  </View>
-                );
-              })}
-            </View>
-          );
-        }
-
-        if (block.type === "table") {
-          return (
-            <View
-              key={`tb-${bi}`}
-              style={{
-                borderRadius: 8,
-                borderWidth: 1,
-                borderColor: theme.colors.border,
-                overflow: "hidden",
-              }}
-            >
-              <View
-                style={{
-                  flexDirection: "row",
-                  backgroundColor: theme.colors.surface2,
-                  borderBottomWidth: 1,
-                  borderBottomColor: theme.colors.border,
-                  paddingHorizontal: 10,
-                  paddingVertical: 7,
-                  gap: 8,
-                }}
-              >
-                {block.headers.map((h, hi) => (
-                  <Text
-                    key={`th-${hi}`}
-                    style={[
-                      {
-                        flex: 1,
-                        color: theme.colors.foreground,
-                        fontSize: typo.base,
-                        lineHeight: Math.round(typo.base * 1.4),
-                        fontWeight: "600",
-                      },
-                      uiFont,
-                    ]}
-                  >
-                    {renderInline(h, `th-${bi}-${hi}`)}
-                  </Text>
-                ))}
-              </View>
-              {block.rows.map((row, ri) => (
-                <View
-                  key={`tr-${ri}`}
-                  style={{
-                    flexDirection: "row",
-                    borderTopWidth: ri > 0 ? 1 : 0,
-                    borderTopColor: theme.colors.border,
-                    paddingHorizontal: 10,
-                    paddingVertical: 7,
-                    gap: 8,
-                  }}
-                >
-                  {block.headers.map((_h, ci) => (
-                    <Text
-                      key={`td-${ci}`}
-                      selectable
-                      style={[
-                        {
-                          flex: 1,
-                          color: theme.colors.foreground,
-                          fontSize: typo.base,
-                          lineHeight: Math.round(typo.base * 1.4),
-                        },
-                        uiFont,
-                      ]}
-                    >
-                      {renderInline(row[ci] ?? "", `td-${bi}-${ri}-${ci}`)}
-                    </Text>
-                  ))}
-                </View>
-              ))}
-            </View>
-          );
-        }
-
-        return (
-          <Text
-            key={`p-${bi}`}
-            selectable
-            style={[
-              {
-                color: theme.colors.foreground,
-                fontSize: typo.content,
-                lineHeight: typo.contentLineHeight,
-              },
-              uiFont,
-            ]}
-          >
-            {renderInline(block.text, `p-${bi}`)}
-          </Text>
-        );
-      })}
+      {blocks.map((block, bi) => (
+        <MarkdownBlockView key={`${block.type}-${bi}`} block={block} bi={bi} ctx={ctx} />
+      ))}
     </View>
   );
 });
