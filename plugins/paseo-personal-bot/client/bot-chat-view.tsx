@@ -3731,20 +3731,43 @@ export function BotChatView({
         pendingDispatchesByThread.set(threadKey, list);
       };
 
-      const filterDuplicateOrphanDispatches = (
+      const mergeOrFilterOrphanDispatches = (
         threadKey: string,
         dispatches: DispatchCardData[],
       ): DispatchCardData[] => {
-        for (let i = result.length - 1; i >= 0; i--) {
-          const prev = result[i]!;
-          if ((prev.sourceThread?.agentId ?? "__primary__") !== threadKey) continue;
-          if (prev.kind === "assistant" && prev.attachedDispatches?.length) {
-            const seenIds = new Set(prev.attachedDispatches.map((d) => d.agentId));
-            return dispatches.filter((d) => !seenIds.has(d.agentId));
+        const remaining: DispatchCardData[] = [];
+        for (const d of dispatches) {
+          let handled = false;
+          const scanFloor = Math.max(0, result.length - 6);
+          for (let i = result.length - 1; i >= scanFloor; i--) {
+            const prev = result[i]!;
+            if (prev.kind !== "assistant") continue;
+            const sameThread = (prev.sourceThread?.agentId ?? "__primary__") === threadKey;
+            const hasInAttached = Boolean(
+              prev.attachedDispatches?.some((ad) => ad.agentId === d.agentId),
+            );
+            if (hasInAttached) {
+              handled = true;
+              break;
+            }
+            // Cross-thread dispatch card whose worker is already announced inside a recent
+            // Vesper reply bubble (e.g. dispatched from Inbox for a #project thread): fold
+            // directly into that reply bubble instead of spawning a detached duplicate bubble.
+            if (prev.text && prev.text.includes(d.agentId)) {
+              result[i] = {
+                ...prev,
+                attachedDispatches: [...(prev.attachedDispatches ?? []), d],
+              };
+              handled = true;
+              break;
+            }
+            if (sameThread && prev.attachedDispatches?.length) {
+              break;
+            }
           }
-          break;
+          if (!handled) remaining.push(d);
         }
-        return dispatches;
+        return remaining;
       };
 
       for (const b of raw) {
@@ -3772,7 +3795,7 @@ export function BotChatView({
           pendingDispatchesByThread.delete(threadKey);
           pendingWakeByThread.delete(threadKey);
           const orphanDispatches = rawOrphans
-            ? filterDuplicateOrphanDispatches(threadKey, rawOrphans)
+            ? mergeOrFilterOrphanDispatches(threadKey, rawOrphans)
             : undefined;
           if (orphanDispatches && orphanDispatches.length > 0) {
             result.push({
@@ -3789,13 +3812,32 @@ export function BotChatView({
         }
 
         if (b.kind === "assistant") {
-          const dispatches = pendingDispatchesByThread.get(threadKey);
+          const dispatches = [...(pendingDispatchesByThread.get(threadKey) ?? [])];
           pendingDispatchesByThread.delete(threadKey);
+          // Also claim any pending sibling-thread dispatch card whose worker agentId is
+          // explicitly referenced by this reply (cross-thread dispatch from Inbox -> #project).
+          if (b.text && pendingDispatchesByThread.size > 0) {
+            for (const [otherKey, otherList] of pendingDispatchesByThread.entries()) {
+              if (otherKey === threadKey || otherList.length === 0) continue;
+              const kept: DispatchCardData[] = [];
+              for (const d of otherList) {
+                if (b.text.includes(d.agentId)) {
+                  const idx = dispatches.findIndex((x) => x.agentId === d.agentId);
+                  if (idx >= 0) dispatches[idx] = d;
+                  else dispatches.push(d);
+                } else {
+                  kept.push(d);
+                }
+              }
+              if (kept.length === 0) pendingDispatchesByThread.delete(otherKey);
+              else pendingDispatchesByThread.set(otherKey, kept);
+            }
+          }
           const wakeTag = pendingWakeByThread.get(threadKey);
           pendingWakeByThread.delete(threadKey);
           result.push({
             ...b,
-            ...(dispatches && dispatches.length > 0 ? { attachedDispatches: dispatches } : {}),
+            ...(dispatches.length > 0 ? { attachedDispatches: dispatches } : {}),
             ...(wakeTag ? { attachedWakeTag: wakeTag } : {}),
           });
         }
@@ -3804,7 +3846,7 @@ export function BotChatView({
       // Flush any trailing in-flight dispatches (before Vesper finishes streaming its reply)
       // as a clean Vesper bubble so nothing ever renders outside bubbles!
       for (const [threadKey, rawDispatches] of pendingDispatchesByThread.entries()) {
-        const dispatches = filterDuplicateOrphanDispatches(threadKey, rawDispatches);
+        const dispatches = mergeOrFilterOrphanDispatches(threadKey, rawDispatches);
         if (dispatches.length === 0) continue;
         const sample = raw.find((r) => (r.sourceThread?.agentId ?? "__primary__") === threadKey);
         const wakeTag = pendingWakeByThread.get(threadKey);

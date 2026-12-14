@@ -1452,6 +1452,8 @@ export async function dispatchWorkerAcrossHosts(input: {
   bridge: MultiHostBridge;
   settings: PersonalBotSettings;
   botAgentId: string;
+  /** Optional thread ID where the initial "running" dispatch card should be appended (defaults to botAgentId). */
+  cardBotAgentId?: string;
   hostQuery?: string;
   workspaceId?: string;
   projectPathOrId?: string;
@@ -1502,6 +1504,7 @@ export async function dispatchWorkerAcrossHosts(input: {
     bridge,
     settings,
     botAgentId,
+    cardBotAgentId,
     hostQuery,
     workspaceId,
     projectPathOrId,
@@ -1656,7 +1659,7 @@ export async function dispatchWorkerAcrossHosts(input: {
     );
   }
 
-  await appendDispatchCard(paseo, botAgentId, {
+  await appendDispatchCard(paseo, cardBotAgentId || botAgentId, {
     taskTitle,
     hostId: targetHost.serverId,
     hostLabel: targetHost.label,

@@ -359,6 +359,10 @@ export function createPersonalBotTools(
         bridge,
         settings,
         botAgentId: routedThreadAgentId,
+        // Append the initial "running" dispatch card to the thread currently emitting the reply
+        // (e.g. Inbox) so it folds cleanly into that reply bubble, while completion auto-reports
+        // still route to routedThreadAgentId (#project).
+        cardBotAgentId: agent.id,
         hostQuery: input.host,
         workspaceId: input.workspaceId,
         projectPathOrId: input.project,
