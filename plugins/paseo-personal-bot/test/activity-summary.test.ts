@@ -150,4 +150,84 @@ describe("Native Paseo activity grouping & summary formatting", () => {
       assert.match(blocks[5]!.text, /v4 -> v5/);
     }
   });
+
+  it("heals streaming assistant_message chunks bisected mid-token by an asynchronous plugin DispatchCard", () => {
+    const blocks = buildChatFeedBlocks([
+      {
+        seqStart: 947,
+        timestamp: "2026-12-14T09:40:26.466Z",
+        item: { type: "user_message", text: "Option A，我已经增加好了" },
+      },
+      {
+        seqStart: 962,
+        timestamp: "2026-12-14T09:41:02.138Z",
+        item: {
+          type: "assistant_message",
+          messageId: "b266284e-e9c0-4426-bfd5-0a01dc7568ab",
+          text: "收到，已通知 [合并与建服 · 7634495f](paseo://agent/srv_U6vcWvLIk8pd/7634495f-cc46-4381-",
+        },
+      },
+      {
+        seqStart: 964,
+        timestamp: "2026-12-14T09:41:05.394Z",
+        item: {
+          type: "plugin",
+          kind: PERSONAL_BOT_CARD_KIND,
+          data: {
+            taskTitle: "核查网页端权限管理现状并评估共用 anime_director 的 MySQL 与 COS 方案",
+            hostId: "srv_U6vcWvLIk8pd",
+            workspaceId: "wks_ed27",
+            workspaceName: "director_artifact",
+            agentId: "f2c05689-eb36-4e57-ab72-317b57982600",
+            status: "completed",
+          },
+        },
+      },
+      {
+        seqStart: 965,
+        timestamp: "2026-12-14T09:41:10.107Z",
+        item: {
+          type: "assistant_message",
+          messageId: "b266284e-e9c0-4426-bfd5-0a01dc7568ab",
+          text: "82db-bcff3fcc7cc2) 通过 123 MCP 更新环境变量。",
+        },
+      },
+      {
+        seqStart: 967,
+        timestamp: "2026-12-14T09:41:10.418Z",
+        item: {
+          type: "user_message",
+          text: "[Worker Event · Auto-Report] [COMPLETED] 核查网页端权限管理现状\n- detail",
+        },
+      },
+      {
+        seqStart: 995,
+        timestamp: "2026-12-14T09:42:45.155Z",
+        item: {
+          type: "assistant_message",
+          messageId: "2dae37ab-f658-4674-a284-5e25cf92346c",
+          text: "两路结果已齐。",
+        },
+      },
+    ]);
+
+    assert.equal(blocks.length, 4);
+    assert.equal(blocks[0]!.kind, "user");
+    assert.equal(blocks[1]!.kind, "assistant");
+    if (blocks[1]!.kind === "assistant") {
+      assert.equal(
+        blocks[1]!.text,
+        "收到，已通知 [合并与建服 · 7634495f](paseo://agent/srv_U6vcWvLIk8pd/7634495f-cc46-4381-82db-bcff3fcc7cc2) 通过 123 MCP 更新环境变量。",
+      );
+    }
+    assert.equal(blocks[2]!.kind, "dispatch");
+    if (blocks[2]!.kind === "dispatch") {
+      assert.equal(blocks[2]!.wakeKind, "worker");
+      assert.equal(blocks[2]!.data.agentId, "f2c05689-eb36-4e57-ab72-317b57982600");
+    }
+    assert.equal(blocks[3]!.kind, "assistant");
+    if (blocks[3]!.kind === "assistant") {
+      assert.equal(blocks[3]!.text, "两路结果已齐。");
+    }
+  });
 });

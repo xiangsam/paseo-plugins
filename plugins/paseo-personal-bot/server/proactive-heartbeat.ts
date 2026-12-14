@@ -277,7 +277,8 @@ export class ProactiveHeartbeat {
             ? [{ agentId: hub.bot.agentId, status: hub.bot.status, updatedAt: "", lastMessageAt: null }]
             : [];
         for (const th of threadIds) {
-          if (th.status === "running" || th.status === "initializing") {
+          const thStatus = String(th.status ?? "");
+          if (thStatus === "running" || thStatus === "initializing" || thStatus === "waiting") {
             anyThreadRunning = true;
           }
           const rawTs = th.lastMessageAt || th.updatedAt;
@@ -395,7 +396,8 @@ export class ProactiveHeartbeat {
       }
 
       // Never interrupt Personal Bot while it is actively mid-turn
-      if (hub.bot.status === "running" || hub.bot.status === "initializing") {
+      const botStatus = String(hub.bot.status ?? "");
+      if (botStatus === "running" || botStatus === "initializing" || botStatus === "waiting") {
         return { triggered: false, staleDecisions: [], failedWorkers: [] };
       }
 

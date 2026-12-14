@@ -132,6 +132,14 @@ export class RoutineScheduler {
   constructor(
     private readonly readSettings: () => Promise<PersonalBotSettings>,
     private readonly notifications: PluginServerContext["notifications"],
+    private readonly options?: {
+      sendWhenIdle?: (
+        paseo: PaseoApi,
+        botAgentId: string,
+        prompt: string,
+        settings: PersonalBotSettings,
+      ) => Promise<void>;
+    },
   ) {}
 
   attachPaseo(paseo: PaseoApi): void {
@@ -293,7 +301,11 @@ export class RoutineScheduler {
       }
 
       const framedPrompt = `[Scheduled Routine: ${routine.title}]\n\n${routine.prompt}`;
-      await paseo.agents.ref(targetAgentId).send(framedPrompt);
+      if (this.options?.sendWhenIdle) {
+        await this.options.sendWhenIdle(paseo, targetAgentId, framedPrompt, settings);
+      } else {
+        await paseo.agents.ref(targetAgentId).send(framedPrompt);
+      }
 
       const now = new Date();
       const updated: RoutineItem = {

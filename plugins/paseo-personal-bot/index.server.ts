@@ -71,7 +71,11 @@ import {
   recordMessageImages,
 } from "./server/attachments";
 import { clearWorkerAttention } from "./server/attention-cleaner";
-import { CommanderWaker, shouldSendWorkerNotification } from "./server/commander-wake";
+import {
+  CommanderWaker,
+  isCommanderBusyStatus,
+  shouldSendWorkerNotification,
+} from "./server/commander-wake";
 import { readFilePreview } from "./server/file-preview";
 import { MultiHostBridge } from "./server/host-bridge";
 import { readDoc, readMemory, readProjects, undoDoc, writeDoc } from "./server/memory-store";
@@ -94,7 +98,17 @@ export default function contribute(server: PluginServerContext) {
   }
 
   const waker = new CommanderWaker({ coalesceMs: 5_000 });
-  const scheduler = new RoutineScheduler(readSettings, server.notifications);
+  const scheduler = new RoutineScheduler(readSettings, server.notifications, {
+    sendWhenIdle: (paseo, botAgentId, prompt, settings) =>
+      waker.enqueueIdleAction(
+        paseo,
+        botAgentId,
+        async (resolvedId) => {
+          await paseo.agents.ref(resolvedId).send(prompt);
+        },
+        settings,
+      ),
+  });
   const workerMonitor = new RemoteWorkerMonitor(readSettings, bridge, server.notifications, waker, {
     ambientReconcileIntervalMs: 20_000,
     reconcileRunning: async (paseo) => {
@@ -195,6 +209,9 @@ export default function contribute(server: PluginServerContext) {
 
   cleanups.push(
     server.addHook("agent.turn.after", async ({ agent, outcome }, { paseo }) => {
+      // Wake any queued auto-report/dispatch-card deliveries waiting for this commander
+      // thread to finish its active turn (0ms latency, O(1) no-op for non-waiters).
+      waker.notifyCommanderIdle(agent.id);
       workerMonitor.attachPaseo(paseo);
       heartbeat.attachPaseo(paseo);
       const settings = await readSettings();
@@ -381,24 +398,25 @@ export default function contribute(server: PluginServerContext) {
             ? outcome.reason
             : latestReplyFull?.slice(0, 700);
 
-      if (
+      const emitLocalTurnCard =
         settings.autoReportWorkers &&
         (outcome.kind === "completed" || outcome.kind === "failed")
-      ) {
-        await appendDispatchCard(paseo, botAgentId, {
-          taskTitle,
-          hostId,
-          hostLabel,
-          workspaceId,
-          workspaceName,
-          agentId: agent.id,
-          status,
-          summary,
-          provider: snapshot?.model
-            ? `${snapshot.provider}/${snapshot.model}`
-            : agent.provider,
-        });
-      }
+          ? async (resolvedBotId: string) => {
+              await appendDispatchCard(paseo, resolvedBotId, {
+                taskTitle,
+                hostId,
+                hostLabel,
+                workspaceId,
+                workspaceName,
+                agentId: agent.id,
+                status,
+                summary,
+                provider: snapshot?.model
+                  ? `${snapshot.provider}/${snapshot.model}`
+                  : agent.provider,
+              });
+            }
+          : undefined;
 
       const resolvedRiskLevel =
         snapshot?.labels?.[BOT_RISK_LEVEL_LABEL] === "low" ||
@@ -444,7 +462,10 @@ export default function contribute(server: PluginServerContext) {
             ? `${snapshot.provider}/${snapshot.model}`
             : agent.provider,
           eventKey: `${snapshot?.updatedAt ?? ""}:${outcome.kind}`,
+          beforeSend: emitLocalTurnCard,
         });
+      } else if (emitLocalTurnCard) {
+        void waker.enqueueIdleAction(paseo, botAgentId, emitLocalTurnCard, settings);
       }
 
       // Auto-clear the local worker's unread dot once Personal Bot has ingested its clean completion
@@ -497,18 +518,20 @@ export default function contribute(server: PluginServerContext) {
       const workspaceId = agent.workspaceId ?? "";
       const workspaceName = path.basename(agent.cwd) || workspaceId;
 
-      if (settings.autoReportWorkers) {
-        await appendDispatchCard(paseo, botAgentId, {
-          taskTitle,
-          hostId: dir?.self.serverId,
-          hostLabel: dir?.self.label,
-          workspaceId,
-          workspaceName,
-          agentId: agent.id,
-          status: "needs_input",
-          summary: request.title || request.name,
-        });
-      }
+      const emitPermCard = settings.autoReportWorkers
+        ? async (resolvedBotId: string) => {
+            await appendDispatchCard(paseo, resolvedBotId, {
+              taskTitle,
+              hostId: dir?.self.serverId,
+              hostLabel: dir?.self.label,
+              workspaceId,
+              workspaceName,
+              agentId: agent.id,
+              status: "needs_input",
+              summary: request.title || request.name,
+            });
+          }
+        : undefined;
 
       if (settings.notifyOnWorkerEvent) {
         await server.notifications
@@ -539,7 +562,10 @@ export default function contribute(server: PluginServerContext) {
           provider: snapshot?.model
             ? `${snapshot.provider}/${snapshot.model}`
             : agent.provider,
+          beforeSend: emitPermCard,
         });
+      } else if (emitPermCard) {
+        void waker.enqueueIdleAction(paseo, botAgentId, emitPermCard, settings);
       }
     }),
   );
@@ -1084,7 +1110,19 @@ export default function contribute(server: PluginServerContext) {
         .filter((line): line is string => Boolean(line))
         .join("\n");
 
-      await paseo.agents.ref(targetBotAgentId).send(handoffPrompt);
+      const botSnap = await paseo.agents.ref(targetBotAgentId).refresh().catch(() => null);
+      if (isCommanderBusyStatus(botSnap?.agent?.status)) {
+        void waker.enqueueIdleAction(
+          paseo,
+          targetBotAgentId,
+          async (resolvedId) => {
+            await paseo.agents.ref(resolvedId).send(handoffPrompt);
+          },
+          settings,
+        );
+      } else {
+        await paseo.agents.ref(targetBotAgentId).send(handoffPrompt);
+      }
       return { ok: true, managed: true, mode: "synced_idle" as const };
     } catch (error) {
       return {

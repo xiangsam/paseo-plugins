@@ -2541,4 +2541,85 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("defers DispatchCards and auto-wakes while commander is busy and coalesces overlapping completions into one batch", async () => {
+    let commanderStatus: "running" | "idle" = "running";
+    const eventsOrder: string[] = [];
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const paseo = {
+      agents: {
+        ref: (agentId: string) => ({
+          refresh: async () => ({
+            agent: {
+              id: agentId,
+              status: commanderStatus,
+              archivedAt: null,
+            },
+          }),
+          send: async (prompt: string) => {
+            eventsOrder.push(`send:${agentId}`);
+            sentPrompts.push({ agentId, prompt });
+          },
+        }),
+      },
+    } as unknown as PaseoApi;
+
+    const waker = new CommanderWaker({
+      coalesceMs: 0,
+      busyPollMs: 500,
+      busyWaitTimeoutMs: 5_000,
+    });
+    const settings: PersonalBotSettings = { ...DEFAULT_PERSONAL_BOT_SETTINGS };
+
+    try {
+      const p1 = waker.wake(paseo, settings, {
+        botAgentId: "bot-dir",
+        workerAgentId: "worker-1",
+        workspaceId: "wks_1",
+        workspaceName: "director_artifact",
+        taskTitle: "核查网页端权限管理现状",
+        status: "completed",
+        summary: "Worker 1 done",
+        beforeSend: async () => {
+          eventsOrder.push("card:worker-1");
+        },
+      });
+
+      // Give microtasks time to enter the busy-wait state
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(eventsOrder.length, 0, "must NOT append card or send while commander is running");
+
+      // Second worker finishes while commander is STILL running -> coalesced into the same batch
+      const p2 = waker.wake(paseo, settings, {
+        botAgentId: "bot-dir",
+        workerAgentId: "worker-2",
+        workspaceId: "wks_1",
+        workspaceName: "director_artifact",
+        taskTitle: "合并双分支至 main",
+        status: "completed",
+        summary: "Worker 2 done",
+        beforeSend: async () => {
+          eventsOrder.push("card:worker-2");
+        },
+      });
+
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(eventsOrder.length, 0, "still waiting cleanly for commander turn to finish");
+
+      // Commander finishes its active turn -> notifyCommanderIdle triggers immediate 0ms delivery
+      commanderStatus = "idle";
+      waker.notifyCommanderIdle("bot-dir");
+
+      const [r1, r2] = await Promise.all([p1, p2]);
+      assert.equal(r1, "sent");
+      assert.equal(r2, "sent");
+      assert.deepEqual(eventsOrder, ["card:worker-1", "card:worker-2", "send:bot-dir"]);
+      assert.equal(sentPrompts.length, 1, "both completions coalesced into 1 batched wake");
+      assert.match(sentPrompts[0]!.prompt, /Batched Auto-Report \(2\)/);
+      assert.match(sentPrompts[0]!.prompt, /worker-1/);
+      assert.match(sentPrompts[0]!.prompt, /worker-2/);
+    } finally {
+      waker.dispose();
+    }
+  });
 });

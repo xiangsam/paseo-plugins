@@ -1423,20 +1423,6 @@ export class RemoteWorkerMonitor {
               continue;
             }
 
-            if (settings.autoReportWorkers) {
-              await this.appendCardFn(this.livePaseo, entry.botAgentId, {
-                taskTitle: entry.taskTitle,
-                hostId: entry.hostId,
-                hostLabel: entry.hostLabel,
-                workspaceId: entry.workspaceId,
-                workspaceName: entry.workspaceName,
-                agentId: entry.agentId,
-                status: nextStatus,
-                summary,
-                provider: entry.provider,
-              });
-            }
-
             if (settings.notifyOnWorkerEvent) {
               await this.notifications
                 .send({
@@ -1459,6 +1445,23 @@ export class RemoteWorkerMonitor {
             continue;
           }
 
+          const emitNeedsInputCard =
+            (statusChanged || permChanged) && settings.autoReportWorkers
+              ? async (resolvedBotId: string) => {
+                  await this.appendCardFn(this.livePaseo!, resolvedBotId, {
+                    taskTitle: entry.taskTitle,
+                    hostId: entry.hostId,
+                    hostLabel: entry.hostLabel,
+                    workspaceId: entry.workspaceId,
+                    workspaceName: entry.workspaceName,
+                    agentId: entry.agentId,
+                    status: nextStatus,
+                    summary,
+                    provider: entry.provider,
+                  });
+                }
+              : undefined;
+
           if (settings.autoWakeCommander) {
             const wakeResult = await this.waker.wake(this.livePaseo, settings, {
               botAgentId: entry.botAgentId,
@@ -1475,12 +1478,20 @@ export class RemoteWorkerMonitor {
                 wakeSummary ?? `Waiting for permission (${pendingPermissions} pending)`,
               provider: entry.provider,
               eventKey,
+              beforeSend: emitNeedsInputCard,
             });
             const nextPendingKey = wakeResult === "failed" ? eventKey : null;
             if (entry.pendingNeedsInputWakeKey !== nextPendingKey) {
               entry.pendingNeedsInputWakeKey = nextPendingKey;
               mutated = true;
             }
+          } else if (emitNeedsInputCard) {
+            await this.waker.enqueueIdleAction(
+              this.livePaseo,
+              entry.botAgentId,
+              emitNeedsInputCard,
+              settings,
+            );
           }
           continue;
         }
@@ -1522,20 +1533,6 @@ export class RemoteWorkerMonitor {
           entry.pendingNeedsInputWakeKey = null;
           mutated = true;
 
-          if (settings.autoReportWorkers) {
-            await this.appendCardFn(this.livePaseo, entry.botAgentId, {
-              taskTitle: entry.taskTitle,
-              hostId: entry.hostId,
-              hostLabel: entry.hostLabel,
-              workspaceId: entry.workspaceId,
-              workspaceName: entry.workspaceName,
-              agentId: entry.agentId,
-              status: nextStatus,
-              summary,
-              provider: entry.provider,
-            });
-          }
-
           if (
             settings.notifyOnWorkerEvent &&
             shouldSendWorkerNotification(nextStatus, entry.riskLevel)
@@ -1558,6 +1555,23 @@ export class RemoteWorkerMonitor {
           }
         }
 
+        const emitTerminalCard =
+          !alreadyEmittedCard && settings.autoReportWorkers
+            ? async (resolvedBotId: string) => {
+                await this.appendCardFn(this.livePaseo!, resolvedBotId, {
+                  taskTitle: entry.taskTitle,
+                  hostId: entry.hostId,
+                  hostLabel: entry.hostLabel,
+                  workspaceId: entry.workspaceId,
+                  workspaceName: entry.workspaceName,
+                  agentId: entry.agentId,
+                  status: nextStatus,
+                  summary,
+                  provider: entry.provider,
+                });
+              }
+            : undefined;
+
         if (settings.autoWakeCommander) {
           const wakeResult = await this.waker.wake(this.livePaseo, settings, {
             botAgentId: entry.botAgentId,
@@ -1573,11 +1587,19 @@ export class RemoteWorkerMonitor {
             summary: wakeSummary,
             provider: entry.provider,
             eventKey,
+            beforeSend: emitTerminalCard,
           });
           if (wakeResult === "failed") {
             // Keep persisted entry so the next poll or post-restart reconnect retries auto-report.
             continue;
           }
+        } else if (emitTerminalCard) {
+          await this.waker.enqueueIdleAction(
+            this.livePaseo,
+            entry.botAgentId,
+            emitTerminalCard,
+            settings,
+          );
         }
 
         // Clear the worker's unread/attention dot once Personal Bot has ingested a clean

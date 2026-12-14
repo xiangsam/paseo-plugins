@@ -439,7 +439,7 @@ export type ChatFeedBlock =
       images?: UserMessageImageRef[];
       timestampMs?: number;
     }
-  | { kind: "assistant"; key: string; text: string; timestampMs?: number }
+  | { kind: "assistant"; key: string; text: string; messageId?: string; timestampMs?: number }
   | { kind: "activity_group"; key: string; items: ActivityStepItem[]; sealed: boolean; timestampMs?: number }
   | { kind: "dispatch"; key: string; data: DispatchCardData; wakeKind?: "worker" | "sync"; timestampMs?: number };
 
@@ -587,11 +587,36 @@ export function buildChatFeedBlocks(
 
     if (type === "assistant_message") {
       const text = typeof item.text === "string" ? item.text : "";
+      const msgId =
+        typeof item.messageId === "string" && item.messageId.trim()
+          ? item.messageId.trim()
+          : undefined;
+      if (msgId && text.length > 0) {
+        // Re-join streaming assistant replies that were physically split into multiple
+        // timeline rows when an asynchronous plugin DispatchCard was appended mid-stream.
+        let matchIdx = -1;
+        for (let j = blocks.length - 1; j >= 0; j--) {
+          const prev = blocks[j]!;
+          if (prev.kind === "dispatch") continue;
+          if (prev.kind === "assistant" && prev.messageId === msgId) {
+            matchIdx = j;
+          }
+          break;
+        }
+        if (matchIdx >= 0) {
+          const target = blocks[matchIdx]!;
+          if (target.kind === "assistant") {
+            target.text = `${target.text}${text}`;
+          }
+          continue;
+        }
+      }
       if (text.trim()) {
         blocks.push({
           kind: "assistant",
           key: `a-${entry.seqStart}`,
           text,
+          ...(msgId ? { messageId: msgId } : {}),
           ...(entryTs !== undefined ? { timestampMs: entryTs } : {}),
         });
       }
