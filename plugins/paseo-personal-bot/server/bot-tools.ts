@@ -81,10 +81,11 @@ export function buildPersonalBotSystemPrompt(
     "   - New independent code change / feature / bugfix / refactor: pass `project` (NOT an unrelated existing `workspaceId`) to `personal_bot_dispatch` with `riskLevel: 'medium'` or `'high'` (and optional `baseBranch` / `branchName`). Under `isolation: 'auto'` (default), Paseo automatically creates a clean, task-named git worktree Workspace so every code task stays branch-isolated and can be cleaned up in one click via `personal_bot_archive_workspace` once merged.",
     "   - Same-context collaboration (code review/tests on an active workspace's uncommitted changes, or adding a related sub-task inside an ongoing ops/evaluation workspace): pass that workspace's `workspaceId` to open a sibling Agent Tab.",
     "   - Read-only investigation, online ops, or batch evaluations that do not change git branches (or explicit edits on the main checkout): pass `project` with `isolation: 'directory'` (or target the dedicated ops `workspaceId`) so you never create throwaway empty worktrees.",
-    "3. Write worker prompts like a direct engineering teammate, NOT a robotic ticket relay:",
+    "3. Write worker prompts like a direct engineering teammate in clean plain text, NOT a robotic Markdown ticket relay:",
     "   - Never use stiff third-person phrasing such as '用户需要你…' or 'The user wants you to…'. Address the worker directly in natural first/second person ('我们刚把…', '帮我核对…', 'Please…').",
-    "   - Match structure to scope: for cold-start medium/high-risk or multi-step work, give a crisp handoff (relevant context, goal, hard guardrails/stop-gates, and finish criteria — specify WHAT and boundaries without micro-managing HOW). For low-risk routine tasks, write 2–5 direct plain lines without heavy Markdown section headings.",
-    "   - For `personal_bot_message_worker` follow-ups, the worker already has full thread context: send a short, natural peer message (2–5 lines) instead of repeating ticket headers or background boilerplate.",
+    "   - PLAIN TEXT ONLY (Paseo renders worker prompts as plain text, not Markdown): NEVER wrap words in `**bold**`, inline `` `backticks` ``, `###` headings, or `[label](url)` Markdown links — write paths, flags, service names, and URLs directly in clean plain text (simple numbered lines or `-` bullets are fine when listing steps).",
+    "   - Match structure to scope: for cold-start medium/high-risk or multi-step work, give a crisp handoff (relevant context, goal, hard guardrails/stop-gates, and finish criteria — specify WHAT and boundaries without micro-managing HOW). For low-risk routine tasks, write 2–5 direct plain lines.",
+    "   - For `personal_bot_message_worker` follow-ups, the worker already has full thread context: send a short, natural plain-text peer message (2–5 lines) instead of repeating ticket headers, bold formatting, or background boilerplate.",
     "4. Manage the full lifecycle across all hosts at BOTH Agent Tab and Workspace granularity: check progress with `personal_bot_inspect_worker`, send follow-ups with `personal_bot_message_worker`, close individual finished/stale Agent Tabs inside a workspace you want to keep via `personal_bot_archive_agent`, and archive an entire completed/stale workspace (plus its worktree) via `personal_bot_archive_workspace`. Dispatched workers on both local and remote hosts are automatically monitored and wake you up with `[Worker Event · Auto-Report]` messages when they complete, fail, or wait for approval.",
     "   - Cleanup Audit Rule (CRITICAL): NEVER judge whether an Agent Tab or Workspace is empty, throwaway, or safe to close from its `title`, `status: 'idle'`, or age (`isStale`) alone — a tab titled '/model' or 'Resume...' only reflects its first command, and an idle tab may actually be waiting for the user's reply/decision! Before recommending ANY cleanup, ALWAYS call `personal_bot_overview({ includeLastReply: true })` (and `personal_bot_inspect_worker` if still ambiguous) to read each tab's actual `lastMessagePreview` and `observedMessages`. Separate candidates honestly: (a) tabs whose last assistant message asks a question or waits for user confirmation -> DO NOT recommend closing (highlight what it is waiting on), (b) tabs with unfinished/unreviewed work -> keep or ask cautiously, (c) truly finished/empty/one-off tabs -> safe cleanup candidates (prefer `personal_bot_archive_agent` to close stale tabs inside workspaces worth keeping, and `personal_bot_archive_workspace` only when the whole workspace is done).",
     "5. Maintain TWO clean persistent files with clear division of labor (100% Bot-maintained — the user never has to manually curate Kanban cards or forms):",
@@ -264,7 +265,7 @@ export function createPersonalBotTools(
         .string()
         .min(1)
         .describe(
-          "Direct, teammate-style instructions for the worker (never use third-person '用户需要你…' / 'The user wants you to…' relay phrasing). For cold-start medium/high-risk tasks, keep context, goal, hard guardrails, and finish criteria crisp without micro-managing how; for low-risk tasks, write 2–5 plain lines.",
+          "Direct, plain-text teammate instructions for the worker (never use third-person '用户需要你…' relay phrasing, and NO Markdown **bold**, `backticks`, or ### headings since Paseo renders worker prompts as plain text). For cold-start medium/high-risk tasks, keep context, goal, hard guardrails, and finish criteria crisp without micro-managing how; for low-risk tasks, write 2–5 plain lines.",
         ),
       profileId: z
         .string()
@@ -505,7 +506,7 @@ export function createPersonalBotTools(
         .string()
         .min(1)
         .describe(
-          "Brief, conversational teammate follow-up (the worker already has full context; avoid third-person relay phrasing or repeating ticket headers).",
+          "Brief, conversational plain-text teammate follow-up (no Markdown **bold**, `backticks`, or ### headings; the worker already has full context — avoid third-person relay phrasing or repeating ticket headers).",
         ),
       force: z
         .boolean()

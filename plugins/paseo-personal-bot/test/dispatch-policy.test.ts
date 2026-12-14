@@ -7,7 +7,11 @@ import {
   pickReadOnlyModeId,
   shouldCreateWorktreeForDispatch,
 } from "../shared/worker-mode";
-import { dispatchWorkerAcrossHosts, frameWorkerPrompt } from "../server/bot-manager";
+import {
+  cleanWorkerPromptText,
+  dispatchWorkerAcrossHosts,
+  frameWorkerPrompt,
+} from "../server/bot-manager";
 import { buildPersonalBotSystemPrompt, createPersonalBotTools } from "../server/bot-tools";
 import { MultiHostBridge } from "../server/host-bridge";
 
@@ -267,6 +271,27 @@ describe("Workspace vs. Agent Tab dispatch policy & prompt tone", () => {
   it("frames prompts cleanly and encodes peer tone + Workspace vs. Tab guidance in system prompt", () => {
     const lowPrompt = frameWorkerPrompt("查一下今天线上报错日志。", DEFAULT_PERSONAL_BOT_SETTINGS, "low");
     assert.equal(lowPrompt, "查一下今天线上报错日志。");
+
+    const noisyMarkdown = [
+      "### 任务说明",
+      "已经确认按 Option A 执行：**开启独立 IP 并重建单副本，保持当前 `16C/30G` 规格不缩容**：",
+      "",
+      "1. **开启独立 IP**：为 `hot_platform.director_artifact`（`test`）开启 `independent_ip_enabled=true`。",
+      "2. **安全重建单副本（防 SQLite 双写） **：检查 `src/*.ts` 与 `__init__.py` 及 [健康检查](http://example.com/health/live)。",
+      "---",
+      "```json",
+      "{\"keep\": \"**verbatim** `code`\"}",
+      "```",
+    ].join("\n");
+    const cleanedPrompt = cleanWorkerPromptText(noisyMarkdown);
+    assert.ok(!cleanedPrompt.includes("**开启"));
+    assert.ok(!cleanedPrompt.includes("### "));
+    assert.ok(cleanedPrompt.includes("开启独立 IP 并重建单副本，保持当前 16C/30G 规格不缩容"));
+    assert.ok(cleanedPrompt.includes("2. 安全重建单副本（防 SQLite 双写）："));
+    assert.ok(cleanedPrompt.includes("src/*.ts"), "preserves globs");
+    assert.ok(cleanedPrompt.includes("__init__.py"), "preserves dunder identifiers");
+    assert.ok(cleanedPrompt.includes("健康检查 (http://example.com/health/live)"));
+    assert.ok(cleanedPrompt.includes("{\"keep\": \"**verbatim** `code`\"}"), "preserves fenced code blocks verbatim");
 
     const medPrompt = frameWorkerPrompt(
       "补一下单测并修复重试边界。",

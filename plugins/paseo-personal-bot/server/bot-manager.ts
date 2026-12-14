@@ -1213,15 +1213,59 @@ async function resolveModeForProvider(
   }
 }
 
+/**
+ * Paseo renders worker `user_message` bubbles as plain text (no Markdown formatting).
+ * Strip noisy inline Markdown syntax (`**bold**`, `` `code` ``, `### Heading`, `[a](url)`, `---`)
+ * from prose outside fenced code blocks so worker tabs read cleanly like natural teammate chat,
+ * while preserving paths, globs (`*.ts`), dunder identifiers (`__init__`), `#project` tags,
+ * and multi-line fenced code blocks verbatim.
+ */
+export function cleanWorkerPromptText(raw: string): string {
+  const normalized = raw.replace(/\r\n/g, "\n").trim();
+  if (!normalized) return "";
+
+  const fencePattern = /(^```[^\n]*\n[\s\S]*?^```[ \t]*$)/gm;
+  const segments = normalized.split(fencePattern);
+
+  const cleaned = segments
+    .map((segment, idx) => {
+      // Odd indices are captured multi-line fenced code blocks — keep verbatim.
+      if (idx % 2 === 1) return segment;
+      let text = segment;
+      // 1. Inline code backticks (single-line only)
+      text = text.replace(/`([^`\n]+)`/g, "$1");
+      // 2. Markdown links [label](url) -> label (url) or url
+      text = text.replace(
+        /\[([^\]\n]+)\]\(((?:https?|file|paseo):\/\/[^)\s]+)\)/g,
+        (_m, label: string, url: string) =>
+          label.trim() === url.trim() ? url.trim() : `${label.trim()} (${url.trim()})`,
+      );
+      // 3. Bold **text** (preserve single * globs and __dunder__ identifiers)
+      text = text.replace(
+        /\*\*((?:(?!\*\*)[^\n])+?)\*\*/g,
+        (_m, inner: string) => inner.trim(),
+      );
+      // 4. Markdown headings at line start (# Heading -> Heading; keeps #tag intact)
+      text = text.replace(/^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*#*$/gm, "$1");
+      // 5. Standalone horizontal rules
+      text = text.replace(/^[ \t]*(?:---+|\*\*\*+)[ \t]*$/gm, "");
+      return text;
+    })
+    .join("");
+
+  return cleaned.replace(/\n{3,}/g, "\n\n").trim();
+}
+
 export function frameWorkerPrompt(
   prompt: string,
   settings: PersonalBotSettings,
   riskLevel: TaskRiskLevel,
   verificationCriteria?: string,
 ): string {
-  const parts = [prompt.trim()];
-  if (verificationCriteria?.trim()) {
-    parts.push("", `Done when: ${verificationCriteria.trim()}`);
+  const parts = [cleanWorkerPromptText(prompt)];
+  const cleanCriteria = verificationCriteria ? cleanWorkerPromptText(verificationCriteria) : "";
+  if (cleanCriteria) {
+    parts.push("", `Done when: ${cleanCriteria}`);
   }
   if ((settings.senseGuard ?? "balanced") !== "off" && riskLevel !== "low") {
     parts.push(
@@ -2519,6 +2563,8 @@ export async function messageWorkerAcrossHosts(
     }
   }
 
+  const cleanPrompt = cleanWorkerPromptText(input.prompt) || input.prompt.trim();
+
   let markedLocalTurn = false;
   let markedRemoteTurn = false;
   try {
@@ -2531,7 +2577,7 @@ export async function messageWorkerAcrossHosts(
         });
         markedLocalTurn = true;
       }
-      await paseo.agents.ref(input.agentId).send(input.prompt);
+      await paseo.agents.ref(input.agentId).send(cleanPrompt);
     } else {
       // Pre-register remote Bot-initiated round BEFORE send() so real-time client
       // ownership sync (syncSessionOwnershipRpc) never races ahead of workerMonitor.track().
@@ -2594,18 +2640,18 @@ export async function messageWorkerAcrossHosts(
           baselineUpdatedAt,
           baselineAssistantText,
           baselineUserText,
-          dispatchedPrompt: input.prompt,
+          dispatchedPrompt: cleanPrompt,
         });
         markedRemoteTurn = true;
       }
 
       if (host.transport === "daemon") {
         const remoteApi = await paseo.hosts.client(host.serverId);
-        await remoteApi.agents.ref(input.agentId).send(input.prompt);
+        await remoteApi.agents.ref(input.agentId).send(cleanPrompt);
       } else {
         await bridge.callClientBridge(host.serverId, "message-worker", {
           agentId: input.agentId,
-          prompt: input.prompt,
+          prompt: cleanPrompt,
         });
       }
     }
