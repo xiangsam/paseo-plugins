@@ -9,7 +9,7 @@ import {
 import { PASEO_BUTTERFLY_ICON } from "./client/butterfly-icon";
 import { DispatchCard } from "./client/dispatch-card";
 import { installPersonalBotHandoffBridge } from "./client/handoff-bridge";
-import { PersonalBotHandoffFooter, PersonalBotHandoffPill } from "./client/handoff-pill";
+import { PersonalBotHandoffPill } from "./client/handoff-pill";
 import { handleHostBridgeCommand } from "./client/host-bridge-runner";
 import { PersonalBotHubScreen } from "./client/hub-screen";
 import { PersonalBotSettingsScreen } from "./client/settings-screen";
@@ -56,15 +56,6 @@ export default function contribute(client: PluginClientContext) {
         id: "personal-bot-handoff",
         title: msg("handoffPillTitle"),
         Component: PersonalBotHandoffPill,
-      }),
-    );
-  }
-
-  if (typeof client.addChatFooterItem === "function") {
-    cleanups.push(
-      client.addChatFooterItem({
-        id: "personal-bot-handoff-footer",
-        Component: PersonalBotHandoffFooter,
       }),
     );
   }
