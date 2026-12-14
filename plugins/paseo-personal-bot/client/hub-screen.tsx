@@ -32,6 +32,8 @@ import {
   type ComposerInsertRequest,
   type FailedSendState,
 } from "./bot-chat-view";
+import type { ComposerAttachmentsPayload } from "./composer-attachments";
+import type { PendingPreviewImage } from "./user-image-strip";
 import { FilePreviewModal, type FilePreviewRequest } from "./file-preview-modal";
 import type { MarkdownEntityIndex } from "./markdown";
 import { MemoryTab } from "./memory-tab";
@@ -292,6 +294,7 @@ export function PersonalBotHubScreen({
   );
   const [busy, setBusy] = useState(false);
   const [pendingUserText, setPendingUserText] = useState<string | null>(null);
+  const [pendingUserImages, setPendingUserImages] = useState<PendingPreviewImage[] | null>(null);
   const [pendingUserTargetId, setPendingUserTargetId] = useState<string | null>(null);
   const [data, setData] = useState<HubData | null>(
     () => hubStateCache.get(host.id) ?? null,
@@ -577,6 +580,7 @@ export function PersonalBotHubScreen({
     );
     if (arrivedInPrimary || arrivedInSibling) {
       setPendingUserText(null);
+      setPendingUserImages(null);
       setPendingUserTargetId(null);
     }
   }, [chat.entries, pendingUserText, unifiedFeeds.feeds]);
@@ -998,10 +1002,22 @@ export function PersonalBotHubScreen({
     async (
       rawText: string,
       explicitTargetAgentId?: string | null,
-      options?: { switchToTarget?: boolean },
+      options?: { switchToTarget?: boolean; attachments?: ComposerAttachmentsPayload },
     ): Promise<boolean> => {
       const text = rawText.trim();
-      if (!text) return false;
+      const attachments = options?.attachments;
+      const imageCount = attachments?.images?.length ?? 0;
+      const fileCount = attachments?.files?.length ?? 0;
+      if (!text && imageCount === 0 && fileCount === 0) return false;
+      const optimisticText =
+        text ||
+        (imageCount > 0 && fileCount === 0
+          ? imageCount === 1
+            ? "[Attached 1 image]"
+            : `[Attached ${imageCount} images]`
+          : fileCount === 1
+            ? `[Attached file: ${attachments?.fileNames?.[0] ?? "file"}]`
+            : `[Attached ${fileCount} files]`);
       const targetId = explicitTargetAgentId || activeBotAgentId;
       const isCrossThreadReplyFromInbox =
         Boolean(explicitTargetAgentId) &&
@@ -1010,19 +1026,31 @@ export function PersonalBotHubScreen({
       setConfirmReset(false);
       setFailedSend(null);
       setBusy(true);
-      setPendingUserText(text);
+      setPendingUserText(optimisticText);
+      setPendingUserImages(
+        attachments?.previewImages && attachments.previewImages.length > 0
+          ? attachments.previewImages
+          : null,
+      );
       setPendingUserTargetId(targetId ?? null);
       setTab("chat");
       try {
         const res = await sendToBot({
           prompt: text,
           ...(targetId ? { agentId: targetId } : {}),
+          ...(attachments?.images?.length ? { images: attachments.images } : {}),
+          ...(attachments?.files?.length ? { files: attachments.files } : {}),
         });
         if (!res.ok || !res.agentId) {
           const errMsg = res.error ?? "Failed to send prompt";
           setPendingUserText(null);
+          setPendingUserImages(null);
           setPendingUserTargetId(null);
-          setFailedSend({ text, error: errMsg });
+          setFailedSend({
+            text,
+            error: errMsg,
+            ...(attachments ? { attachments } : {}),
+          });
           toast.error(errMsg);
           return false;
         }
@@ -1034,18 +1062,34 @@ export function PersonalBotHubScreen({
           });
           await unifiedFeeds.refreshAgent(res.agentId);
           await loadHub();
+          // If attachments were expanded server-side (e.g. appended file paths), clear optimistic state after refresh.
+          if (fileCount > 0 || !text) {
+            setPendingUserText(null);
+            setPendingUserImages(null);
+            setPendingUserTargetId(null);
+          }
           return true;
         }
         selectedBotCache.set(host.id, res.agentId);
         setSelectedBotAgentId(res.agentId);
         await loadHub();
         await chat.refresh();
+        if (fileCount > 0 || !text) {
+          setPendingUserText(null);
+          setPendingUserImages(null);
+          setPendingUserTargetId(null);
+        }
         return true;
       } catch (error) {
         const errMsg = error instanceof Error ? error.message : String(error);
         setPendingUserText(null);
+        setPendingUserImages(null);
         setPendingUserTargetId(null);
-        setFailedSend({ text, error: errMsg });
+        setFailedSend({
+          text,
+          error: errMsg,
+          ...(attachments ? { attachments } : {}),
+        });
         toast.error(errMsg);
         return false;
       } finally {
@@ -1131,12 +1175,19 @@ export function PersonalBotHubScreen({
               settingsState.status === "ready" ? settingsState.values.thinkingOptionId : ""
             }
             pendingUserText={pendingUserText}
+            pendingUserImages={pendingUserImages}
             pendingUserTargetId={pendingUserTargetId}
             hosts={hosts}
             dispatchedWorkers={scopedDispatchedWorkers}
             chat={chat}
             busy={busy}
-            onSend={handleSendPrompt}
+            onSend={(text, targetAgentId, attachments) =>
+              handleSendPrompt(
+                text,
+                targetAgentId,
+                attachments ? { attachments } : undefined,
+              )
+            }
             onSelectThread={handleSelectThread}
             onRespondPermissionForAgent={unifiedFeeds.respondPermissionForAgent}
             onStopAgent={unifiedFeeds.stopAgent}
@@ -1145,7 +1196,13 @@ export function PersonalBotHubScreen({
             failedSend={failedSend}
             onRetryFailedSend={() => {
               if (failedSend) {
-                void handleSendPrompt(failedSend.text);
+                void handleSendPrompt(
+                  failedSend.text,
+                  null,
+                  failedSend.attachments
+                    ? { attachments: failedSend.attachments }
+                    : undefined,
+                );
               }
             }}
             onDismissFailedSend={() => setFailedSend(null)}

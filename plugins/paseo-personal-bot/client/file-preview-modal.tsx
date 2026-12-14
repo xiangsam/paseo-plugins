@@ -5,7 +5,7 @@ import {
 } from "@getpaseo/plugin/client";
 import { copyText, Icon, Modal, ScrollView, useToast } from "@getpaseo/plugin/client/ui";
 import { memo, useEffect, useMemo, useState } from "react";
-import { ActivityIndicator, Platform, Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Image, Platform, Pressable, Text, View } from "react-native";
 import { readFilePreviewRpc } from "../shared/contracts";
 import { MarkdownView } from "./markdown";
 import { messages } from "./translations";
@@ -29,6 +29,7 @@ interface PreviewPayload {
   hostLabel?: string;
   sshTarget?: string;
   content?: string;
+  imageDataUrl?: string;
   truncated?: boolean;
   totalBytes?: number;
   isBinary?: boolean;
@@ -388,6 +389,29 @@ export const FilePreviewModal = memo(function FilePreviewModal({
           <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 18 }}>
             {t("filePreviewSshHint")}
           </Text>
+        </View>
+      );
+    }
+    if (result?.ok && result.imageDataUrl) {
+      return (
+        <View
+          style={{
+            alignItems: "center",
+            justifyContent: "center",
+            paddingVertical: 16,
+            width: "100%",
+          }}
+        >
+          <Image
+            source={{ uri: result.imageDataUrl }}
+            resizeMode="contain"
+            style={{
+              width: "100%",
+              height: useWideDesktopOverlay ? 520 : 340,
+              borderRadius: 10,
+              backgroundColor: theme.colors.surface1,
+            }}
+          />
         </View>
       );
     }

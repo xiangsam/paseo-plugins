@@ -1,10 +1,12 @@
 import {
   type PluginSurfaceProps,
   useHosts,
+  useRpc,
   useSettings,
   useTranslation,
 } from "@getpaseo/plugin/client";
 import {
+  copyText,
   Icon,
   Modal,
   ProviderIcon,
@@ -15,11 +17,14 @@ import {
   SettingsSelect,
   SettingsSwitch,
   TextInput,
+  useToast,
 } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Keyboard, Platform, Pressable, Text, View } from "react-native";
+import { ActivityIndicator, Keyboard, Platform, Pressable, Text, View } from "react-native";
 import {
   DEFAULT_WORKER_PROFILES,
+  exportMigrationBundleRpc,
+  importMigrationBundleRpc,
   personalBotSettings,
   type PersonalBotSettings,
   type SenseGuardMode,
@@ -27,6 +32,7 @@ import {
   type WorkerPermissionPolicy,
   type WorkerProfile,
 } from "../shared/contracts";
+import { openWebFilePicker, triggerWebJsonDownload } from "./composer-attachments";
 import {
   formatShortModelLabel,
   type ModelChoice,
@@ -505,7 +511,16 @@ function WorkerProfileRow({
 
 export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurfaceProps) {
   const { t } = useTranslation(messages);
+  const toast = useToast();
   const state = useSettings(personalBotSettings);
+  const exportMigrationBundle = useRpc(exportMigrationBundleRpc);
+  const importMigrationBundle = useRpc(importMigrationBundleRpc);
+  const [migrationBusy, setMigrationBusy] = useState(false);
+  const [importModalOpen, setImportModalOpen] = useState(false);
+  const [importJsonDraft, setImportJsonDraft] = useState("");
+  const [importRecreateThreads, setImportRecreateThreads] = useState(true);
+  const [importPreserveProvider, setImportPreserveProvider] = useState(true);
+  const [migrationNotice, setMigrationNotice] = useState<string | null>(null);
   const allHosts = useHosts();
   const onlineHosts = useMemo(
     () => allHosts.filter((h) => h.status === "online"),
@@ -1023,6 +1038,291 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
           />
         </SettingsCard>
       </SettingsSection>
+
+      {/* Host Migration & Backup */}
+      <SettingsSection title={t("settingsSectionMigration")}>
+        <SettingsCard>
+          <View style={{ padding: 14, gap: 12 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+              {t("migrationSubtitle")}
+            </Text>
+            <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 8 }}>
+              <Pressable
+                disabled={migrationBusy}
+                onPress={async () => {
+                  setMigrationBusy(true);
+                  setMigrationNotice(null);
+                  try {
+                    const res = await exportMigrationBundle({});
+                    if (!res.ok || !res.bundleJson) {
+                      toast.error(res.error || "Failed to export migration bundle");
+                      return;
+                    }
+                    await copyText(res.bundleJson);
+                    const stamp = new Date().toISOString().slice(0, 10);
+                    const safeHost = (res.sourceHostLabel || host.id)
+                      .replace(/[^A-Za-z0-9._-]+/g, "_")
+                      .slice(0, 32);
+                    const downloaded =
+                      Platform.OS === "web"
+                        ? triggerWebJsonDownload(
+                            `vesper-migration-${safeHost}-${stamp}.json`,
+                            res.bundleJson,
+                          )
+                        : false;
+                    toast.show(
+                      downloaded
+                        ? t("migrationExportDownloadToast")
+                        : t("migrationExportDoneToast"),
+                      { variant: "success" },
+                    );
+                    setMigrationNotice(
+                      `Exported from ${res.sourceHostLabel || host.id} (${res.threadCount ?? 0} threads, ${res.projectsChars ?? 0}c PROJECTS.md, ${res.memoryChars ?? 0}c MEMORY.md).`,
+                    );
+                  } catch (err) {
+                    toast.error(err instanceof Error ? err.message : String(err));
+                  } finally {
+                    setMigrationBusy(false);
+                  }
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  paddingHorizontal: 12,
+                  paddingVertical: 8,
+                  borderRadius: 9,
+                  borderWidth: 1,
+                  borderColor: theme.colors.accent,
+                  backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                  opacity: migrationBusy ? 0.6 : 1,
+                })}
+              >
+                {migrationBusy ? (
+                  <ActivityIndicator size="small" color={theme.colors.accent} />
+                ) : (
+                  <Icon name="Download" size={14} color={theme.colors.accent} />
+                )}
+                <Text style={{ color: theme.colors.accent, fontSize: 12.5, fontWeight: "600" }}>
+                  {t("migrationExportAction")}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                disabled={migrationBusy}
+                onPress={() => {
+                  setImportModalOpen(true);
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  paddingHorizontal: 12,
+                  paddingVertical: 8,
+                  borderRadius: 9,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface0,
+                  opacity: migrationBusy ? 0.6 : 1,
+                })}
+              >
+                <Icon name="Upload" size={14} color={theme.colors.foreground} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 12.5, fontWeight: "600" }}>
+                  {t("migrationImportAction")}
+                </Text>
+              </Pressable>
+            </View>
+            {migrationNotice ? (
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5, lineHeight: 16 }}>
+                {migrationNotice}
+              </Text>
+            ) : null}
+          </View>
+        </SettingsCard>
+      </SettingsSection>
+
+      {/* Import Migration Bundle Modal */}
+      <Modal
+        title={t("migrationImportModalTitle")}
+        icon={<Icon name="Upload" size={16} color={theme.colors.accent} />}
+        open={importModalOpen}
+        onOpenChange={(open) => {
+          if (!migrationBusy) setImportModalOpen(open);
+        }}
+      >
+        <Modal.Content>
+          <View style={{ gap: 12 }}>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12, lineHeight: 17 }}>
+              {t("migrationImportHint")}
+            </Text>
+
+            {Platform.OS === "web" ? (
+              <Pressable
+                disabled={migrationBusy}
+                onPress={async () => {
+                  const picked = await openWebFilePicker({
+                    accept: ".json,application/json",
+                    multiple: false,
+                  });
+                  const file = picked[0];
+                  if (!file) return;
+                  const g = globalThis as unknown as {
+                    FileReader?: new () => {
+                      result: string | null;
+                      onload: (() => void) | null;
+                      readAsText(f: unknown): void;
+                    };
+                  };
+                  if (!g.FileReader) return;
+                  const reader = new g.FileReader();
+                  reader.onload = () => {
+                    if (typeof reader.result === "string") {
+                      setImportJsonDraft(reader.result);
+                    }
+                  };
+                  reader.readAsText(file);
+                }}
+                style={({ pressed }) => ({
+                  flexDirection: "row",
+                  alignItems: "center",
+                  alignSelf: "flex-start",
+                  gap: 6,
+                  paddingHorizontal: 10,
+                  paddingVertical: 6,
+                  borderRadius: 8,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: pressed ? theme.colors.surface2 : theme.colors.surface1,
+                })}
+              >
+                <Icon name="FileText" size={13} color={theme.colors.accent} />
+                <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "500" }}>
+                  {t("migrationImportPickFileAction")}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            <View style={{ gap: 6 }}>
+              <Text style={{ color: theme.colors.foreground, fontSize: 12, fontWeight: "600" }}>
+                {t("migrationImportPasteLabel")}
+              </Text>
+              <TextInput
+                value={importJsonDraft}
+                onChangeText={setImportJsonDraft}
+                editable={!migrationBusy}
+                multiline
+                placeholder={t("migrationImportPastePlaceholder")}
+                placeholderTextColor={theme.colors.foregroundMuted}
+                style={{
+                  minHeight: 130,
+                  maxHeight: 240,
+                  padding: 10,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface1,
+                  color: theme.colors.foreground,
+                  fontSize: 11.5,
+                  textAlignVertical: "top",
+                }}
+              />
+            </View>
+
+            <SettingsSwitch
+              label={t("migrationImportRecreateThreads")}
+              value={importRecreateThreads}
+              disabled={migrationBusy}
+              onValueChange={setImportRecreateThreads}
+            />
+            <SettingsSwitch
+              label={t("migrationImportPreserveProvider")}
+              value={importPreserveProvider}
+              disabled={migrationBusy}
+              onValueChange={setImportPreserveProvider}
+            />
+
+            <Pressable
+              disabled={migrationBusy || importJsonDraft.trim().length < 2}
+              onPress={async () => {
+                setMigrationBusy(true);
+                try {
+                  const res = await importMigrationBundle({
+                    bundleJson: importJsonDraft.trim(),
+                    recreateThreads: importRecreateThreads,
+                    preserveProvider: importPreserveProvider,
+                  });
+                  if (!res.ok) {
+                    toast.error(res.error || "Failed to import migration bundle");
+                    return;
+                  }
+                  if (res.mergedSettings && state.status === "ready") {
+                    await state.save(res.mergedSettings, state.revision);
+                  }
+                  const summaryParts = [
+                    `Imported ${res.importedFiles?.length ?? 0} files`,
+                    res.recreatedThreads?.length
+                      ? `recreated ${res.recreatedThreads.length} thread(s)`
+                      : null,
+                    res.promotedToLocalWorkers
+                      ? `promoted ${res.promotedToLocalWorkers} worker(s) to local`
+                      : null,
+                    res.adjustedProvider ? `provider → ${res.adjustedProvider}` : null,
+                  ].filter(Boolean);
+                  setMigrationNotice(
+                    `${summaryParts.join(" · ")}${res.warnings?.length ? ` · Warnings: ${res.warnings.join("; ")}` : ""}`,
+                  );
+                  toast.show(t("migrationImportSuccessToast"), { variant: "success" });
+                  setImportJsonDraft("");
+                  setImportModalOpen(false);
+                } catch (err) {
+                  toast.error(err instanceof Error ? err.message : String(err));
+                } finally {
+                  setMigrationBusy(false);
+                }
+              }}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                justifyContent: "center",
+                gap: 6,
+                paddingVertical: 10,
+                borderRadius: 10,
+                backgroundColor:
+                  migrationBusy || importJsonDraft.trim().length < 2
+                    ? theme.colors.surface2
+                    : theme.colors.accent,
+                opacity: pressed ? 0.85 : 1,
+              })}
+            >
+              {migrationBusy ? (
+                <ActivityIndicator size="small" color={theme.colors.accentForeground} />
+              ) : (
+                <Icon
+                  name="Check"
+                  size={14}
+                  color={
+                    importJsonDraft.trim().length < 2
+                      ? theme.colors.foregroundMuted
+                      : theme.colors.accentForeground
+                  }
+                />
+              )}
+              <Text
+                style={{
+                  color:
+                    importJsonDraft.trim().length < 2
+                      ? theme.colors.foregroundMuted
+                      : theme.colors.accentForeground,
+                  fontSize: 13,
+                  fontWeight: "600",
+                }}
+              >
+                {t("migrationImportSubmitAction")}
+              </Text>
+            </Pressable>
+          </View>
+        </Modal.Content>
+      </Modal>
 
       {/* Model Picker Modal scoped strictly to the active host tab */}
       <Modal

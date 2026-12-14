@@ -186,12 +186,15 @@ const StripRadarDot = memo(function StripRadarDot({
   );
 });
 
+import type { ComposerAttachmentsPayload } from "./composer-attachments";
+
 export interface QueuedFollowUp {
   id: string;
   text: string;
   createdAt: number;
   targetAgentId?: string | null;
   targetThreadTitle?: string | null;
+  attachments?: ComposerAttachmentsPayload;
 }
 
 export interface AnsweredReceipt {

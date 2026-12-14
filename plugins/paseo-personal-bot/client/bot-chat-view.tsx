@@ -10,7 +10,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { ActivityIndicator, Animated, Easing, Keyboard, Platform, Pressable, Text, type TextInput as NativeTextInput, View } from "react-native";
+import { ActivityIndicator, Animated, Easing, Image, Keyboard, Platform, Pressable, Text, type TextInput as NativeTextInput, View } from "react-native";
 import {
   type BotChatThread,
   type BotResolvedDecisionRule,
@@ -37,7 +37,21 @@ import {
   normalizeToolName,
   summarizeActivitySteps,
   type ThreadFeedSourceMeta,
+  type UserMessageImageRef,
 } from "../shared/activity-summary";
+import {
+  type BrowserFileLike,
+  buildComposerAttachmentsPayload,
+  type ComposerAttachmentsPayload,
+  type DraftFileAttachment,
+  type DraftImageAttachment,
+  extractFilesFromDataTransfer,
+  formatAttachmentSize,
+  hasFileDragPayload,
+  openWebFilePicker,
+  processBrowserFiles,
+} from "./composer-attachments";
+import { type PendingPreviewImage, UserMessageImageStrip } from "./user-image-strip";
 import {
   extractActiveAtMentionQuery,
   formatReplyQuotePreview,
@@ -97,6 +111,7 @@ export interface ComposerInsertRequest {
 export interface FailedSendState {
   text: string;
   error: string;
+  attachments?: ComposerAttachmentsPayload;
 }
 
 export interface ReplyQuoteTarget {
@@ -222,12 +237,17 @@ interface BotChatViewProps {
   configuredProvider: string;
   configuredThinkingOptionId: string;
   pendingUserText: string | null;
+  pendingUserImages?: readonly PendingPreviewImage[] | null;
   pendingUserTargetId?: string | null;
   hosts: HubHostItem[];
   dispatchedWorkers: HubWorkerItem[];
   chat: BotChatState;
   busy: boolean;
-  onSend: (text: string, targetAgentId?: string | null) => Promise<boolean> | boolean | void;
+  onSend: (
+    text: string,
+    targetAgentId?: string | null,
+    attachments?: ComposerAttachmentsPayload,
+  ) => Promise<boolean> | boolean | void;
   onSelectThread?: (agentId: string) => void;
   onRespondPermissionForAgent?: (
     agentId: string,
@@ -1044,6 +1064,8 @@ const USER_MESSAGE_PREVIEW_MAX_HEIGHT = 240;
 
 const UserMessageBlock = memo(function UserMessageBlock({
   text,
+  images,
+  pendingImages,
   theme,
   typography,
   t,
@@ -1053,8 +1075,11 @@ const UserMessageBlock = memo(function UserMessageBlock({
   originLabel,
   originIsProject = true,
   onPressOrigin,
+  onOpenImagePath,
 }: {
   text: string;
+  images?: readonly UserMessageImageRef[];
+  pendingImages?: readonly PendingPreviewImage[];
   theme: PluginTheme;
   typography: PaseoTypography;
   t: TranslateFn;
@@ -1064,6 +1089,7 @@ const UserMessageBlock = memo(function UserMessageBlock({
   originLabel?: string;
   originIsProject?: boolean;
   onPressOrigin?: () => void;
+  onOpenImagePath?: (path: string) => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   const [overflows, setOverflows] = useState(false);
@@ -1297,6 +1323,12 @@ const UserMessageBlock = memo(function UserMessageBlock({
             ]}
           >
           {inlineMeta ? metaRow : null}
+          <UserMessageImageStrip
+            images={images}
+            pendingImages={pendingImages}
+            theme={theme}
+            onOpenImagePath={onOpenImagePath}
+          />
           <View
             style={
               overflows && !expanded
@@ -1931,13 +1963,13 @@ const BotComposer = memo(function BotComposer({
   onSend: (
     text: string,
     targetAgentId?: string | null,
-    meta?: { decisionBlockKey?: string },
+    meta?: { decisionBlockKey?: string; attachments?: ComposerAttachmentsPayload },
   ) => Promise<boolean> | boolean | void;
   onQueue: (
     text: string,
     targetAgentId?: string | null,
     targetThreadTitle?: string | null,
-    meta?: { decisionBlockKey?: string },
+    meta?: { decisionBlockKey?: string; attachments?: ComposerAttachmentsPayload },
   ) => void;
   onSteerFirstQueued: () => void;
   onStop: () => void;
@@ -1945,10 +1977,18 @@ const BotComposer = memo(function BotComposer({
   onSelectThinking: (choice: ThinkingChoice) => void;
 }) {
   const { t } = useTranslation(messages);
+  const toast = useToast();
   const [prompt, setPrompt] = useState(() => readBotDraft(botHostId));
   const promptRef = useRef(prompt);
   promptRef.current = prompt;
   const inputRef = useRef<NativeTextInput | null>(null);
+  const composerCardRef = useRef<View | null>(null);
+  const [draftImages, setDraftImages] = useState<DraftImageAttachment[]>([]);
+  const [draftFiles, setDraftFiles] = useState<DraftFileAttachment[]>([]);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const dragDepthRef = useRef(0);
+  const draftCountsRef = useRef({ images: 0, files: 0 });
+  draftCountsRef.current = { images: draftImages.length, files: draftFiles.length };
   const selectionRef = useRef<{ start: number; end: number }>({
     start: prompt.length,
     end: prompt.length,
@@ -2126,6 +2166,107 @@ const BotComposer = memo(function BotComposer({
     }
   }, [baseMinHeight, prompt.length]);
 
+  const addBrowserFiles = useCallback(
+    async (incoming: readonly BrowserFileLike[]) => {
+      if (incoming.length === 0) return;
+      const { images, files, errors } = await processBrowserFiles(
+        incoming,
+        draftCountsRef.current,
+      );
+      if (images.length > 0) {
+        setDraftImages((prev) => [...prev, ...images]);
+      }
+      if (files.length > 0) {
+        setDraftFiles((prev) => [...prev, ...files]);
+      }
+      if (errors.length > 0) {
+        toast.error(errors[0] || t("attachFailedToast"));
+      }
+    },
+    [t, toast],
+  );
+
+  const handlePickAttachments = useCallback(async () => {
+    if (Platform.OS !== "web" || busy) return;
+    const picked = await openWebFilePicker({ multiple: true });
+    if (picked.length > 0) {
+      await addBrowserFiles(picked);
+      setTimeout(() => inputRef.current?.focus?.(), 0);
+    }
+  }, [addBrowserFiles, busy]);
+
+  // Web clipboard image paste + drag-and-drop onto the composer card
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const el = composerCardRef.current as unknown as {
+      addEventListener?: (type: string, fn: (ev: unknown) => void) => void;
+      removeEventListener?: (type: string, fn: (ev: unknown) => void) => void;
+    } | null;
+    if (!el?.addEventListener || !el?.removeEventListener) return;
+
+    const onPaste = (raw: unknown) => {
+      const ev = raw as {
+        clipboardData?: Parameters<typeof extractFilesFromDataTransfer>[0];
+        preventDefault?: () => void;
+      };
+      const files = extractFilesFromDataTransfer(ev.clipboardData);
+      if (files.length === 0) return;
+      ev.preventDefault?.();
+      void addBrowserFiles(files);
+    };
+    const onDragEnter = (raw: unknown) => {
+      const ev = raw as Parameters<typeof hasFileDragPayload>[0] & {
+        preventDefault?: () => void;
+      };
+      if (!hasFileDragPayload(ev)) return;
+      ev.preventDefault?.();
+      dragDepthRef.current += 1;
+      setIsDragOver(true);
+    };
+    const onDragOver = (raw: unknown) => {
+      const ev = raw as Parameters<typeof hasFileDragPayload>[0] & {
+        preventDefault?: () => void;
+        dataTransfer?: { dropEffect?: string };
+      };
+      if (!hasFileDragPayload(ev)) return;
+      ev.preventDefault?.();
+      if (ev.dataTransfer) ev.dataTransfer.dropEffect = "copy";
+    };
+    const onDragLeave = (raw: unknown) => {
+      const ev = raw as Parameters<typeof hasFileDragPayload>[0];
+      if (!hasFileDragPayload(ev)) return;
+      dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+      if (dragDepthRef.current === 0) setIsDragOver(false);
+    };
+    const onDrop = (raw: unknown) => {
+      const ev = raw as Parameters<typeof hasFileDragPayload>[0] & {
+        preventDefault?: () => void;
+        stopPropagation?: () => void;
+        dataTransfer?: Parameters<typeof extractFilesFromDataTransfer>[0];
+      };
+      dragDepthRef.current = 0;
+      setIsDragOver(false);
+      const files = extractFilesFromDataTransfer(ev.dataTransfer);
+      if (files.length === 0) return;
+      ev.preventDefault?.();
+      ev.stopPropagation?.();
+      void addBrowserFiles(files);
+    };
+
+    el.addEventListener("paste", onPaste);
+    el.addEventListener("dragenter", onDragEnter);
+    el.addEventListener("dragover", onDragOver);
+    el.addEventListener("dragleave", onDragLeave);
+    el.addEventListener("drop", onDrop);
+    return () => {
+      el.removeEventListener?.("paste", onPaste);
+      el.removeEventListener?.("dragenter", onDragEnter);
+      el.removeEventListener?.("dragover", onDragOver);
+      el.removeEventListener?.("dragleave", onDragLeave);
+      el.removeEventListener?.("drop", onDrop);
+    };
+  }, [addBrowserFiles]);
+
   const composeWithQuote = useCallback(
     (rawText: string) => {
       if (!replyQuote) return rawText;
@@ -2134,16 +2275,20 @@ const BotComposer = memo(function BotComposer({
     [replyQuote],
   );
 
+  const hasDraftAttachments = draftImages.length > 0 || draftFiles.length > 0;
+  const canSendNow = prompt.trim().length > 0 || hasDraftAttachments;
+
   const submit = useCallback(
     (forceSteer = false) => {
       const trimmed = prompt.trim();
-      if (!trimmed) {
+      const attachments = buildComposerAttachmentsPayload(draftImages, draftFiles);
+      if (!trimmed && !attachments) {
         if (forceSteer && hasQueuedItems) {
           onSteerFirstQueued();
         }
         return;
       }
-      const composed = composeWithQuote(trimmed);
+      const composed = trimmed ? composeWithQuote(trimmed) : "";
       const selectedTargetOption = targetOptions?.find(
         (opt) => opt.agentId === (selectedTargetId ?? null),
       );
@@ -2157,6 +2302,8 @@ const BotComposer = memo(function BotComposer({
       historyIdxRef.current = -1;
       setPrompt("");
       writeBotDraft(botHostId, "");
+      setDraftImages([]);
+      setDraftFiles([]);
       selectionRef.current = { start: 0, end: 0 };
       setCursorPos(0);
       setDismissedMentionKey(null);
@@ -2169,12 +2316,20 @@ const BotComposer = memo(function BotComposer({
         onSelectTarget?.(null);
       }
 
+      const sendMeta =
+        decisionBlockKey || attachments
+          ? {
+              ...(decisionBlockKey ? { decisionBlockKey } : {}),
+              ...(attachments ? { attachments } : {}),
+            }
+          : undefined;
+
       if ((isRunning || busy) && !forceSteer) {
         onQueue(
           composed,
           effectiveTargetId,
           effectiveTargetTitle,
-          decisionBlockKey ? { decisionBlockKey } : undefined,
+          sendMeta,
         );
         return;
       }
@@ -2182,7 +2337,7 @@ const BotComposer = memo(function BotComposer({
       void onSend(
         composed,
         effectiveTargetId,
-        decisionBlockKey ? { decisionBlockKey } : undefined,
+        sendMeta,
       );
     },
     [
@@ -2190,6 +2345,8 @@ const BotComposer = memo(function BotComposer({
       botHostId,
       busy,
       composeWithQuote,
+      draftFiles,
+      draftImages,
       hasQueuedItems,
       isRunning,
       onClearReplyQuote,
@@ -2711,20 +2868,23 @@ const BotComposer = memo(function BotComposer({
       ) : null}
 
       <View
+        ref={composerCardRef}
         testID="personal-bot-composer-card"
         {...(Platform.OS === "web"
           ? ({
               dataSet: {
                 opComposerCard: "1",
-                ...(composerFocused ? { opComposerFocused: "1" } : {}),
+                ...(composerFocused || isDragOver ? { opComposerFocused: "1" } : {}),
               },
             } as Record<string, unknown>)
           : {})}
         style={{
           width: "100%",
+          position: "relative",
           borderRadius: compact ? 24 : 16,
           borderWidth: 1,
-          borderColor: composerFocused ? theme.colors.accent : theme.colors.border,
+          borderColor:
+            isDragOver || composerFocused ? theme.colors.accent : theme.colors.border,
           backgroundColor: theme.colors.surface1,
           paddingHorizontal: compact ? 16 : 14,
           paddingTop: compact ? 11 : 12,
@@ -2732,6 +2892,141 @@ const BotComposer = memo(function BotComposer({
           gap: compact ? 8 : 10,
         }}
       >
+        {isDragOver ? (
+          <View
+            pointerEvents="none"
+            style={{
+              position: "absolute",
+              top: 0,
+              right: 0,
+              bottom: 0,
+              left: 0,
+              zIndex: 20,
+              borderRadius: compact ? 23 : 15,
+              backgroundColor: withColorAlpha(theme.colors.accent, 0.14),
+              alignItems: "center",
+              justifyContent: "center",
+              flexDirection: "row",
+              gap: 8,
+            }}
+          >
+            <Icon name="Paperclip" size={16} color={theme.colors.accent} />
+            <Text style={{ color: theme.colors.accent, fontSize: 13, fontWeight: "600" }}>
+              {t("attachDropHint")}
+            </Text>
+          </View>
+        ) : null}
+
+        {hasDraftAttachments ? (
+          <View
+            testID="pb-composer-attachments-strip"
+            style={{
+              flexDirection: "row",
+              flexWrap: "wrap",
+              alignItems: "center",
+              gap: 8,
+            }}
+          >
+            {draftImages.map((img) => (
+              <View
+                key={img.id}
+                style={{
+                  position: "relative",
+                  width: 56,
+                  height: 56,
+                  borderRadius: 10,
+                  overflow: "hidden",
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: theme.colors.surface2,
+                }}
+              >
+                <Image
+                  source={{ uri: img.previewUri }}
+                  resizeMode="cover"
+                  style={{ width: 56, height: 56 }}
+                />
+                <Pressable
+                  onPress={() =>
+                    setDraftImages((prev) => prev.filter((item) => item.id !== img.id))
+                  }
+                  accessibilityLabel={t("attachRemoveLabel")}
+                  hitSlop={4}
+                  style={({ pressed }) => ({
+                    position: "absolute",
+                    top: 3,
+                    right: 3,
+                    width: 18,
+                    height: 18,
+                    borderRadius: 999,
+                    backgroundColor: "rgba(15, 23, 42, 0.72)",
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: pressed ? 0.75 : 1,
+                  })}
+                >
+                  <Icon name="X" size={10} color="#ffffff" />
+                </Pressable>
+              </View>
+            ))}
+
+            {draftFiles.map((file) => (
+              <View
+                key={file.id}
+                style={{
+                  flexDirection: "row",
+                  alignItems: "center",
+                  gap: 6,
+                  maxWidth: 220,
+                  paddingLeft: 9,
+                  paddingRight: 6,
+                  paddingVertical: 5,
+                  borderRadius: 10,
+                  borderWidth: 1,
+                  borderColor: theme.colors.border,
+                  backgroundColor: withColorAlpha(theme.colors.surface2, 0.78),
+                }}
+              >
+                <Icon name="FileText" size={12.5} color={theme.colors.accent} />
+                <View style={{ flexShrink: 1, minWidth: 0 }}>
+                  <Text
+                    numberOfLines={1}
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: 11.5,
+                      fontWeight: "500",
+                    }}
+                  >
+                    {file.name}
+                  </Text>
+                  <Text
+                    numberOfLines={1}
+                    style={{ color: theme.colors.foregroundMuted, fontSize: 10 }}
+                  >
+                    {formatAttachmentSize(file.size)}
+                  </Text>
+                </View>
+                <Pressable
+                  onPress={() =>
+                    setDraftFiles((prev) => prev.filter((item) => item.id !== file.id))
+                  }
+                  accessibilityLabel={t("attachRemoveLabel")}
+                  hitSlop={4}
+                  style={({ pressed }) => ({
+                    width: 18,
+                    height: 18,
+                    borderRadius: 999,
+                    alignItems: "center",
+                    justifyContent: "center",
+                    opacity: pressed ? 0.7 : 1,
+                  })}
+                >
+                  <Icon name="X" size={11} color={theme.colors.foregroundMuted} />
+                </Pressable>
+              </View>
+            ))}
+          </View>
+        ) : null}
         {selectedTopicOption ? (
           <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
             <View
@@ -2855,6 +3150,39 @@ const BotComposer = memo(function BotComposer({
               flexWrap: "wrap",
             }}
           >
+            {Platform.OS === "web" ? (
+              <Pressable
+                testID="pb-composer-attach-btn"
+                disabled={busy}
+                onPress={() => void handlePickAttachments()}
+                accessibilityLabel={t("attachFilesAction")}
+                style={({ pressed }) => ({
+                  width: 28,
+                  height: 28,
+                  borderRadius: 999,
+                  borderWidth: 1,
+                  borderColor: hasDraftAttachments
+                    ? withColorAlpha(theme.colors.accent, 0.5)
+                    : theme.colors.border,
+                  backgroundColor: pressed
+                    ? theme.colors.surface2
+                    : hasDraftAttachments
+                      ? withColorAlpha(theme.colors.accent, 0.12)
+                      : "transparent",
+                  alignItems: "center",
+                  justifyContent: "center",
+                })}
+              >
+                <Icon
+                  name="Paperclip"
+                  size={13}
+                  color={
+                    hasDraftAttachments ? theme.colors.accent : theme.colors.foregroundMuted
+                  }
+                />
+              </Pressable>
+            ) : null}
+
             <Pressable
               testID="combined-model-selector"
               disabled={busy}
@@ -2931,7 +3259,7 @@ const BotComposer = memo(function BotComposer({
           </View>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            {isRunning && prompt.trim().length > 0 ? (
+            {isRunning && canSendNow ? (
               <Pressable
                 onPress={() => submit(false)}
                 accessibilityLabel={t("queueWaitingLabel")}
@@ -2968,16 +3296,15 @@ const BotComposer = memo(function BotComposer({
               </Pressable>
             ) : (
               <Pressable
-                disabled={prompt.trim().length === 0}
+                disabled={!canSendNow}
                 onPress={() => submit(false)}
                 style={({ pressed }) => ({
                   width: 30,
                   height: 30,
                   borderRadius: 999,
-                  backgroundColor:
-                    prompt.trim().length === 0
-                      ? theme.colors.surface2
-                      : theme.colors.accent,
+                  backgroundColor: !canSendNow
+                    ? theme.colors.surface2
+                    : theme.colors.accent,
                   alignItems: "center",
                   justifyContent: "center",
                   opacity: pressed ? 0.85 : 1,
@@ -2987,7 +3314,7 @@ const BotComposer = memo(function BotComposer({
                   name="ArrowUp"
                   size={15}
                   color={
-                    prompt.trim().length === 0
+                    !canSendNow
                       ? theme.colors.foregroundMuted
                       : theme.colors.accentForeground
                   }
@@ -3092,6 +3419,7 @@ export function BotChatView({
   configuredProvider,
   configuredThinkingOptionId,
   pendingUserText,
+  pendingUserImages,
   pendingUserTargetId,
   hosts,
   dispatchedWorkers,
@@ -3806,10 +4134,18 @@ export function BotChatView({
       text: string,
       targetAgentId?: string | null,
       targetThreadTitle?: string | null,
-      meta?: { decisionBlockKey?: string },
+      meta?: { decisionBlockKey?: string; attachments?: ComposerAttachmentsPayload },
     ) => {
       const trimmed = text.trim();
-      if (!trimmed) return;
+      const attachments = meta?.attachments;
+      if (!trimmed && !attachments) return;
+      const displayLabel =
+        trimmed ||
+        (attachments?.images?.length
+          ? `[${attachments.images.length} image(s)]`
+          : attachments?.fileNames?.[0]
+            ? `[${attachments.fileNames[0]}]`
+            : "[Attachment]");
       if (meta?.decisionBlockKey) {
         markDecisionRead(meta.decisionBlockKey, true);
       } else {
@@ -3819,10 +4155,11 @@ export function BotChatView({
         ...prev,
         {
           id: `q-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-          text: trimmed,
+          text: trimmed || displayLabel,
           createdAt: Date.now(),
           ...(targetAgentId !== undefined ? { targetAgentId } : {}),
           ...(targetThreadTitle ? { targetThreadTitle } : {}),
+          ...(attachments ? { attachments } : {}),
         },
       ]);
       toast.show(t("queueAddedToast"), { variant: "info" });
@@ -3830,18 +4167,25 @@ export function BotChatView({
     [markDecisionRead, markLatestThreadDecisionRead, t, toast],
   );
 
+  const handleOpenImagePath = useCallback(
+    (imgPath: string) => {
+      onOpenFile?.({ path: imgPath });
+    },
+    [onOpenFile],
+  );
+
   const handleComposerSend = useCallback(
     (
       text: string,
       targetAgentId?: string | null,
-      meta?: { decisionBlockKey?: string },
+      meta?: { decisionBlockKey?: string; attachments?: ComposerAttachmentsPayload },
     ) => {
       if (meta?.decisionBlockKey) {
         markDecisionRead(meta.decisionBlockKey, true);
       } else {
         markLatestThreadDecisionRead(targetAgentId);
       }
-      return onSend(text, targetAgentId);
+      return onSend(text, targetAgentId, meta?.attachments);
     },
     [markDecisionRead, markLatestThreadDecisionRead, onSend],
   );
@@ -3854,8 +4198,8 @@ export function BotChatView({
         target = prev.find((q) => q.id === id);
         return prev.filter((q) => q.id !== id);
       });
-      if (target?.text) {
-        void onSend(target.text, target.targetAgentId ?? null);
+      if (target && (target.text || target.attachments)) {
+        void onSend(target.text, target.targetAgentId ?? null, target.attachments);
       }
     },
     [onSend],
@@ -3908,7 +4252,9 @@ export function BotChatView({
 
     drainingQueueRef.current = true;
     setQueuedItems((prev) => prev.filter((q) => q.id !== ready.id));
-    void Promise.resolve(onSend(ready.text, ready.targetAgentId ?? null)).finally(() => {
+    void Promise.resolve(
+      onSend(ready.text, ready.targetAgentId ?? null, ready.attachments),
+    ).finally(() => {
       drainingQueueRef.current = false;
     });
   }, [
@@ -4842,6 +5188,7 @@ export function BotChatView({
                   key={block.key}
                   actions={timelineActions}
                   text={block.text}
+                  images={block.images}
                   theme={theme}
                   typography={typography}
                   t={t}
@@ -4850,6 +5197,7 @@ export function BotChatView({
                   originLabel={isSystemWake ? undefined : originLabel || undefined}
                   originIsProject={originIsProject}
                   originAgentId={isSystemWake ? undefined : originAgentId}
+                  onOpenImagePath={onOpenFile ? handleOpenImagePath : undefined}
                 />
               );
             }
@@ -4949,6 +5297,7 @@ export function BotChatView({
               return (
                 <UserMessageBlock
                   text={pendingUserText}
+                  pendingImages={pendingUserImages ?? undefined}
                   theme={theme}
                   typography={typography}
                   t={t}

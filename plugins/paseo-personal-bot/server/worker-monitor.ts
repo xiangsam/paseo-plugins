@@ -415,6 +415,25 @@ export class RemoteWorkerMonitor {
   }
 
   /**
+   * Reloads managed-sessions.json and tracked-workers.json from disk after a host migration
+   * import so the live daemon immediately honors migrated ownership without requiring a restart.
+   */
+  async reloadFromDisk(): Promise<void> {
+    await this.flush();
+    this.tracked.clear();
+    this.handedOffSessions.clear();
+    this.releasedSessions.clear();
+    this.managedMeta.clear();
+    this.mutatedManagedKeys.clear();
+    this.managedLoadSettled = false;
+    this.loadPromise = null;
+    await this.ensureLoaded();
+    if (!this.disposed && this.tracked.size > 0) {
+      this.ensureTimer();
+    }
+  }
+
+  /**
    * Releases a session back to direct user control: unmarks explicit handoff,
    * records manual release (preventing stale label re-adoption), clears any in-flight
    * local Bot turn, and downgrades any in-flight remote tracked round to "external".

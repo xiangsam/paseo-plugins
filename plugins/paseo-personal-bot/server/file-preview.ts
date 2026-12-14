@@ -7,7 +7,21 @@ import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 
 export const MAX_PREVIEW_BYTES = 200 * 1024;
+export const MAX_IMAGE_PREVIEW_BYTES = 5 * 1024 * 1024;
 const SIZE_SENTINEL = "__PB_FILE_SIZE_END__";
+
+const IMAGE_EXT_TO_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+};
+
+function detectImageMime(filePath: string): string | null {
+  const ext = path.extname(filePath).toLowerCase();
+  return IMAGE_EXT_TO_MIME[ext] ?? null;
+}
 
 export interface SshConfigEntry {
   alias: string;
@@ -28,6 +42,7 @@ export interface FilePreviewResult {
   hostLabel?: string;
   sshTarget?: string;
   content?: string;
+  imageDataUrl?: string;
   truncated?: boolean;
   totalBytes?: number;
   isBinary?: boolean;
@@ -219,6 +234,21 @@ async function readLocalPreview(
         source: "local",
         hostLabel: localHostLabel,
         error: "Target path is a directory, not a file.",
+      };
+    }
+    const imageMime = detectImageMime(expanded);
+    if (imageMime && st.size > 0 && st.size <= MAX_IMAGE_PREVIEW_BYTES) {
+      const imgBuf = await fs.readFile(expanded);
+      return {
+        ok: true,
+        path: expanded,
+        fileName: path.basename(expanded) || expanded,
+        source: "local",
+        hostLabel: localHostLabel,
+        totalBytes: st.size,
+        truncated: false,
+        isBinary: false,
+        imageDataUrl: `data:${imageMime};base64,${imgBuf.toString("base64")}`,
       };
     }
     const readLen = Math.min(st.size, MAX_PREVIEW_BYTES);

@@ -338,8 +338,16 @@ export function extractToolDetailText(detail: unknown, error: unknown): string {
   return sections.join("\n\n").trim();
 }
 
+export interface UserMessageImageRef {
+  id: string;
+  fileName: string;
+  mimeType: string;
+  size: number;
+  path: string;
+}
+
 export type ChatFeedBlock =
-  | { kind: "user"; key: string; text: string; timestampMs?: number }
+  | { kind: "user"; key: string; text: string; images?: UserMessageImageRef[]; timestampMs?: number }
   | { kind: "assistant"; key: string; text: string; timestampMs?: number }
   | { kind: "activity_group"; key: string; items: ActivityStepItem[]; sealed: boolean; timestampMs?: number }
   | { kind: "dispatch"; key: string; data: DispatchCardData; wakeKind?: "worker" | "sync"; timestampMs?: number };
@@ -454,10 +462,26 @@ export function buildChatFeedBlocks(
         }
         continue;
       }
+      const rawImages = Array.isArray(item.images) ? item.images : [];
+      const images: UserMessageImageRef[] = [];
+      for (const img of rawImages) {
+        if (!img || typeof img !== "object") continue;
+        const r = img as Record<string, unknown>;
+        if (typeof r.path === "string" && r.path.trim()) {
+          images.push({
+            id: typeof r.id === "string" ? r.id : String(images.length),
+            fileName: typeof r.fileName === "string" ? r.fileName : "image",
+            mimeType: typeof r.mimeType === "string" ? r.mimeType : "image/png",
+            size: typeof r.size === "number" ? r.size : 0,
+            path: r.path,
+          });
+        }
+      }
       blocks.push({
         kind: "user",
         key: `u-${entry.seqStart}`,
         text,
+        ...(images.length > 0 ? { images } : {}),
         ...(entryTs !== undefined ? { timestampMs: entryTs } : {}),
       });
       continue;

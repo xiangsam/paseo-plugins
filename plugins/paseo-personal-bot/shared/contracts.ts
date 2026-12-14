@@ -435,16 +435,111 @@ export const newBotChatRpc = defineRpc({
   }),
 });
 
+export const ComposerImageInputSchema = z.object({
+  name: z.string().max(200).optional(),
+  mimeType: z.string().min(1).max(80),
+  data: z.string().min(1),
+  size: z.number().nonnegative().optional(),
+});
+export type ComposerImageInput = z.infer<typeof ComposerImageInputSchema>;
+
+export const ComposerFileInputSchema = z.object({
+  name: z.string().min(1).max(200),
+  mimeType: z.string().max(120).optional(),
+  size: z.number().nonnegative(),
+  textContent: z.string().optional(),
+  base64Data: z.string().optional(),
+});
+export type ComposerFileInput = z.infer<typeof ComposerFileInputSchema>;
+
 export const sendToBotRpc = defineRpc({
   name: "personal-bot.send-prompt",
-  input: z.object({
-    prompt: z.string().min(1),
-    agentId: z.string().optional(),
-  }),
+  input: z
+    .object({
+      prompt: z.string(),
+      agentId: z.string().optional(),
+      images: z.array(ComposerImageInputSchema).max(8).optional(),
+      files: z.array(ComposerFileInputSchema).max(8).optional(),
+    })
+    .refine(
+      (v) =>
+        v.prompt.trim().length > 0 ||
+        (v.images?.length ?? 0) > 0 ||
+        (v.files?.length ?? 0) > 0,
+      { message: "Provide a message, image, or file attachment." },
+    ),
   output: z.object({
     ok: z.boolean(),
     workspaceId: z.string().optional(),
     agentId: z.string().optional(),
+    savedFiles: z
+      .array(
+        z.object({
+          name: z.string(),
+          savedPath: z.string(),
+          size: z.number(),
+        }),
+      )
+      .optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const VesperMigrationThreadSchema = z.object({
+  title: z.string(),
+  threadKind: BotThreadKindSchema,
+  projectName: z.string().nullable().optional(),
+  recentSummary: z.string().optional(),
+});
+
+export const VesperMigrationBundleSchema = z.object({
+  schemaVersion: z.literal(1),
+  exportedAt: z.string(),
+  sourceHostId: z.string(),
+  sourceHostLabel: z.string(),
+  settings: z.record(z.string(), z.unknown()).optional(),
+  memoryMd: z.string().default(""),
+  projectsMd: z.string().default(""),
+  routinesJson: z.string().nullable().optional(),
+  managedSessionsJson: z.string().nullable().optional(),
+  trackedWorkersJson: z.string().nullable().optional(),
+  resolvedDecisionsJson: z.string().nullable().optional(),
+  heartbeatStateJson: z.string().nullable().optional(),
+  threads: z.array(VesperMigrationThreadSchema).default([]),
+});
+export type VesperMigrationBundle = z.infer<typeof VesperMigrationBundleSchema>;
+
+export const exportMigrationBundleRpc = defineRpc({
+  name: "personal-bot.export-migration-bundle",
+  input: z.object({}),
+  output: z.object({
+    ok: z.boolean(),
+    bundleJson: z.string().optional(),
+    sourceHostId: z.string().optional(),
+    sourceHostLabel: z.string().optional(),
+    threadCount: z.number().optional(),
+    memoryChars: z.number().optional(),
+    projectsChars: z.number().optional(),
+    error: z.string().optional(),
+  }),
+});
+
+export const importMigrationBundleRpc = defineRpc({
+  name: "personal-bot.import-migration-bundle",
+  input: z.object({
+    bundleJson: z.string().min(2),
+    recreateThreads: z.boolean().optional(),
+    preserveProvider: z.boolean().optional(),
+  }),
+  output: z.object({
+    ok: z.boolean(),
+    backupDir: z.string().optional(),
+    importedFiles: z.array(z.string()).optional(),
+    recreatedThreads: z.array(z.string()).optional(),
+    promotedToLocalWorkers: z.number().optional(),
+    adjustedProvider: z.string().optional(),
+    mergedSettings: PersonalBotSettingsSchema.optional(),
+    warnings: z.array(z.string()).optional(),
     error: z.string().optional(),
   }),
 });
@@ -501,6 +596,7 @@ export const readFilePreviewRpc = defineRpc({
     hostLabel: z.string().optional(),
     sshTarget: z.string().optional(),
     content: z.string().optional(),
+    imageDataUrl: z.string().optional(),
     truncated: z.boolean().optional(),
     totalBytes: z.number().int().optional(),
     isBinary: z.boolean().optional(),

@@ -13,6 +13,7 @@ import {
   DEFAULT_PERSONAL_BOT_SETTINGS,
   deleteRoutineRpc,
   ensureBotRpc,
+  exportMigrationBundleRpc,
   getHubStateRpc,
   getManagedSessionsRpc,
   getMemoryRpc,
@@ -21,6 +22,7 @@ import {
   hasPendingSubagentCallback,
   hostBridgeReplyRpc,
   hostBridgeSub,
+  importMigrationBundleRpc,
   isDelegatedSubagent,
   listRoutinesRpc,
   newBotChatRpc,
@@ -60,11 +62,20 @@ import {
   buildPersonalBotSystemPrompt,
   createPersonalBotTools,
 } from "./server/bot-tools";
+import {
+  buildFinalPromptWithAttachments,
+  persistUploadedFiles,
+  validateAndNormalizeImages,
+} from "./server/attachments";
 import { clearWorkerAttention } from "./server/attention-cleaner";
 import { CommanderWaker, shouldSendWorkerNotification } from "./server/commander-wake";
 import { readFilePreview } from "./server/file-preview";
 import { MultiHostBridge } from "./server/host-bridge";
 import { readDoc, readMemory, readProjects, undoDoc, writeDoc } from "./server/memory-store";
+import {
+  exportVesperMigrationBundle,
+  importVesperMigrationBundle,
+} from "./server/migration";
 import { ProactiveHeartbeat } from "./server/proactive-heartbeat";
 import { RoutineScheduler } from "./server/routine-scheduler";
 import { RemoteWorkerMonitor } from "./server/worker-monitor";
@@ -704,27 +715,47 @@ export default function contribute(server: PluginServerContext) {
     }
   });
 
-  server.handle(sendToBotRpc, async ({ prompt, agentId }, { paseo }) => {
+  server.handle(sendToBotRpc, async ({ prompt, agentId, images, files }, { paseo }) => {
     workerMonitor.attachPaseo(paseo);
     try {
       const settings = await readSettings();
+      const normalizedImages = validateAndNormalizeImages(images);
+      const persistedFiles = await persistUploadedFiles(files);
+      const finalPrompt = buildFinalPromptWithAttachments(
+        prompt,
+        normalizedImages.length,
+        persistedFiles,
+      );
+      const sendOptions =
+        normalizedImages.length > 0 ? { images: normalizedImages } : undefined;
+      const savedFiles =
+        persistedFiles.length > 0
+          ? persistedFiles.map((f) => ({
+              name: f.name,
+              savedPath: f.savedPath,
+              size: f.size,
+            }))
+          : undefined;
+
       if (agentId) {
         const snap = await paseo.agents.ref(agentId).refresh().catch(() => null);
         if (snap?.agent && !snap.agent.archivedAt) {
-          await paseo.agents.ref(agentId).send(prompt);
+          await paseo.agents.ref(agentId).send(finalPrompt, sendOptions);
           return {
             ok: true,
             workspaceId: snap.agent.workspaceId ?? undefined,
             agentId,
+            ...(savedFiles ? { savedFiles } : {}),
           };
         }
       }
       const bot = await ensureCommanderBot(paseo, settings);
-      await paseo.agents.ref(bot.agentId).send(prompt);
+      await paseo.agents.ref(bot.agentId).send(finalPrompt, sendOptions);
       return {
         ok: true,
         workspaceId: bot.workspaceId,
         agentId: bot.agentId,
+        ...(savedFiles ? { savedFiles } : {}),
       };
     } catch (error) {
       return {
@@ -733,6 +764,54 @@ export default function contribute(server: PluginServerContext) {
       };
     }
   });
+
+  server.handle(exportMigrationBundleRpc, async (_input, { paseo }) => {
+    try {
+      const settings = await readSettings();
+      const bundle = await exportVesperMigrationBundle({ paseo, settings });
+      return {
+        ok: true,
+        bundleJson: JSON.stringify(bundle, null, 2),
+        sourceHostId: bundle.sourceHostId,
+        sourceHostLabel: bundle.sourceHostLabel,
+        threadCount: bundle.threads.length,
+        memoryChars: bundle.memoryMd.length,
+        projectsChars: bundle.projectsMd.length,
+      };
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  });
+
+  server.handle(
+    importMigrationBundleRpc,
+    async ({ bundleJson, recreateThreads, preserveProvider }, { paseo }) => {
+      workerMonitor.attachPaseo(paseo);
+      try {
+        const currentSettings = await readSettings();
+        const result = await importVesperMigrationBundle({
+          paseo,
+          bundleJson,
+          currentSettings,
+          reloadWorkerMonitor: () => workerMonitor.reloadFromDisk(),
+          recreateThreads,
+          preserveProvider,
+        });
+        return {
+          ok: true,
+          ...result,
+        };
+      } catch (error) {
+        return {
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        };
+      }
+    },
+  );
 
   server.handle(archiveWorkspaceRpc, async ({ hostId, workspaceId }, { paseo }) => {
     try {
