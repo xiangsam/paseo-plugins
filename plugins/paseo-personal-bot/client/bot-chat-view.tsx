@@ -1408,11 +1408,19 @@ const UserMessageBlock = memo(function UserMessageBlock({
             <View
               style={
                 overflows && !expanded
-                  ? {
+                  ? ({
                       maxHeight: USER_MESSAGE_PREVIEW_MAX_HEIGHT,
                       overflow: "hidden",
                       position: "relative",
-                    }
+                      ...(Platform.OS === "web"
+                        ? {
+                            WebkitMaskImage:
+                              "linear-gradient(to bottom, #000 0%, #000 calc(100% - 48px), transparent 100%)",
+                            maskImage:
+                              "linear-gradient(to bottom, #000 0%, #000 calc(100% - 48px), transparent 100%)",
+                          }
+                        : {}),
+                    } as never)
                   : undefined
               }
             >
@@ -1437,29 +1445,18 @@ const UserMessageBlock = memo(function UserMessageBlock({
                   {displayBody}
                 </Text>
               </View>
-              {overflows && !expanded ? (
+              {overflows && !expanded && Platform.OS !== "web" ? (
                 <View
                   pointerEvents="none"
-                  style={
-                    Platform.OS === "web"
-                      ? ({
-                          position: "absolute",
-                          left: 0,
-                          right: 0,
-                          bottom: 0,
-                          height: 52,
-                          backgroundImage: `linear-gradient(to bottom, rgba(0, 0, 0, 0) 0%, var(--op-surface3, ${theme.colors.surface2}) 92%)`,
-                        } as never)
-                      : {
-                          position: "absolute",
-                          left: 0,
-                          right: 0,
-                          bottom: 0,
-                          height: 28,
-                          backgroundColor: theme.colors.surface2,
-                          opacity: 0.72,
-                        }
-                  }
+                  style={{
+                    position: "absolute",
+                    left: 0,
+                    right: 0,
+                    bottom: 0,
+                    height: 28,
+                    backgroundColor: theme.colors.surface2,
+                    opacity: 0.72,
+                  }}
                 />
               ) : null}
             </View>
