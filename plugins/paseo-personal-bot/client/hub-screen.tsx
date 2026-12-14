@@ -243,7 +243,7 @@ export function PersonalBotHubScreen({
   navigation,
 }: PluginScreenProps) {
   const { t } = useTranslation(messages);
-  const typography = usePaseoTypography(layout.compact);
+  const typography = usePaseoTypography(layout.compact, theme.fontSize);
   const { width: windowWidth } = useWindowDimensions();
   const toast = useToast();
   const appHosts = useHosts();

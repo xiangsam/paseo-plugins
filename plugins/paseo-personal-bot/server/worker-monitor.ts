@@ -1170,12 +1170,16 @@ export class RemoteWorkerMonitor {
         }
 
         const rawStatus = String(record.status ?? "idle");
+        const workspaceIndicator =
+          typeof record.workspaceIndicator === "string" ? record.workspaceIndicator : "";
+        const isWaitingStatus = rawStatus === "waiting" || workspaceIndicator === "waiting";
         const requiresAttention = Boolean(record.requiresAttention);
         const attentionReason = String(record.attentionReason ?? "");
         const pendingPermissions = Number(record.pendingPermissions ?? 0);
         const activeSubagentCount = Number(record.activeSubagentCount ?? 0);
         const backgroundWorkCount = Number(record.backgroundWorkCount ?? 0);
-        const hasPendingDelegatedWork = activeSubagentCount > 0 || backgroundWorkCount > 0;
+        const hasPendingDelegatedWork =
+          activeSubagentCount > 0 || backgroundWorkCount > 0 || isWaitingStatus;
         const latestSubagentUpdatedAt =
           typeof record.latestSubagentUpdatedAt === "string" &&
           record.latestSubagentUpdatedAt.trim()
@@ -1277,6 +1281,7 @@ export class RemoteWorkerMonitor {
         } else if (
           rawStatus === "running" ||
           rawStatus === "initializing" ||
+          rawStatus === "waiting" ||
           (rawStatus !== "error" &&
             (hasPendingDelegatedWork || pendingSubagentCallback || waitingPostSubagentSettle))
         ) {

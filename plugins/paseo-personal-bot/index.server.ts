@@ -158,10 +158,31 @@ export default function contribute(server: PluginServerContext) {
           projectName: threadMeta.projectName,
         },
       );
+      const caps = request.capabilities;
+      const supportsTools = caps ? caps.tools !== false : true;
+      const supportsAppendPrompt = caps ? caps.appendSystemPrompt !== false : true;
+      const disabledSet = new Set(caps?.disabledTools ?? []);
+      const enabledCommanderTools = supportsTools
+        ? commanderTools.filter((tool) => !disabledSet.has(tool.name))
+        : [];
+
+      if (caps && (!supportsTools || !supportsAppendPrompt || enabledCommanderTools.length < commanderTools.length)) {
+        const blockedNames = commanderTools
+          .filter((tool) => disabledSet.has(tool.name))
+          .map((tool) => tool.name);
+        console.warn(
+          `[paseo-personal-bot] Commander session ${request.agentId} (${request.provider}) opened with limited capabilities: ` +
+            `tools=${supportsTools}, appendSystemPrompt=${supportsAppendPrompt}` +
+            (blockedNames.length > 0 ? `, disabledTools=[${blockedNames.join(", ")}]` : ""),
+        );
+      }
+
       return {
         ...request,
-        appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt],
-        tools: [...request.tools, ...commanderTools],
+        ...(supportsAppendPrompt
+          ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt] }
+          : {}),
+        tools: [...request.tools, ...enabledCommanderTools],
       };
     }),
   );

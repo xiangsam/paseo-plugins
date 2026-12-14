@@ -302,6 +302,8 @@ function formatToolDisplay(
       return { label: t("toolMemoryRead"), icon: "BookOpen" };
     case "personal_bot_memory_update":
       return { label: t("toolMemoryUpdate"), icon: "Bookmark" };
+    case "personal_bot_notify_user":
+      return { label: t("toolNotifyUser"), icon: "Bell" };
     case "codemode":
       return { label: "Codemode", icon: "Wrench" };
     default:
@@ -3112,7 +3114,7 @@ export function BotChatView({
   onWorkerPermissionResponded,
 }: BotChatViewProps) {
   const { t } = useTranslation(messages);
-  const typography = usePaseoTypography(compact);
+  const typography = usePaseoTypography(compact, theme.fontSize);
   const containerRef = useRef<View | null>(null);
   const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
   const isNearBottomRef = useRef(true);

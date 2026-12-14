@@ -799,7 +799,7 @@ export const MarkdownView = memo(function MarkdownView({
   const toast = useToast();
   const toastRef = useRef(toast);
   toastRef.current = toast;
-  const defaultTypo = usePaseoTypography(false);
+  const defaultTypo = usePaseoTypography(false, theme.fontSize);
   const typo = explicitTypography ?? defaultTypo ?? resolvePaseoTypography(false);
   const blocks = useMemo(() => parseMarkdownBlocks(text), [text]);
 

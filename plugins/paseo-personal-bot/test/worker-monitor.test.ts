@@ -2445,4 +2445,100 @@ describe("RemoteWorkerMonitor & CommanderWaker", () => {
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
+
+  it("treats Paseo 0.21 waiting status as active and defers completion until truly idle", async () => {
+    const { dir, file } = await makeTempStoragePath("waiting-status");
+    const remoteHostId = "srv_remote_waiting";
+    const sentPrompts: Array<{ agentId: string; prompt: string }> = [];
+    const paseo = makeMockPaseo({ sentPrompts });
+    const bridge = new MultiHostBridge();
+    bridge.updateAppHosts([
+      { serverId: remoteHostId, label: "VM-8-247-tencentos", status: "online" },
+    ]);
+
+    const cards: DispatchCardData[] = [];
+    const notices: Array<{ title: string; body: string }> = [];
+    let nowMs = 1_760_020_000_000;
+
+    const remoteState: Record<string, unknown> = {
+      agentId: "wait-worker",
+      workspaceId: "wks_wait",
+      cwd: "/workspace/hot_graphv3",
+      provider: "claude",
+      model: "opus-4-6",
+      title: "Waiting Worker",
+      labels: {},
+      archivedAt: null,
+      status: "waiting",
+      requiresAttention: false,
+      attentionReason: null,
+      pendingPermissions: 0,
+      backgroundWorkCount: 0,
+      updatedAt: "2026-12-14T03:00:05Z",
+      recentMessages: [
+        { type: "assistant_message", text: "Launched background evaluation job..." },
+      ],
+    };
+
+    const bridgeAc = attachBridgeHandler(bridge, () => ({ ...remoteState }));
+    const waker = new CommanderWaker({ coalesceMs: 0 });
+    const monitor = new RemoteWorkerMonitor(
+      async () => ({
+        ...DEFAULT_PERSONAL_BOT_SETTINGS,
+        autoReportWorkers: true,
+        notifyOnWorkerEvent: true,
+        autoWakeCommander: true,
+      }),
+      bridge,
+      makeMockNotifications(notices),
+      waker,
+      {
+        storagePath: file,
+        pollIntervalMs: 60_000,
+        now: () => nowMs,
+        appendCard: async (_paseo, _botId, card) => {
+          cards.push(card);
+        },
+      },
+    );
+
+    try {
+      monitor.attachPaseo(paseo);
+      monitor.track({
+        hostId: remoteHostId,
+        hostLabel: "VM-8-247-tencentos",
+        workspaceId: "wks_wait",
+        workspaceName: "hot_graphv3",
+        agentId: "wait-worker",
+        botAgentId: "bot-main",
+        taskTitle: "Waiting Worker",
+        provider: "claude/opus-4-6",
+      });
+
+      await monitor.pollNow();
+      assert.equal(cards.length, 0, "waiting status must NOT prematurely report completed");
+      assert.equal(sentPrompts.length, 0);
+      assert.equal(monitor.listTracked()[0]?.lastStatus, "running");
+
+      nowMs += 30_000;
+      remoteState.status = "idle";
+      remoteState.requiresAttention = true;
+      remoteState.attentionReason = "finished";
+      remoteState.updatedAt = "2026-12-14T03:00:35Z";
+      remoteState.recentMessages = [
+        { type: "assistant_message", text: "Background evaluation finished: 98.4% accuracy." },
+      ];
+      await monitor.pollNow();
+      assert.equal(cards.length, 1);
+      assert.equal(cards[0]?.status, "completed");
+      assert.equal(sentPrompts.length, 1);
+      assert.match(sentPrompts[0]!.prompt, /98\.4% accuracy/);
+    } finally {
+      bridgeAc.abort();
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
 });

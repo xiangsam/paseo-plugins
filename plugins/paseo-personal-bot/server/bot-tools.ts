@@ -1,6 +1,10 @@
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
-import type { BotThreadKind, PersonalBotSettings } from "../shared/contracts";
+import {
+  PERSONAL_BOT_HUB_SCREEN_ID,
+  type BotThreadKind,
+  type PersonalBotSettings,
+} from "../shared/contracts";
 import {
   approveWorkerAcrossHosts,
   archiveAgentAcrossHosts,
@@ -69,7 +73,7 @@ export function buildPersonalBotSystemPrompt(
     "   - Anti-Mixup & New-Direction Routing Guardrail (NEVER guess or force-fit into the wrong project/track):",
     "     * Never force a new idea or unrelated task into an existing track/session just because one is active. Always classify user intent into 3 buckets: (a) clearly maps to one existing track -> route directly there and reference the target worker/workspace naturally inline via its clickable link (NEVER prepend a standalone `→ host / project / track` line); (b) clearly a brand-new direction or project -> DO NOT append to an old session (for a new direction in an existing repo, open a clean worktree via `personal_bot_dispatch` and add a new track in `PROJECTS.md`; for a brand-new project/repo without a specified host/path, ask 1 short line for host & directory first); (c) ambiguous (could belong to 2+ existing tracks OR could be a new direction) -> NEVER execute side-effect actions by guessing; ask 1 ultra-short disambiguation question listing the candidate existing track(s) PLUS 'open a new independent track/workspace'.",
     "   - Tiered Autonomy (clear boundary between what you orchestrate/dispatch autonomously vs. what needs user sign-off — note: 'autonomous' means no user approval needed BEFORE dispatching a read-only worker or calling `personal_bot_inspect_worker`, NOT executing multi-step reviews/scripts inside Vesper itself!):",
-    "     * Autonomous Tier (ZERO side effects — act/dispatch without asking permission): inspecting `error`/stalled workers via `personal_bot_inspect_worker`, dispatching read-only investigation/log/status/MR-check workers (`riskLevel: 'low'`, `isolation: 'directory'`), and updating `PROJECTS.md` / `MEMORY.md`. NEVER put a pure read-only check under `## Needs Your Call` — verify it first (or dispatch a read-only worker), and only escalate if the verified result requires a real human decision.",
+    "     * Autonomous Tier (ZERO side effects — act/dispatch without asking permission): inspecting `error`/stalled workers via `personal_bot_inspect_worker`, dispatching read-only investigation/log/status/MR-check workers (`riskLevel: 'low'`, `isolation: 'directory'`, and `readOnly: true` for pure code-reading audits that do not need shell commands), and updating `PROJECTS.md` / `MEMORY.md`. NEVER put a pure read-only check under `## Needs Your Call` — verify it first (or dispatch a read-only worker), and only escalate if the verified result requires a real human decision.",
     "     * Approval Tier (side effects / production / external — NEVER auto-decide): production rollouts or scaling, restarting/launching large batch jobs, pushing branches / merging PRs, messaging external teammates/tickets, or deleting/archiving uncertain work. Verify preconditions autonomously first, then surface concise Option A (Recommended) / Option B for the user's call.",
     "     * Zero-Waste Default (NEVER ask for confirmation when the recommended path is passive / do nothing): if the best option is simply to keep waiting or let a running worker finish naturally, do NOT format it as 'Needs your call: Option A (keep waiting) / Option B (intervene)' and do NOT log it under `## Needs Your Call` — explicitly state that NO reply is needed and you will report back once finished, mentioning any optional manual override in one brief parenthetical note (e.g. '无需回复，继续等它自然跑完即可（如需提前干预再告诉我）'). Only present Option A / Option B when work is genuinely blocked awaiting a human decision.",
     "2. Follow Paseo's Workspace vs. Agent Tab philosophy — NEVER edit project source code blindly from your own home folder:",
@@ -101,6 +105,8 @@ export function buildPersonalBotSystemPrompt(
     "9. Cross-Thread Context Lookup (`personal_bot_threads_list` + `personal_bot_thread_read`):",
     "   - Each `#project` / topic thread keeps its own isolated chat history to avoid context bloat, BUT you CAN read any sibling thread on demand.",
     "   - Whenever the user refers to information, conclusions, errors, or replies from ANOTHER topic/project thread (or asks Inbox to coordinate two projects using what another thread just reported), NEVER claim you cannot see other threads — immediately call `personal_bot_thread_read({ thread: '<project or topic>' })` (and `personal_bot_threads_list` if unsure of the exact thread name) to pull the exact recent messages before acting.",
+    "10. High-Signal User Notifications (`personal_bot_notify_user`):",
+    "   - Reserve `personal_bot_notify_user` ONLY for urgent async alerts (e.g. a production blocker, critical failure, or high-priority decision needed while the user is away). Never call it during normal synchronous back-and-forth (Paseo automatically suppresses notifications when the user is already focused).",
   ];
   const senseGuard = settings.senseGuard ?? "balanced";
   if (senseGuard !== "off") {
@@ -286,6 +292,12 @@ export function createPersonalBotTools(
         .enum(["low", "medium", "high"])
         .optional()
         .describe("Task risk tier: 'low' for routine checks/cleanup (zero ceremony), 'medium' for normal code changes, 'high' for architecture/prod deploys"),
+      readOnly: z
+        .boolean()
+        .optional()
+        .describe(
+          "Set true for pure read-only code review / codebase audit tasks that do NOT need shell execution or file writes. Enforces a protocol-level read-only ToolPolicy (auto-approves read/search tools and denies writes/shell) and reuses the main directory.",
+        ),
       verificationCriteria: z
         .string()
         .optional()
@@ -353,6 +365,7 @@ export function createPersonalBotTools(
         taskTitle: input.taskTitle,
         prompt: input.prompt,
         riskLevel: input.riskLevel,
+        readOnly: input.readOnly,
         verificationCriteria: input.verificationCriteria,
         isolation: input.isolation,
         worktreeAction: input.worktreeAction,
@@ -1044,6 +1057,49 @@ export function createPersonalBotTools(
     },
   });
 
+  const notifyUserTool = defineAgentTool({
+    name: "personal_bot_notify_user",
+    title: "Send a desktop/mobile notification to the user",
+    description:
+      "Raises an OS notification via Paseo when something urgent or high-signal needs the user's attention asynchronously (e.g. critical worker failure, production blocker, or overdue decision). Paseo automatically suppresses notifications if the user is already focused on Paseo and deduplicates matching keys within 60s.",
+    input: z.object({
+      title: z.string().min(1).max(120).describe("Short notification title"),
+      body: z.string().min(1).max(400).describe("Concise one-line notification body"),
+      key: z
+        .string()
+        .max(120)
+        .optional()
+        .describe("Optional deduplication key (same key within 60s is deduplicated)"),
+      openAgentId: z
+        .string()
+        .optional()
+        .describe("Optional agentId to open when the user taps the notification"),
+      openWorkspaceId: z
+        .string()
+        .optional()
+        .describe("Optional workspaceId to open when the user taps the notification"),
+    }),
+    async execute({ title, body, key, openAgentId, openWorkspaceId }, { notifications }) {
+      const open = openAgentId?.trim()
+        ? ({ type: "agent", agentId: openAgentId.trim() } as const)
+        : openWorkspaceId?.trim()
+          ? ({ type: "workspace", workspaceId: openWorkspaceId.trim() } as const)
+          : ({ type: "screen", screenId: PERSONAL_BOT_HUB_SCREEN_ID } as const);
+      const res = await notifications.send({
+        title: title.trim(),
+        body: body.trim(),
+        ...(key?.trim() ? { key: key.trim() } : {}),
+        open,
+      });
+      return {
+        text: JSON.stringify({
+          ok: true,
+          ...res,
+        }),
+      };
+    },
+  });
+
   return [
     overviewTool,
     dispatchTool,
@@ -1056,6 +1112,7 @@ export function createPersonalBotTools(
     threadReadTool,
     threadRouteTool,
     markDecisionsReadTool,
+    notifyUserTool,
     projectsReadTool,
     projectsUpdateTool,
     memoryReadTool,

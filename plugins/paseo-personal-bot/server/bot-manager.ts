@@ -34,7 +34,9 @@ import {
 } from "../shared/contracts";
 import { isStructuredQuestionPermission } from "../shared/question-form";
 import {
+  buildReadOnlyToolPolicy,
   extractProviderId,
+  pickReadOnlyModeId,
   pickWorkerModeId,
   shouldCreateWorktreeForDispatch,
 } from "../shared/worker-mode";
@@ -1194,13 +1196,17 @@ async function resolveModeForProvider(
   providerSpec: string,
   policy: WorkerPermissionPolicy,
   explicitModeId?: string,
+  readOnly = false,
 ): Promise<string | undefined> {
   if (explicitModeId?.trim()) return explicitModeId.trim();
-  if (policy === "default") return undefined;
+  if (!readOnly && policy === "default") return undefined;
   try {
     const snap = await api.providers.snapshot();
     const providerId = extractProviderId(providerSpec);
     const entry = (snap.entries ?? []).find((e) => e.provider === providerId);
+    if (readOnly) {
+      return pickReadOnlyModeId(entry?.modes, explicitModeId);
+    }
     return pickWorkerModeId(entry?.modes, policy, explicitModeId);
   } catch {
     return undefined;
@@ -1246,6 +1252,7 @@ async function dispatchDirectOnApi(input: {
   taskTitle: string;
   prompt: string;
   riskLevel: TaskRiskLevel;
+  readOnly?: boolean;
   verificationCriteria?: string;
   isolation?: WorkspaceIsolationMode;
   worktreeAction?: WorktreeAction;
@@ -1266,6 +1273,7 @@ async function dispatchDirectOnApi(input: {
   provider: string;
   thinkingOptionId?: string;
   modeId?: string;
+  readOnly?: boolean;
 }> {
   const {
     api,
@@ -1276,6 +1284,7 @@ async function dispatchDirectOnApi(input: {
     taskTitle,
     prompt,
     riskLevel,
+    readOnly = false,
     verificationCriteria,
     isolation = "auto",
     worktreeAction = "branch-off",
@@ -1336,6 +1345,7 @@ async function dispatchDirectOnApi(input: {
     const shouldCreateWorktree = shouldCreateWorktreeForDispatch({
       isolation,
       riskLevel,
+      readOnly,
       branchName,
       baseBranch,
     });
@@ -1393,7 +1403,11 @@ async function dispatchDirectOnApi(input: {
     provider,
     settings.workerPermissionMode ?? "auto",
     modeIdOverride,
+    readOnly,
   );
+  const toolPolicy = readOnly
+    ? buildReadOnlyToolPolicy(settings.botName || "Vesper")
+    : undefined;
 
   const thinkingOptionId = thinkingOptionIdOverride?.trim() || undefined;
   const worker = await workspace.agents.create({
@@ -1401,6 +1415,7 @@ async function dispatchDirectOnApi(input: {
       provider,
       ...(thinkingOptionId ? { thinkingOptionId } : {}),
       ...(modeId ? { modeId } : {}),
+      ...(toolPolicy ? { toolPolicy } : {}),
     },
     title: taskTitle,
     labels: {
@@ -1428,6 +1443,7 @@ async function dispatchDirectOnApi(input: {
     provider,
     ...(thinkingOptionId ? { thinkingOptionId } : {}),
     modeId,
+    ...(readOnly ? { readOnly: true } : {}),
   };
 }
 
@@ -1442,6 +1458,7 @@ export async function dispatchWorkerAcrossHosts(input: {
   taskTitle: string;
   prompt: string;
   riskLevel?: TaskRiskLevel;
+  readOnly?: boolean;
   verificationCriteria?: string;
   isolation?: WorkspaceIsolationMode;
   worktreeAction?: WorktreeAction;
@@ -1478,6 +1495,7 @@ export async function dispatchWorkerAcrossHosts(input: {
   thinkingOptionId?: string;
   profileId?: string;
   profileName?: string;
+  readOnly?: boolean;
 }> {
   const {
     paseo,
@@ -1489,6 +1507,7 @@ export async function dispatchWorkerAcrossHosts(input: {
     projectPathOrId,
     taskTitle,
     prompt,
+    readOnly = false,
     verificationCriteria,
     isolation,
     worktreeAction,
@@ -1575,6 +1594,7 @@ export async function dispatchWorkerAcrossHosts(input: {
       taskTitle,
       prompt,
       riskLevel,
+      readOnly,
       verificationCriteria,
       isolation,
       worktreeAction,
@@ -1598,6 +1618,7 @@ export async function dispatchWorkerAcrossHosts(input: {
       taskTitle,
       prompt,
       riskLevel,
+      readOnly,
       verificationCriteria,
       isolation,
       worktreeAction,
@@ -1618,6 +1639,7 @@ export async function dispatchWorkerAcrossHosts(input: {
         taskTitle,
         prompt: framedPrompt,
         riskLevel,
+        ...(readOnly ? { readOnly: true, botName: settings.botName || "Vesper" } : {}),
         ...(isolation ? { isolation } : {}),
         ...(worktreeAction ? { worktreeAction } : {}),
         ...(baseBranch?.trim() ? { baseBranch: baseBranch.trim() } : {}),

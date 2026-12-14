@@ -1,3 +1,4 @@
+import type { PluginFontSizes } from "@getpaseo/plugin";
 import { useMemo, useSyncExternalStore } from "react";
 import { Platform } from "react-native";
 import {
@@ -33,21 +34,40 @@ const DEFAULT_MONO_FONT =
 
 /**
  * Matches Paseo's native typography scale:
- * - Desktop defaults: base=14, content=15 (lineHeight=21), code=12 (lineHeight=18), maxWidth=820
- * - Native mobile defaults: base=15, content=16 (lineHeight=22), code=12
- * - Web/Desktop dynamically honors Settings -> Appearance overrides (@paseo:app-settings).
+ * - Paseo 0.21+ supplies `theme.fontSize` directly from Settings -> Appearance (Desktop & Mobile).
+ * - Falls back to Desktop defaults (base=14, content=15, code=12) / Mobile defaults (base=15, content=16, code=12)
+ *   plus Web appearance overrides (@paseo:app-settings) for font families, content width, and send shortcut.
  */
 export function resolvePaseoTypography(
   compact = false,
   overrides: WebAppearanceOverrides = {},
+  themeFontSize?: PluginFontSizes,
 ): PaseoTypography {
   const isNative = Platform.OS === "ios" || Platform.OS === "android";
-  const base = overrides.uiBaseFontSize ?? (isNative ? 15 : 14);
-  const contentRaw = overrides.contentFontSize ?? (isNative ? 16 : 15);
+  const base =
+    (typeof themeFontSize?.base === "number" && themeFontSize.base > 0
+      ? themeFontSize.base
+      : undefined) ??
+    overrides.uiBaseFontSize ??
+    (isNative ? 15 : 14);
+  const contentRaw =
+    (typeof themeFontSize?.content === "number" && themeFontSize.content > 0
+      ? themeFontSize.content
+      : undefined) ??
+    overrides.contentFontSize ??
+    (isNative ? 16 : 15);
   const content = compact && !isNative ? base : contentRaw;
-  const code = overrides.codeFontSize ?? 12;
-  const sm = Math.max(11, base - 2);
-  const xs = Math.max(10, base - 3);
+  const code =
+    (typeof themeFontSize?.code === "number" && themeFontSize.code > 0
+      ? themeFontSize.code
+      : undefined) ??
+    overrides.codeFontSize ??
+    12;
+  const sm =
+    (typeof themeFontSize?.sm === "number" && themeFontSize.sm > 0
+      ? themeFontSize.sm
+      : undefined) ?? Math.max(11, base - 2);
+  const xs = Math.max(10, Math.round((sm - 1) * 2) / 2);
 
   const headingScale = (level: number) => {
     switch (level) {
@@ -104,7 +124,7 @@ function sameOverrides(a: WebAppearanceOverrides, b: WebAppearanceOverrides): bo
 let sharedOverrides: WebAppearanceOverrides | null = null;
 let sharedUnsubscribe: (() => void) | null = null;
 const sharedListeners = new Set<() => void>();
-const resolvedTypographyCache = new Map<boolean, PaseoTypography>();
+const resolvedTypographyCache = new Map<string, PaseoTypography>();
 
 function getSharedOverrides(): WebAppearanceOverrides {
   if (sharedOverrides === null) sharedOverrides = readWebAppearanceOverrides();
@@ -135,20 +155,33 @@ function subscribeSharedOverrides(listener: () => void): () => void {
   };
 }
 
-export function usePaseoTypography(compact = false): PaseoTypography {
+export function usePaseoTypography(
+  compact = false,
+  themeFontSize?: PluginFontSizes,
+): PaseoTypography {
   const overrides = useSyncExternalStore(
     subscribeSharedOverrides,
     getSharedOverrides,
     getSharedOverrides,
   );
+  const fontBase = themeFontSize?.base;
+  const fontSm = themeFontSize?.sm;
+  const fontContent = themeFontSize?.content;
+  const fontCode = themeFontSize?.code;
 
   return useMemo(() => {
-    if (overrides !== sharedOverrides) return resolvePaseoTypography(compact, overrides);
-    let resolved = resolvedTypographyCache.get(compact);
+    const cacheKey = `${compact ? 1 : 0}:${fontBase ?? ""}:${fontSm ?? ""}:${fontContent ?? ""}:${fontCode ?? ""}`;
+    if (overrides !== sharedOverrides) {
+      return resolvePaseoTypography(compact, overrides, themeFontSize);
+    }
+    let resolved = resolvedTypographyCache.get(cacheKey);
     if (!resolved) {
-      resolved = resolvePaseoTypography(compact, overrides);
-      resolvedTypographyCache.set(compact, resolved);
+      resolved = resolvePaseoTypography(compact, overrides, themeFontSize);
+      if (resolvedTypographyCache.size > 32) {
+        resolvedTypographyCache.clear();
+      }
+      resolvedTypographyCache.set(cacheKey, resolved);
     }
     return resolved;
-  }, [compact, overrides]);
+  }, [compact, fontBase, fontCode, fontContent, fontSm, overrides, themeFontSize]);
 }

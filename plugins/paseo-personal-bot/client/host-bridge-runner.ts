@@ -24,7 +24,9 @@ import {
 } from "../shared/contracts";
 import { isStructuredQuestionPermission } from "../shared/question-form";
 import {
+  buildReadOnlyToolPolicy,
   extractProviderId,
+  pickReadOnlyModeId,
   pickWorkerModeId,
   shouldCreateWorktreeForDispatch,
 } from "../shared/worker-mode";
@@ -284,6 +286,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
     const branchName = typeof p.branchName === "string" ? p.branchName.trim() : "";
     const riskLevelEarly: TaskRiskLevel =
       p.riskLevel === "low" || p.riskLevel === "high" ? p.riskLevel : "medium";
+    const readOnly = Boolean(p.readOnly);
 
     let workspace: Awaited<ReturnType<typeof api.workspaces.open>>;
     let workspaceName: string;
@@ -326,6 +329,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       const shouldCreateWorktree = shouldCreateWorktreeForDispatch({
         isolation,
         riskLevel: riskLevelEarly,
+        readOnly,
         branchName,
         baseBranch,
       });
@@ -380,12 +384,14 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
     const modeIdOverride = typeof p.modeIdOverride === "string" ? p.modeIdOverride.trim() : "";
 
     let modeId: string | undefined = modeIdOverride || undefined;
-    if (!modeId && permissionPolicy !== "default") {
+    if (!modeId && (readOnly || permissionPolicy !== "default")) {
       try {
         const snap = await api.providers.snapshot();
         const providerId = extractProviderId(provider);
         const entry = (snap.entries ?? []).find((e) => e.provider === providerId);
-        modeId = pickWorkerModeId(entry?.modes, permissionPolicy);
+        modeId = readOnly
+          ? pickReadOnlyModeId(entry?.modes)
+          : pickWorkerModeId(entry?.modes, permissionPolicy);
       } catch {
         // Proceed with provider default
       }
@@ -397,12 +403,16 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       typeof p.thinkingOptionId === "string" && p.thinkingOptionId.trim()
         ? p.thinkingOptionId.trim()
         : undefined;
+    const toolPolicy = readOnly
+      ? buildReadOnlyToolPolicy(typeof p.botName === "string" && p.botName.trim() ? p.botName.trim() : "Vesper")
+      : undefined;
 
     const worker = await workspace.agents.create({
       config: {
         provider,
         ...(thinkingOptionId ? { thinkingOptionId } : {}),
         ...(modeId ? { modeId } : {}),
+        ...(toolPolicy ? { toolPolicy } : {}),
       },
       title: taskTitle,
       labels: {
@@ -424,6 +434,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
       provider,
       ...(thinkingOptionId ? { thinkingOptionId } : {}),
       modeId,
+      ...(readOnly ? { readOnly: true } : {}),
     };
   }
 

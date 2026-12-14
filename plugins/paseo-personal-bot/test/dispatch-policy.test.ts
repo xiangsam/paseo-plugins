@@ -2,9 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import { DEFAULT_PERSONAL_BOT_SETTINGS } from "../shared/contracts";
-import { shouldCreateWorktreeForDispatch } from "../shared/worker-mode";
+import {
+  buildReadOnlyToolPolicy,
+  pickReadOnlyModeId,
+  shouldCreateWorktreeForDispatch,
+} from "../shared/worker-mode";
 import { dispatchWorkerAcrossHosts, frameWorkerPrompt } from "../server/bot-manager";
-import { buildPersonalBotSystemPrompt } from "../server/bot-tools";
+import { buildPersonalBotSystemPrompt, createPersonalBotTools } from "../server/bot-tools";
 import { MultiHostBridge } from "../server/host-bridge";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -18,7 +22,11 @@ function createMockDispatchPaseo(options?: {
     workspaceOpens: [] as string[],
     workspaceRefs: [] as string[],
     sentPrompts: [] as string[],
-    createdAgents: [] as Array<{ workspaceId: string; title?: string }>,
+    createdAgents: [] as Array<{
+      workspaceId: string;
+      title?: string;
+      config?: Record<string, unknown>;
+    }>,
   };
 
   const makeWorkspaceHandle = (
@@ -36,9 +44,9 @@ function createMockDispatchPaseo(options?: {
       ...(branch ? { branch } : {}),
     }),
     agents: {
-      create: async (opts: { title?: string }) => {
+      create: async (opts: { title?: string; config?: Record<string, unknown> }) => {
         const agentId = `agent-${calls.createdAgents.length + 1}`;
-        calls.createdAgents.push({ workspaceId: id, title: opts.title });
+        calls.createdAgents.push({ workspaceId: id, title: opts.title, config: opts.config });
         return {
           id: agentId,
           send: async (prompt: string) => {
@@ -288,5 +296,97 @@ describe("Workspace vs. Agent Tab dispatch policy & prompt tone", () => {
     );
     assert.doesNotMatch(customThreadPrompt, /Handle requests directly/);
     assert.match(customThreadPrompt, /delegating all hands-on execution/);
+    assert.match(customThreadPrompt, /personal_bot_notify_user/);
+  });
+
+  it("enforces read-only ToolPolicy, non-bypass mode, and main-directory reuse when readOnly=true", async () => {
+    assert.equal(
+      shouldCreateWorktreeForDispatch({ isolation: "auto", riskLevel: "medium", readOnly: true }),
+      false,
+    );
+    assert.equal(
+      pickReadOnlyModeId([
+        { id: "bypassPermissions" },
+        { id: "acceptEdits" },
+        { id: "plan" },
+        { id: "default" },
+      ]),
+      "plan",
+    );
+    const policy = buildReadOnlyToolPolicy("Vesper");
+    assert.equal(policy.unmatched, "deny");
+    assert.ok(policy.preapproved.some((t) => t.kind === "tool" && t.name === "Read"));
+    assert.ok(policy.preapproved.some((t) => t.kind === "tool" && t.name === "read"));
+
+    const { paseo, calls } = createMockDispatchPaseo();
+    const bridge = new MultiHostBridge();
+    try {
+      const res = await dispatchWorkerAcrossHosts({
+        paseo,
+        bridge,
+        settings: DEFAULT_PERSONAL_BOT_SETTINGS,
+        botAgentId: "bot-1",
+        projectPathOrId: "obsidian-prism",
+        taskTitle: "Read-only architecture audit",
+        prompt: "Review module boundaries without editing files.",
+        riskLevel: "medium",
+        readOnly: true,
+      });
+      assert.equal(res.readOnly, true);
+      assert.equal(res.worktreeCreated, false);
+      assert.equal(calls.worktreeCreates.length, 0);
+      assert.equal(calls.workspaceOpens.length, 1);
+      const createdCfg = calls.createdAgents[0]?.config;
+      assert.ok(createdCfg?.toolPolicy, "expected protocol-level toolPolicy on readOnly worker");
+      assert.equal((createdCfg?.toolPolicy as { unmatched?: string }).unmatched, "deny");
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it("exposes personal_bot_notify_user tool delegating to AgentToolContext.notifications", async () => {
+    const bridge = new MultiHostBridge();
+    try {
+      const tools = createPersonalBotTools(async () => DEFAULT_PERSONAL_BOT_SETTINGS, bridge);
+      const notifyTool = tools.find((t) => t.name === "personal_bot_notify_user");
+      assert.ok(notifyTool, "expected personal_bot_notify_user tool");
+
+      const sent: Array<Record<string, unknown>> = [];
+      const result = await notifyTool.execute(
+        {
+          title: "Deploy blocked",
+          body: "Canary health check failed on staging.",
+          key: "canary-fail-1",
+        },
+        {
+          agent: {
+            id: "bot-1",
+            workspaceId: "wks-bot",
+            parentAgentId: null,
+            provider: "claude",
+            cwd: "/tmp",
+            title: "Vesper",
+            background: true,
+            metadata: {},
+          },
+          paseo: {} as PaseoApi,
+          signal: new AbortController().signal,
+          notifications: {
+            send: async (input) => {
+              sent.push(input as unknown as Record<string, unknown>);
+              return { status: "suppressed", reason: "focused" };
+            },
+          },
+        },
+      );
+      assert.equal(sent.length, 1);
+      assert.equal(sent[0]?.title, "Deploy blocked");
+      const parsed = JSON.parse(result.text ?? "{}");
+      assert.equal(parsed.ok, true);
+      assert.equal(parsed.status, "suppressed");
+      assert.equal(parsed.reason, "focused");
+    } finally {
+      bridge.dispose();
+    }
   });
 });

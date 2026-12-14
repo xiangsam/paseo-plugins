@@ -56,7 +56,7 @@ export function DispatchCard({
   layout,
 }: PluginTimelineItemProps<DispatchCardData>) {
   const { t } = useTranslation(messages);
-  const typography = usePaseoTypography(layout.compact);
+  const typography = usePaseoTypography(layout.compact, theme.fontSize);
   const data = item.data;
   const effectiveStatus = useLiveWorkerStatus(
     data.hostId || host.id,

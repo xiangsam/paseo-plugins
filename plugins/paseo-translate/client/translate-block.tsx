@@ -454,6 +454,17 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
   const activeSegBg = withAlpha(theme.colors.accent, dark ? 0.22 : 0.14);
   const activeSegBorder = withAlpha(theme.colors.accent, dark ? 0.42 : 0.34);
 
+  const uiScale =
+    theme.fontSize && theme.fontSize.base > 0
+      ? Math.min(1.22, Math.max(0.86, theme.fontSize.base / 14))
+      : 1;
+  const scaleUi = (px: number) =>
+    uiScale === 1 ? px : Math.round(px * uiScale * 2) / 2;
+  const thinkingRowFontSize =
+    theme.fontSize && theme.fontSize.content > 0
+      ? Math.min(17, Math.max(11.5, Math.round((theme.fontSize.content - 1.5) * 2) / 2))
+      : 13;
+
   const glassShadowWeb =
     Platform.OS === "web"
       ? ({
@@ -495,7 +506,7 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
           <Text
             style={{
               color: theme.colors.accent,
-              fontSize: 11.5,
+              fontSize: scaleUi(11.5),
               fontWeight: "500",
             }}
           >
@@ -532,7 +543,7 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
           <Text
             style={{
               color: theme.colors.foregroundMuted,
-              fontSize: 11.5,
+              fontSize: scaleUi(11.5),
               fontWeight: "500",
             }}
           >
@@ -605,7 +616,7 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
                 <Text
                   style={{
                     color: active ? theme.colors.accent : theme.colors.foregroundMuted,
-                    fontSize: 11,
+                    fontSize: scaleUi(11),
                     fontWeight: active ? "600" : "500",
                   }}
                 >
@@ -665,7 +676,7 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
         <Text
           style={{
             color: theme.colors.foregroundMuted,
-            fontSize: 10.5,
+            fontSize: scaleUi(10.5),
             opacity: 0.72,
           }}
           numberOfLines={1}
@@ -716,7 +727,7 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
               <Text
                 style={{
                   color: theme.colors.accent,
-                  fontSize: 11,
+                  fontSize: scaleUi(11),
                   fontWeight: "600",
                 }}
               >
@@ -760,7 +771,7 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
             flex: 1,
             minWidth: 0,
             color: theme.colors.statusDanger,
-            fontSize: 11.5,
+            fontSize: scaleUi(11.5),
           }}
         >
           {errorText}
@@ -777,7 +788,7 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
           <Text
             style={{
               color: theme.colors.statusDanger,
-              fontSize: 11,
+              fontSize: scaleUi(11),
               fontWeight: "600",
             }}
           >
@@ -860,7 +871,7 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
             <Text
               style={{
                 color: theme.colors.foregroundMuted,
-                fontSize: 13,
+                fontSize: thinkingRowFontSize,
                 fontWeight: "500",
                 opacity: 0.82,
                 flexShrink: 0,
@@ -874,7 +885,7 @@ const TranslateBlockRendererMemo = memo(function TranslateBlockRendererInner({
                   flex: 1,
                   minWidth: 0,
                   color: theme.colors.foregroundMuted,
-                  fontSize: 13,
+                  fontSize: thinkingRowFontSize,
                   opacity: 0.56,
                 }}
                 numberOfLines={1}
