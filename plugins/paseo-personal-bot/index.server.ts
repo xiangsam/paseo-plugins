@@ -381,7 +381,10 @@ export default function contribute(server: PluginServerContext) {
             ? outcome.reason
             : latestReplyFull?.slice(0, 700);
 
-      if (settings.autoReportWorkers) {
+      if (
+        settings.autoReportWorkers &&
+        (outcome.kind === "completed" || outcome.kind === "failed")
+      ) {
         await appendDispatchCard(paseo, botAgentId, {
           taskTitle,
           hostId,
@@ -1008,6 +1011,7 @@ export default function contribute(server: PluginServerContext) {
       const isActiveNow =
         rawStatus === "running" ||
         rawStatus === "initializing" ||
+        rawStatus === "waiting" ||
         pendingPermissions > 0 ||
         (requiresAttention && attentionReason === "permission") ||
         Number(detail?.activeSubagentCount ?? 0) > 0 ||

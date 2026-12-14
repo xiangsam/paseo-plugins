@@ -11,7 +11,11 @@ import {
   recordMessageImages,
   validateAndNormalizeImages,
 } from "../server/attachments";
-import { buildChatFeedBlocks, resolveUserBlockImages } from "../shared/activity-summary";
+import {
+  buildChatFeedBlocks,
+  extractAttachedFilesFromUserMessage,
+  resolveUserBlockImages,
+} from "../shared/activity-summary";
 
 describe("Composer attachments & user image timeline extraction", () => {
   it("normalizes image data URLs and rejects unsupported MIME types", () => {
@@ -166,6 +170,65 @@ describe("Composer attachments & user image timeline extraction", () => {
         loaded,
       );
       assert.equal(wrongThread, undefined);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("extracts attached file chips cleanly from user messages and avoids inlining huge text files", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "vesper-big-file-"));
+    try {
+      const largeHtml = `<!doctype html><html><body>${"x".repeat(12_000)}</body></html>`;
+      const persisted = await persistUploadedFiles(
+        [
+          {
+            name: "ip-demo-v2.html",
+            mimeType: "text/html",
+            size: largeHtml.length,
+            textContent: largeHtml,
+          },
+        ],
+        tmpDir,
+      );
+      assert.equal(persisted.length, 1);
+      assert.equal(persisted[0]!.inlineText, undefined);
+      const savedOnDisk = await fs.readFile(persisted[0]!.savedPath, "utf8");
+      assert.equal(savedOnDisk.length, largeHtml.length);
+
+      const prompt = buildFinalPromptWithAttachments("可以参考一下这个页面", 0, persisted);
+      assert.ok(!prompt.includes("<!doctype html>"));
+
+      // Also strips legacy inline fenced preview dumps cleanly for older messages
+      const legacyPrompt = [
+        "可以参考一下这个前端全景理解演示页面",
+        "",
+        "---",
+        "**Attached files (saved on Vesper host):**",
+        "- [ip-demo-v2.html](file:///data/home/samrito/.paseo/personal-bot/uploads/1797229153819-2742f0-ip-demo-v2.html) (1.22 MB, text/html)",
+        "```html",
+        "<!doctype html>",
+        "<html><body>huge dump</body></html>",
+        "```",
+      ].join("\n");
+
+      const parsed = extractAttachedFilesFromUserMessage(legacyPrompt);
+      assert.equal(parsed.body, "可以参考一下这个前端全景理解演示页面");
+      assert.equal(parsed.files.length, 1);
+      assert.equal(parsed.files[0]!.name, "ip-demo-v2.html");
+      assert.equal(
+        parsed.files[0]!.path,
+        "/data/home/samrito/.paseo/personal-bot/uploads/1797229153819-2742f0-ip-demo-v2.html",
+      );
+      assert.equal(parsed.files[0]!.sizeLabel, "1.22 MB");
+      assert.equal(parsed.files[0]!.mimeType, "text/html");
+
+      // File-only message strips auto placeholder when chip is parsed
+      const fileOnly = extractAttachedFilesFromUserMessage(
+        buildFinalPromptWithAttachments("", 0, persisted),
+      );
+      assert.equal(fileOnly.body, "");
+      assert.equal(fileOnly.files.length, 1);
+      assert.equal(fileOnly.files[0]!.name, "ip-demo-v2.html");
     } finally {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }

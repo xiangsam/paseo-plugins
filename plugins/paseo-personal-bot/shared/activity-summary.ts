@@ -346,6 +346,82 @@ export interface UserMessageImageRef {
   path: string;
 }
 
+export interface ParsedUserFileAttachment {
+  name: string;
+  path: string;
+  sizeLabel?: string;
+  mimeType?: string;
+}
+
+const ATTACHED_FILES_HEADER_RE =
+  /(?:^|\r?\n\r?\n)---\r?\n\*\*Attached files \(saved on Vesper host\):\*\*\r?\n/;
+const ATTACHED_FILE_LINE_RE =
+  /^-\s+\[([^\]]+)\]\(file:\/\/([^)\r\n]+)\)(?:\s+\(([^,)\r\n]+)(?:,\s*([^)\r\n]+))?\))?\s*$/;
+const AUTO_FILE_PLACEHOLDER_RE = /^\[Attached (?:file: [^\]]+|\d+ files)\]$/;
+
+/**
+ * Separates the `Attached files (saved on Vesper host):` trailer produced by
+ * `buildFinalPromptWithAttachments` from the user's visible message text so chat
+ * bubbles render sleek clickable file chips instead of raw markdown + inline dumps.
+ */
+export function extractAttachedFilesFromUserMessage(rawText: string): {
+  body: string;
+  files: ParsedUserFileAttachment[];
+} {
+  if (!rawText) return { body: "", files: [] };
+  const match = ATTACHED_FILES_HEADER_RE.exec(rawText);
+  if (!match) return { body: rawText, files: [] };
+
+  const headerIdx = match.index;
+  const trailer = rawText.slice(headerIdx + match[0].length);
+  const lines = trailer.split(/\r?\n/);
+  const files: ParsedUserFileAttachment[] = [];
+
+  let activeFence: string | null = null;
+  for (const line of lines) {
+    if (activeFence !== null) {
+      if (line.trim() === activeFence) {
+        activeFence = null;
+      }
+      continue;
+    }
+    const trimmed = line.trim();
+    if (trimmed.startsWith("```")) {
+      activeFence = "```";
+      continue;
+    }
+    if (trimmed.startsWith("~~~~")) {
+      activeFence = "~~~~";
+      continue;
+    }
+    const fileMatch = ATTACHED_FILE_LINE_RE.exec(trimmed);
+    if (fileMatch) {
+      const name = fileMatch[1]!.trim();
+      const filePath = fileMatch[2]!.trim();
+      const sizeLabel = fileMatch[3]?.trim() || undefined;
+      const mimeType = fileMatch[4]?.trim() || undefined;
+      if (name && filePath) {
+        files.push({
+          name,
+          path: filePath,
+          ...(sizeLabel ? { sizeLabel } : {}),
+          ...(mimeType ? { mimeType } : {}),
+        });
+      }
+    }
+  }
+
+  if (files.length === 0) {
+    return { body: rawText, files: [] };
+  }
+
+  let cleanBody = rawText.slice(0, headerIdx).trimEnd();
+  if (AUTO_FILE_PLACEHOLDER_RE.test(cleanBody.trim())) {
+    cleanBody = "";
+  }
+  return { body: cleanBody, files };
+}
+
 export interface PersistedMessageImagesLike {
   agentId: string;
   messageId?: string;

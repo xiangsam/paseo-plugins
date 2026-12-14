@@ -30,6 +30,7 @@ import {
   type ActivityToolCallItem,
   buildChatFeedBlocks,
   type ChatFeedBlock,
+  extractAttachedFilesFromUserMessage,
   extractToolDetailText,
   extractToolInlinePreview,
   formatActivitySummaryLabel,
@@ -1177,7 +1178,13 @@ const UserMessageBlock = memo(function UserMessageBlock({
   }
 
   const quotedMessage = parseQuotedUserMessage(text);
-  const displayBody = quotedMessage ? quotedMessage.body : text;
+  const rawDisplayBody = quotedMessage ? quotedMessage.body : text;
+  const parsedAttachmentBody = useMemo(
+    () => extractAttachedFilesFromUserMessage(rawDisplayBody),
+    [rawDisplayBody],
+  );
+  const displayBody = parsedAttachmentBody.body;
+  const attachedFiles = parsedAttachmentBody.files;
 
   const metaRow =
     originLabel || quotedMessage ? (
@@ -1332,65 +1339,132 @@ const UserMessageBlock = memo(function UserMessageBlock({
             theme={theme}
             onOpenImagePath={onOpenImagePath}
           />
-          <View
-            style={
-              overflows && !expanded
-                ? {
-                    maxHeight: USER_MESSAGE_PREVIEW_MAX_HEIGHT,
-                    overflow: "hidden",
-                    position: "relative",
-                  }
-                : undefined
-            }
-          >
+          {attachedFiles.length > 0 ? (
             <View
-              ref={bodyRef as never}
-              style={{ flexShrink: 0 }}
-              onLayout={(e) => {
-                handleMeasuredHeight(e.nativeEvent?.layout?.height ?? 0);
+              style={{
+                flexDirection: "row",
+                flexWrap: "wrap",
+                gap: 6,
+                marginBottom: displayBody.trim().length > 0 ? 8 : 0,
               }}
             >
-              <Text
-                selectable
-                style={[
-                  {
-                    color: theme.colors.foreground,
-                    fontSize: typography.content,
-                    lineHeight: typography.contentLineHeight,
-                  },
-                  typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
-                ]}
-              >
-                {displayBody}
-              </Text>
+              {attachedFiles.map((file, idx) => (
+                <Pressable
+                  key={`${file.path}-${idx}`}
+                  onPress={onOpenImagePath ? () => onOpenImagePath(file.path) : undefined}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    maxWidth: "100%",
+                    paddingHorizontal: 9.5,
+                    paddingVertical: 5.5,
+                    borderRadius: 10,
+                    borderWidth: 1,
+                    borderColor: isDarkSurfaceColor(theme.colors.surface0)
+                      ? "rgba(255, 255, 255, 0.10)"
+                      : "rgba(15, 23, 42, 0.10)",
+                    backgroundColor: withColorAlpha(
+                      theme.colors.surface1,
+                      isDarkSurfaceColor(theme.colors.surface0) ? 0.72 : 0.9,
+                    ),
+                    opacity: pressed ? 0.78 : 1,
+                  })}
+                >
+                  <Icon name="FileText" size={13.5} color={theme.colors.accent} />
+                  <Text
+                    numberOfLines={1}
+                    ellipsizeMode="middle"
+                    style={{
+                      color: theme.colors.foreground,
+                      fontSize: 12.5,
+                      fontWeight: "500",
+                      flexShrink: 1,
+                      maxWidth: compact ? 180 : 260,
+                    }}
+                  >
+                    {file.name}
+                  </Text>
+                  {file.sizeLabel ? (
+                    <Text
+                      numberOfLines={1}
+                      style={{
+                        color: theme.colors.foregroundMuted,
+                        fontSize: 11,
+                        flexShrink: 0,
+                      }}
+                    >
+                      {file.sizeLabel}
+                    </Text>
+                  ) : null}
+                  {onOpenImagePath ? (
+                    <Icon name="ArrowUpRight" size={11.5} color={theme.colors.foregroundMuted} />
+                  ) : null}
+                </Pressable>
+              ))}
             </View>
-            {overflows && !expanded ? (
+          ) : null}
+          {displayBody.trim().length > 0 ? (
+            <View
+              style={
+                overflows && !expanded
+                  ? {
+                      maxHeight: USER_MESSAGE_PREVIEW_MAX_HEIGHT,
+                      overflow: "hidden",
+                      position: "relative",
+                    }
+                  : undefined
+              }
+            >
               <View
-                pointerEvents="none"
-                style={
-                  Platform.OS === "web"
-                    ? ({
-                        position: "absolute",
-                        left: 0,
-                        right: 0,
-                        bottom: 0,
-                        height: 52,
-                        backgroundImage: `linear-gradient(to bottom, rgba(0, 0, 0, 0) 0%, var(--op-surface3, ${theme.colors.surface2}) 92%)`,
-                      } as never)
-                    : {
-                        position: "absolute",
-                        left: 0,
-                        right: 0,
-                        bottom: 0,
-                        height: 28,
-                        backgroundColor: theme.colors.surface2,
-                        opacity: 0.72,
-                      }
-                }
-              />
-            ) : null}
-          </View>
-          {overflows ? (
+                ref={bodyRef as never}
+                style={{ flexShrink: 0 }}
+                onLayout={(e) => {
+                  handleMeasuredHeight(e.nativeEvent?.layout?.height ?? 0);
+                }}
+              >
+                <Text
+                  selectable
+                  style={[
+                    {
+                      color: theme.colors.foreground,
+                      fontSize: typography.content,
+                      lineHeight: typography.contentLineHeight,
+                    },
+                    typography.uiFontFamily ? { fontFamily: typography.uiFontFamily } : undefined,
+                  ]}
+                >
+                  {displayBody}
+                </Text>
+              </View>
+              {overflows && !expanded ? (
+                <View
+                  pointerEvents="none"
+                  style={
+                    Platform.OS === "web"
+                      ? ({
+                          position: "absolute",
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          height: 52,
+                          backgroundImage: `linear-gradient(to bottom, rgba(0, 0, 0, 0) 0%, var(--op-surface3, ${theme.colors.surface2}) 92%)`,
+                        } as never)
+                      : {
+                          position: "absolute",
+                          left: 0,
+                          right: 0,
+                          bottom: 0,
+                          height: 28,
+                          backgroundColor: theme.colors.surface2,
+                          opacity: 0.72,
+                        }
+                  }
+                />
+              ) : null}
+            </View>
+          ) : null}
+          {displayBody.trim().length > 0 && overflows ? (
             <Pressable
               onPress={() => setExpanded((v) => !v)}
               hitSlop={6}
@@ -3625,6 +3699,11 @@ export function BotChatView({
       raw = groupTimelineEntries(chat.entries);
     }
 
+    const isNoisyInterruptedDispatch = (data: DispatchCardData): boolean =>
+      data.status === "idle" &&
+      typeof data.summary === "string" &&
+      data.summary.trim().toLowerCase() === "interrupted";
+
     // Pure-bubble Inbox mode:
     // Every visible item in Inbox is strictly a User bubble (right) or Vesper bubble (left).
     // Hide raw tool/reasoning activity groups, and fold each thread's dispatch cards and
@@ -3652,11 +3731,28 @@ export function BotChatView({
         pendingDispatchesByThread.set(threadKey, list);
       };
 
+      const filterDuplicateOrphanDispatches = (
+        threadKey: string,
+        dispatches: DispatchCardData[],
+      ): DispatchCardData[] => {
+        for (let i = result.length - 1; i >= 0; i--) {
+          const prev = result[i]!;
+          if ((prev.sourceThread?.agentId ?? "__primary__") !== threadKey) continue;
+          if (prev.kind === "assistant" && prev.attachedDispatches?.length) {
+            const seenIds = new Set(prev.attachedDispatches.map((d) => d.agentId));
+            return dispatches.filter((d) => !seenIds.has(d.agentId));
+          }
+          break;
+        }
+        return dispatches;
+      };
+
       for (const b of raw) {
         if (b.kind === "activity_group") continue;
         const threadKey = b.sourceThread?.agentId ?? "__primary__";
 
         if (b.kind === "dispatch") {
+          if (isNoisyInterruptedDispatch(b.data)) continue;
           pushDispatch(threadKey, b.data);
           continue;
         }
@@ -3671,10 +3767,13 @@ export function BotChatView({
           }
           // Real user message — discard stale wake tags from prior failed wakes,
           // and flush any orphan pending dispatches for this thread as a bubble first
-          const orphanDispatches = pendingDispatchesByThread.get(threadKey);
+          const rawOrphans = pendingDispatchesByThread.get(threadKey);
           const orphanWake = pendingWakeByThread.get(threadKey);
           pendingDispatchesByThread.delete(threadKey);
           pendingWakeByThread.delete(threadKey);
+          const orphanDispatches = rawOrphans
+            ? filterDuplicateOrphanDispatches(threadKey, rawOrphans)
+            : undefined;
           if (orphanDispatches && orphanDispatches.length > 0) {
             result.push({
               kind: "assistant",
@@ -3704,7 +3803,8 @@ export function BotChatView({
 
       // Flush any trailing in-flight dispatches (before Vesper finishes streaming its reply)
       // as a clean Vesper bubble so nothing ever renders outside bubbles!
-      for (const [threadKey, dispatches] of pendingDispatchesByThread.entries()) {
+      for (const [threadKey, rawDispatches] of pendingDispatchesByThread.entries()) {
+        const dispatches = filterDuplicateOrphanDispatches(threadKey, rawDispatches);
         if (dispatches.length === 0) continue;
         const sample = raw.find((r) => (r.sourceThread?.agentId ?? "__primary__") === threadKey);
         const wakeTag = pendingWakeByThread.get(threadKey);
@@ -3721,7 +3821,7 @@ export function BotChatView({
 
       return result;
     }
-    return raw;
+    return raw.filter((b) => !(b.kind === "dispatch" && isNoisyInterruptedDispatch(b.data)));
   }, [activeBotAgentId, activeThread?.title, botName, chat.entries, isInboxView, isUnifiedInbox, t, unifiedSiblingFeeds]);
 
   // Structural sharing across recomputes: every streaming delta (or hub poll) rebuilds the

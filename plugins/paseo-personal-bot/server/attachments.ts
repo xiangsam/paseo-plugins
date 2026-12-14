@@ -17,7 +17,7 @@ const MAX_IMAGES_PER_MESSAGE = 8;
 const MAX_FILES_PER_MESSAGE = 8;
 const MAX_SINGLE_IMAGE_BYTES = 10 * 1024 * 1024;
 const MAX_SINGLE_FILE_BYTES = 10 * 1024 * 1024;
-const MAX_INLINE_TEXT_CHARS = 20_000;
+const MAX_INLINE_TEXT_CHARS = 4_000;
 const MAX_UPLOAD_FILES_RETAINED = 200;
 const UPLOAD_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 
@@ -271,7 +271,9 @@ export async function persistUploadedFiles(
       if (file.textContent.length <= MAX_INLINE_TEXT_CHARS) {
         inlineText = file.textContent;
       } else {
-        inlineText = file.textContent.slice(0, MAX_INLINE_TEXT_CHARS);
+        // Large text files (e.g. HTML/JSON/logs) stay on disk so Commander context stays lean;
+        // workers read the full saved file directly via its host path.
+        inlineText = undefined;
         truncated = true;
       }
     } else if (typeof file.base64Data === "string" && file.base64Data.trim()) {

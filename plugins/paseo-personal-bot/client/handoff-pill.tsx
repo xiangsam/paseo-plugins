@@ -16,6 +16,11 @@ interface AgentMetaSnapshot {
   provider?: string;
 }
 
+/** Min spacing of periodic ownership re-syncs while a managed agent keeps running. */
+const OWNERSHIP_RESYNC_MS = 1_500;
+/** Min spacing of bridge.refresh() calls triggered by agent activity upserts. */
+const BRIDGE_REFRESH_MIN_MS = 1_000;
+
 export function PersonalBotHandoffPill({
   host,
   workspaceId,
@@ -54,6 +59,7 @@ export function PersonalBotHandoffPill({
     let cancelled = false;
     let unsubAgent: (() => void) | null = null;
     let unsubTimeline: (() => void) | null = null;
+    let bridgeRefreshTimer: ReturnType<typeof setTimeout> | null = null;
     try {
       const api = getPaseoClient(host.id);
       const handle = api.agents.ref(agentId);
@@ -117,17 +123,76 @@ export function PersonalBotHandoffPill({
         }
       });
 
+      let wasRunning = false;
+      let ownershipInFlight = false;
+      let ownershipQueuedStatus: string | null = null;
+      let lastOwnershipAt = 0;
+      const runOwnershipSync = (status: string) => {
+        if (ownershipInFlight) {
+          ownershipQueuedStatus = status;
+          return;
+        }
+        ownershipInFlight = true;
+        lastOwnershipAt = Date.now();
+        void inspectLatestUser()
+          .then((latestUserMessage) => {
+            if (cancelled) return;
+            const b = getPersonalBotHandoffBridge();
+            if (!b) return;
+            return b.syncOwnership({
+              hostId: host.id,
+              agentId,
+              status,
+              latestUserMessage,
+            });
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            ownershipInFlight = false;
+            const queued = ownershipQueuedStatus;
+            ownershipQueuedStatus = null;
+            if (!cancelled && queued) runOwnershipSync(queued);
+          });
+      };
+
+      let lastBridgeRefreshAt = 0;
+      const fireBridgeRefresh = () => {
+        lastBridgeRefreshAt = Date.now();
+        const b = getPersonalBotHandoffBridge();
+        if (b) void b.refresh().catch(() => undefined);
+      };
+      const scheduleBridgeRefresh = () => {
+        if (bridgeRefreshTimer !== null) return;
+        const wait = lastBridgeRefreshAt + BRIDGE_REFRESH_MIN_MS - Date.now();
+        if (wait <= 0) {
+          fireBridgeRefresh();
+          return;
+        }
+        bridgeRefreshTimer = setTimeout(() => {
+          bridgeRefreshTimer = null;
+          if (!cancelled) fireBridgeRefresh();
+        }, wait);
+      };
+
       unsubAgent = api.agents.subscribe((update) => {
         if (cancelled) return;
         if (update.kind !== "upsert" || update.agent?.id !== agentId) return;
         const a = update.agent;
         const isCommander =
           Boolean(a.background) || a.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER;
-        setMeta((prev) => ({
-          isCommander,
-          title: a.title ?? prev?.title,
-          provider: a.model ? `${a.provider}/${a.model}` : a.provider ?? prev?.provider,
-        }));
+        setMeta((prev) => {
+          const title = a.title ?? prev?.title;
+          const provider = a.model ? `${a.provider}/${a.model}` : a.provider ?? prev?.provider;
+          if (
+            prev &&
+            prev.isCommander === isCommander &&
+            prev.title === title &&
+            prev.provider === provider
+          ) {
+            return prev;
+          }
+          return { isCommander, title, provider };
+        });
         if (isCommander) return;
 
         const bridge = getPersonalBotHandoffBridge();
@@ -141,20 +206,22 @@ export function PersonalBotHandoffPill({
         const nextUserAt = a.lastUserMessageAt ?? null;
         lastUserMessageAtRef.current = nextUserAt;
 
-        const isRunningNow = a.status === "running" || a.status === "initializing";
+        const statusStr = String(a.status ?? "");
+        const isRunningNow =
+          statusStr === "running" || statusStr === "initializing" || statusStr === "waiting";
+        const enteredRunning = isRunningNow && !wasRunning;
+        wasRunning = isRunningNow;
         const userMessageAdvanced = Boolean(nextUserAt && nextUserAt !== prevUserAt);
         if ((isRunningNow || userMessageAdvanced) && bridge.isManaged(host.id, agentId)) {
-          void inspectLatestUser().then((latestUserMessage) => {
-            if (cancelled) return;
-            void bridge.syncOwnership({
-              hostId: host.id,
-              agentId,
-              status: isRunningNow ? a.status : "running",
-              latestUserMessage,
-            });
-          });
+          if (
+            userMessageAdvanced ||
+            enteredRunning ||
+            Date.now() - lastOwnershipAt >= OWNERSHIP_RESYNC_MS
+          ) {
+            runOwnershipSync(isRunningNow ? a.status : "running");
+          }
         } else if (nextUpdatedAt && nextUpdatedAt !== prevUpdatedAt) {
-          void bridge.refresh();
+          scheduleBridgeRefresh();
         }
       });
     } catch {
@@ -162,6 +229,10 @@ export function PersonalBotHandoffPill({
     }
     return () => {
       cancelled = true;
+      if (bridgeRefreshTimer !== null) {
+        clearTimeout(bridgeRefreshTimer);
+        bridgeRefreshTimer = null;
+      }
       try {
         unsubTimeline?.();
       } catch {

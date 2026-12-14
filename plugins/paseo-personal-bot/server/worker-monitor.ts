@@ -471,7 +471,10 @@ export class RemoteWorkerMonitor {
       (input.isLocal && this.isLocalBotTurnActive(input.agentId)) ||
       (this.tracked.get(key)?.source !== "external" && this.tracked.has(key));
 
-    const isRunningNow = input.status === "running" || input.status === "initializing";
+    const isRunningNow =
+      input.status === "running" ||
+      input.status === "initializing" ||
+      input.status === "waiting";
     if (!isRunningNow) {
       return { managed: wasManaged, changed: false };
     }
