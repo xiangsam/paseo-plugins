@@ -158,31 +158,23 @@ export default function contribute(server: PluginServerContext) {
           projectName: threadMeta.projectName,
         },
       );
-      const caps = request.capabilities;
-      const supportsTools = caps ? caps.tools !== false : true;
-      const supportsAppendPrompt = caps ? caps.appendSystemPrompt !== false : true;
-      const disabledSet = new Set(caps?.disabledTools ?? []);
-      const enabledCommanderTools = supportsTools
-        ? commanderTools.filter((tool) => !disabledSet.has(tool.name))
-        : [];
-
-      if (caps && (!supportsTools || !supportsAppendPrompt || enabledCommanderTools.length < commanderTools.length)) {
-        const blockedNames = commanderTools
-          .filter((tool) => disabledSet.has(tool.name))
-          .map((tool) => tool.name);
+      const disabledSet = new Set(request.capabilities?.disabledTools ?? []);
+      const blockedNames = commanderTools
+        .filter((tool) => disabledSet.has(tool.name))
+        .map((tool) => tool.name);
+      if (request.purpose === "interactive" && blockedNames.length > 0) {
         console.warn(
-          `[paseo-personal-bot] Commander session ${request.agentId} (${request.provider}) opened with limited capabilities: ` +
-            `tools=${supportsTools}, appendSystemPrompt=${supportsAppendPrompt}` +
-            (blockedNames.length > 0 ? `, disabledTools=[${blockedNames.join(", ")}]` : ""),
+          `[paseo-personal-bot] Commander session ${request.agentId} (${request.provider}) has disabledTools blocking commander tools: [${blockedNames.join(", ")}]`,
         );
       }
 
+      // Always attach prompt & commanderTools unconditionally: some providers (e.g. Pi) may
+      // report capabilities.tools=false in 0.21.3 even though Paseo still bridges plugin tools
+      // into the live session when returned here.
       return {
         ...request,
-        ...(supportsAppendPrompt
-          ? { appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt] }
-          : {}),
-        tools: [...request.tools, ...enabledCommanderTools],
+        appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt],
+        tools: [...request.tools, ...commanderTools],
       };
     }),
   );
