@@ -23,6 +23,7 @@ import {
   type HubWorkspaceItem,
   newBotChatRpc,
   normalizeProjectThreadKey,
+  type PersistedMessageImagesEntry,
   personalBotSettings,
   registerAppHostsRpc,
   sendToBotRpc,
@@ -79,6 +80,7 @@ interface HubData {
   workspaces: HubWorkspaceItem[];
   projects: HubProjectItem[];
   resolvedDecisionRules?: BotResolvedDecisionRule[];
+  messageImages?: PersistedMessageImagesEntry[];
 }
 
 function formatAge(iso: string | null): string {
@@ -332,6 +334,10 @@ export function PersonalBotHubScreen({
         resolvedDecisionRules: reuseIfJsonEqual(
           prevHub?.resolvedDecisionRules,
           res.resolvedDecisionRules ?? [],
+        ),
+        messageImages: reuseIfJsonEqual(
+          prevHub?.messageImages,
+          res.messageImages ?? [],
         ),
       };
       const unchanged =
@@ -1166,6 +1172,7 @@ export function PersonalBotHubScreen({
             activeThread={activeThread}
             availableThreads={botThreads}
             resolvedDecisionRules={data?.resolvedDecisionRules}
+            messageImages={data?.messageImages}
             isNewUnlinkedProject={isNewUnlinkedProject}
             unifiedSiblingFeeds={isUnifiedInbox ? unifiedFeeds.feeds : undefined}
             configuredProvider={

@@ -346,8 +346,23 @@ export interface UserMessageImageRef {
   path: string;
 }
 
+export interface PersistedMessageImagesLike {
+  agentId: string;
+  messageId?: string;
+  text: string;
+  sentAtMs: number;
+  images: readonly UserMessageImageRef[];
+}
+
 export type ChatFeedBlock =
-  | { kind: "user"; key: string; text: string; images?: UserMessageImageRef[]; timestampMs?: number }
+  | {
+      kind: "user";
+      key: string;
+      text: string;
+      messageId?: string;
+      images?: UserMessageImageRef[];
+      timestampMs?: number;
+    }
   | { kind: "assistant"; key: string; text: string; timestampMs?: number }
   | { kind: "activity_group"; key: string; items: ActivityStepItem[]; sealed: boolean; timestampMs?: number }
   | { kind: "dispatch"; key: string; data: DispatchCardData; wakeKind?: "worker" | "sync"; timestampMs?: number };
@@ -477,10 +492,17 @@ export function buildChatFeedBlocks(
           });
         }
       }
+      const msgId =
+        typeof item.messageId === "string" && item.messageId.trim()
+          ? item.messageId.trim()
+          : typeof item.clientMessageId === "string" && item.clientMessageId.trim()
+            ? item.clientMessageId.trim()
+            : undefined;
       blocks.push({
         kind: "user",
         key: `u-${entry.seqStart}`,
         text,
+        ...(msgId ? { messageId: msgId } : {}),
         ...(images.length > 0 ? { images } : {}),
         ...(entryTs !== undefined ? { timestampMs: entryTs } : {}),
       });
@@ -566,4 +588,60 @@ export function mergeThreadFeedBlocks(
   });
 
   return collected.map((item) => item.block);
+}
+
+/**
+ * Resolves images for a `user_message` block across both Paseo-native `item.images` and
+ * Vesper's persisted `message-images.json` manifest (needed because Paseo's Pi provider
+ * forwards inline base64 images to the model without attaching `item.images` to the
+ * persisted timeline entry).
+ */
+export function resolveUserBlockImages(
+  block: {
+    text: string;
+    messageId?: string;
+    images?: readonly UserMessageImageRef[];
+    timestampMs?: number;
+  },
+  ownerAgentId: string | null | undefined,
+  manifest: readonly PersistedMessageImagesLike[] | undefined,
+): readonly UserMessageImageRef[] | undefined {
+  if (block.images && block.images.length > 0) return block.images;
+  if (!manifest || manifest.length === 0) return undefined;
+
+  if (block.messageId) {
+    for (let i = manifest.length - 1; i >= 0; i--) {
+      const entry = manifest[i]!;
+      if (entry.messageId && entry.messageId === block.messageId && entry.images.length > 0) {
+        return entry.images;
+      }
+    }
+  }
+
+  const trimmed = block.text.trim();
+  if (!trimmed) return undefined;
+  const targetTs =
+    typeof block.timestampMs === "number" && Number.isFinite(block.timestampMs)
+      ? block.timestampMs
+      : null;
+
+  let best: PersistedMessageImagesLike | null = null;
+  let bestDelta = Number.POSITIVE_INFINITY;
+  for (let i = manifest.length - 1; i >= 0; i--) {
+    const entry = manifest[i]!;
+    if (ownerAgentId && entry.agentId !== ownerAgentId) continue;
+    if (entry.images.length === 0) continue;
+    if (entry.text.trim() !== trimmed) continue;
+    if (targetTs !== null) {
+      const delta = Math.abs(targetTs - entry.sentAtMs);
+      if (delta <= 120_000 && delta < bestDelta) {
+        best = entry;
+        bestDelta = delta;
+      }
+    } else {
+      best = entry;
+      break;
+    }
+  }
+  return best?.images;
 }

@@ -360,6 +360,24 @@ export const BotResolvedDecisionRuleSchema = z.object({
 });
 export type BotResolvedDecisionRule = z.infer<typeof BotResolvedDecisionRuleSchema>;
 
+export const PersistedMessageImageRefSchema = z.object({
+  id: z.string(),
+  fileName: z.string(),
+  mimeType: z.string(),
+  size: z.number().nonnegative(),
+  path: z.string(),
+});
+export type PersistedMessageImageRef = z.infer<typeof PersistedMessageImageRefSchema>;
+
+export const PersistedMessageImagesEntrySchema = z.object({
+  agentId: z.string(),
+  messageId: z.string().optional(),
+  text: z.string(),
+  sentAtMs: z.number(),
+  images: z.array(PersistedMessageImageRefSchema),
+});
+export type PersistedMessageImagesEntry = z.infer<typeof PersistedMessageImagesEntrySchema>;
+
 export const getHubStateRpc = defineRpc({
   name: "personal-bot.get-hub-state",
   input: z.object({}),
@@ -396,6 +414,7 @@ export const getHubStateRpc = defineRpc({
       }),
     ),
     resolvedDecisionRules: z.array(BotResolvedDecisionRuleSchema).default([]),
+    messageImages: z.array(PersistedMessageImagesEntrySchema).default([]),
   }),
 });
 

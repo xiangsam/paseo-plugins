@@ -6,9 +6,12 @@ import { describe, it } from "node:test";
 import {
   buildFinalPromptWithAttachments,
   persistUploadedFiles,
+  persistUploadedImages,
+  readMessageImages,
+  recordMessageImages,
   validateAndNormalizeImages,
 } from "../server/attachments";
-import { buildChatFeedBlocks } from "../shared/activity-summary";
+import { buildChatFeedBlocks, resolveUserBlockImages } from "../shared/activity-summary";
 
 describe("Composer attachments & user image timeline extraction", () => {
   it("normalizes image data URLs and rejects unsupported MIME types", () => {
@@ -102,6 +105,69 @@ describe("Composer attachments & user image timeline extraction", () => {
       assert.equal(blocks[0]!.images?.length, 1);
       assert.equal(blocks[0]!.images?.[0]?.path, "/tmp/screen.png");
       assert.equal(blocks[0]!.images?.[0]?.fileName, "screen.png");
+    }
+  });
+
+  it("persists uploaded images + message-images.json and resolves them across messageId and text/timestamp fallback", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "vesper-img-manifest-"));
+    try {
+      const { normalized, persisted } = await persistUploadedImages(
+        [
+          {
+            name: "bug.png",
+            mimeType: "image/png",
+            data: "data:image/png;base64,iVBORw0KGgo=",
+          },
+        ],
+        tmpDir,
+      );
+      assert.equal(normalized.length, 1);
+      assert.equal(persisted.length, 1);
+      assert.ok(persisted[0]!.path.endsWith("bug.png"));
+
+      const sentAtMs = 1_797_228_200_000;
+      await recordMessageImages(
+        {
+          agentId: "agent-dir",
+          messageId: "msg-123",
+          text: "Check this bug",
+          sentAtMs,
+          images: persisted,
+        },
+        tmpDir,
+      );
+
+      const loaded = await readMessageImages(tmpDir);
+      assert.equal(loaded.length, 1);
+      assert.equal(loaded[0]!.messageId, "msg-123");
+
+      // 1. Matches by exact messageId even when Paseo timeline omits item.images
+      const byId = resolveUserBlockImages(
+        { text: "Check this bug", messageId: "msg-123" },
+        "agent-dir",
+        loaded,
+      );
+      assert.equal(byId?.length, 1);
+      assert.equal(byId?.[0]?.path, persisted[0]!.path);
+
+      // 2. Matches by agentId + text + timestamp fallback when messageId differs
+      const byText = resolveUserBlockImages(
+        { text: "Check this bug", timestampMs: sentAtMs + 4_000 },
+        "agent-dir",
+        loaded,
+      );
+      assert.equal(byText?.length, 1);
+      assert.equal(byText?.[0]?.path, persisted[0]!.path);
+
+      // 3. Does not cross-leak onto another thread
+      const wrongThread = resolveUserBlockImages(
+        { text: "Check this bug", timestampMs: sentAtMs + 4_000 },
+        "agent-other",
+        loaded,
+      );
+      assert.equal(wrongThread, undefined);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
 });

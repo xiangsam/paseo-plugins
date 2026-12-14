@@ -2,9 +2,17 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import type { ComposerFileInput, ComposerImageInput } from "../shared/contracts";
+import type {
+  ComposerFileInput,
+  ComposerImageInput,
+  PersistedMessageImageRef,
+  PersistedMessageImagesEntry,
+} from "../shared/contracts";
 
-const DEFAULT_UPLOADS_DIR = path.join(os.homedir(), ".paseo", "personal-bot", "uploads");
+const DEFAULT_BOT_HOME_DIR = path.join(os.homedir(), ".paseo", "personal-bot");
+const DEFAULT_UPLOADS_DIR = path.join(DEFAULT_BOT_HOME_DIR, "uploads");
+const MESSAGE_IMAGES_FILE = "message-images.json";
+const MAX_MESSAGE_IMAGE_ENTRIES = 200;
 const MAX_IMAGES_PER_MESSAGE = 8;
 const MAX_FILES_PER_MESSAGE = 8;
 const MAX_SINGLE_IMAGE_BYTES = 10 * 1024 * 1024;
@@ -20,6 +28,15 @@ const ALLOWED_IMAGE_MIMES = new Set([
   "image/webp",
   "image/gif",
 ]);
+
+const MIME_TO_EXT: Record<string, string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/webp": ".webp",
+  "image/gif": ".gif",
+};
+
+let manifestWriteChain: Promise<void> = Promise.resolve();
 
 export interface NormalizedImagePayload {
   data: string;
@@ -82,6 +99,116 @@ export function validateAndNormalizeImages(
     out.push({ data: parsed.data, mimeType });
   }
   return out;
+}
+
+/**
+ * Validates images AND persists copies to `<baseDir>/uploads/` so they remain viewable
+ * across thread switches and reloads even when a provider (e.g. Pi) omits `item.images`
+ * from Paseo's persisted `user_message` timeline entry.
+ */
+export async function persistUploadedImages(
+  images: readonly ComposerImageInput[] | undefined,
+  baseDir?: string,
+): Promise<{
+  normalized: NormalizedImagePayload[];
+  persisted: PersistedMessageImageRef[];
+}> {
+  const normalized = validateAndNormalizeImages(images);
+  if (normalized.length === 0) {
+    return { normalized: [], persisted: [] };
+  }
+  const uploadsDir = baseDir ? path.join(baseDir, "uploads") : DEFAULT_UPLOADS_DIR;
+  await fs.mkdir(uploadsDir, { recursive: true, mode: 0o700 });
+
+  const persisted: PersistedMessageImageRef[] = [];
+  for (let i = 0; i < normalized.length; i++) {
+    const norm = normalized[i]!;
+    const raw = images?.[i];
+    const ext = MIME_TO_EXT[norm.mimeType] || ".png";
+    const baseName = raw?.name ? sanitizeFileName(raw.name) : `image-${i + 1}${ext}`;
+    const finalName = path.extname(baseName) ? baseName : `${baseName}${ext}`;
+    const id = `img-${Date.now()}-${crypto.randomBytes(3).toString("hex")}`;
+    const savedPath = path.join(uploadsDir, `${id}-${finalName}`);
+    const buf = Buffer.from(norm.data, "base64");
+    await fs.writeFile(savedPath, buf, { mode: 0o600 });
+    persisted.push({
+      id,
+      fileName: raw?.name || finalName,
+      mimeType: norm.mimeType,
+      size: buf.byteLength,
+      path: savedPath,
+    });
+  }
+
+  void pruneOldUploads(uploadsDir);
+  return { normalized, persisted };
+}
+
+export async function readMessageImages(
+  baseDir?: string,
+): Promise<PersistedMessageImagesEntry[]> {
+  const filePath = path.join(baseDir ?? DEFAULT_BOT_HOME_DIR, MESSAGE_IMAGES_FILE);
+  try {
+    const raw = await fs.readFile(filePath, "utf8");
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    const out: PersistedMessageImagesEntry[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const r = item as Record<string, unknown>;
+      if (typeof r.agentId !== "string" || typeof r.text !== "string" || !Array.isArray(r.images)) {
+        continue;
+      }
+      const imgs: PersistedMessageImageRef[] = [];
+      for (const img of r.images) {
+        if (!img || typeof img !== "object") continue;
+        const ir = img as Record<string, unknown>;
+        if (typeof ir.path !== "string" || !ir.path.trim()) continue;
+        imgs.push({
+          id: typeof ir.id === "string" ? ir.id : String(imgs.length),
+          fileName: typeof ir.fileName === "string" ? ir.fileName : "image.png",
+          mimeType: typeof ir.mimeType === "string" ? ir.mimeType : "image/png",
+          size: typeof ir.size === "number" ? ir.size : 0,
+          path: ir.path,
+        });
+      }
+      if (imgs.length === 0) continue;
+      out.push({
+        agentId: r.agentId,
+        ...(typeof r.messageId === "string" && r.messageId.trim()
+          ? { messageId: r.messageId.trim() }
+          : {}),
+        text: r.text,
+        sentAtMs: typeof r.sentAtMs === "number" ? r.sentAtMs : 0,
+        images: imgs,
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export async function recordMessageImages(
+  entry: PersistedMessageImagesEntry,
+  baseDir?: string,
+): Promise<void> {
+  if (!entry.images || entry.images.length === 0) return;
+  const dir = baseDir ?? DEFAULT_BOT_HOME_DIR;
+  const filePath = path.join(dir, MESSAGE_IMAGES_FILE);
+  const run = async () => {
+    await fs.mkdir(dir, { recursive: true, mode: 0o700 });
+    const existing = await readMessageImages(dir);
+    const next = [...existing, entry].slice(-MAX_MESSAGE_IMAGE_ENTRIES);
+    const tmpPath = `${filePath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    await fs.writeFile(tmpPath, JSON.stringify(next, null, 2) + "\n", {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    await fs.rename(tmpPath, filePath);
+  };
+  manifestWriteChain = manifestWriteChain.then(run, run);
+  await manifestWriteChain;
 }
 
 async function pruneOldUploads(uploadsDir: string): Promise<void> {

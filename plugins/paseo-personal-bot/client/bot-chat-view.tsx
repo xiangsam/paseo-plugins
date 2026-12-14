@@ -17,6 +17,7 @@ import {
   type DispatchCardData,
   type HubHostItem,
   type HubWorkerItem,
+  type PersistedMessageImagesEntry,
 } from "../shared/contracts";
 import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
 import {
@@ -35,6 +36,7 @@ import {
   type MergedChatFeedBlock,
   mergeThreadFeedBlocks,
   normalizeToolName,
+  resolveUserBlockImages,
   summarizeActivitySteps,
   type ThreadFeedSourceMeta,
   type UserMessageImageRef,
@@ -232,6 +234,7 @@ interface BotChatViewProps {
   activeThread?: BotChatThread | null;
   availableThreads?: readonly BotChatThread[];
   resolvedDecisionRules?: readonly BotResolvedDecisionRule[];
+  messageImages?: readonly PersistedMessageImagesEntry[];
   isNewUnlinkedProject?: boolean;
   unifiedSiblingFeeds?: readonly UnifiedThreadFeedItem[];
   configuredProvider: string;
@@ -3414,6 +3417,7 @@ export function BotChatView({
   activeThread,
   availableThreads,
   resolvedDecisionRules,
+  messageImages,
   isNewUnlinkedProject = false,
   unifiedSiblingFeeds,
   configuredProvider,
@@ -5183,12 +5187,18 @@ export function BotChatView({
 
             if (block.kind === "user") {
               const isSystemWake = Boolean(parseSystemWakeBanner(block.text));
+              const ownerId = src?.agentId ?? activeBotAgentId;
+              const resolvedImages = resolveUserBlockImages(
+                block,
+                ownerId,
+                messageImages,
+              );
               return (
                 <TimelineUserRow
                   key={block.key}
                   actions={timelineActions}
                   text={block.text}
-                  images={block.images}
+                  images={resolvedImages}
                   theme={theme}
                   typography={typography}
                   t={t}

@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
@@ -65,7 +66,9 @@ import {
 import {
   buildFinalPromptWithAttachments,
   persistUploadedFiles,
-  validateAndNormalizeImages,
+  persistUploadedImages,
+  readMessageImages,
+  recordMessageImages,
 } from "./server/attachments";
 import { clearWorkerAttention } from "./server/attention-cleaner";
 import { CommanderWaker, shouldSendWorkerNotification } from "./server/commander-wake";
@@ -561,7 +564,10 @@ export default function contribute(server: PluginServerContext) {
     workerMonitor.attachPaseo(paseo);
     heartbeat.attachPaseo(paseo);
     const settings = await readSettings();
-    const rawHub = await buildMultiHostHubState(paseo, bridge, settings);
+    const [rawHub, messageImages] = await Promise.all([
+      buildMultiHostHubState(paseo, bridge, settings),
+      readMessageImages(),
+    ]);
     const hub = mergeTrackedWorkersIntoHub(rawHub, workerMonitor.listTracked());
     if (hub.bot?.agentId) {
       const selfHostIds = new Set(hub.hosts.filter((h) => h.isSelf).map((h) => h.serverId));
@@ -571,7 +577,7 @@ export default function contribute(server: PluginServerContext) {
           .map((w) => ({ ...w, botAgentId: hub.bot!.agentId, source: "external" as const })),
       );
     }
-    return hub;
+    return { ...hub, messageImages };
   });
 
   server.handle(listRoutinesRpc, async (_input, { paseo }) => {
@@ -719,15 +725,22 @@ export default function contribute(server: PluginServerContext) {
     workerMonitor.attachPaseo(paseo);
     try {
       const settings = await readSettings();
-      const normalizedImages = validateAndNormalizeImages(images);
+      const { normalized: normalizedImages, persisted: persistedImages } =
+        await persistUploadedImages(images);
       const persistedFiles = await persistUploadedFiles(files);
       const finalPrompt = buildFinalPromptWithAttachments(
         prompt,
         normalizedImages.length,
         persistedFiles,
       );
+      const messageId = persistedImages.length > 0 ? crypto.randomUUID() : undefined;
       const sendOptions =
-        normalizedImages.length > 0 ? { images: normalizedImages } : undefined;
+        normalizedImages.length > 0
+          ? {
+              images: normalizedImages,
+              ...(messageId ? { messageId } : {}),
+            }
+          : undefined;
       const savedFiles =
         persistedFiles.length > 0
           ? persistedFiles.map((f) => ({
@@ -737,9 +750,21 @@ export default function contribute(server: PluginServerContext) {
             }))
           : undefined;
 
+      const recordImagesFor = async (targetAgentId: string) => {
+        if (persistedImages.length === 0) return;
+        await recordMessageImages({
+          agentId: targetAgentId,
+          ...(messageId ? { messageId } : {}),
+          text: finalPrompt,
+          sentAtMs: Date.now(),
+          images: persistedImages,
+        });
+      };
+
       if (agentId) {
         const snap = await paseo.agents.ref(agentId).refresh().catch(() => null);
         if (snap?.agent && !snap.agent.archivedAt) {
+          await recordImagesFor(agentId);
           await paseo.agents.ref(agentId).send(finalPrompt, sendOptions);
           return {
             ok: true,
@@ -750,6 +775,7 @@ export default function contribute(server: PluginServerContext) {
         }
       }
       const bot = await ensureCommanderBot(paseo, settings);
+      await recordImagesFor(bot.agentId);
       await paseo.agents.ref(bot.agentId).send(finalPrompt, sendOptions);
       return {
         ok: true,
