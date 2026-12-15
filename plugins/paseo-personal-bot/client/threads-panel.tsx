@@ -9,6 +9,11 @@ import {
   type HubWorkerItem,
   type HubWorkspaceItem,
 } from "../shared/contracts";
+import {
+  formatContextShortLabel,
+  formatContextSummaryLine,
+  resolveContextColor,
+} from "./context-meter";
 
 type PluginTheme = PluginScreenProps["theme"];
 type TranslateFn = (key: never) => string;
@@ -398,6 +403,14 @@ export const ThreadsCardContent = memo(function ThreadsCardContent({
             ? t("threadGeneralLabel" as never)
             : thread.title || thread.projectName || "Thread";
           const confirming = confirmArchiveId === thread.agentId;
+          const ctxUsage = thread.contextUsage ?? null;
+          const ctxLabel = formatContextShortLabel(ctxUsage);
+          const ctxPct = typeof ctxUsage?.percentage === "number" ? ctxUsage.percentage : null;
+          const ctxSummary = formatContextSummaryLine(ctxUsage);
+          const ctxToneColor =
+            ctxPct !== null && ctxPct >= 70
+              ? resolveContextColor(ctxPct, theme)
+              : theme.colors.foregroundMuted;
 
           return (
             <View
@@ -446,6 +459,35 @@ export const ThreadsCardContent = memo(function ThreadsCardContent({
                 >
                   {displayTitle}
                 </Text>
+                {ctxLabel && !(isActive && !isGeneral && confirming) ? (
+                  <View
+                    {...(Platform.OS === "web" && ctxSummary
+                      ? ({ title: ctxSummary } as Record<string, unknown>)
+                      : {})}
+                    style={{
+                      paddingHorizontal: 4,
+                      paddingVertical: 1,
+                      borderRadius: 4,
+                      backgroundColor:
+                        ctxPct !== null && ctxPct >= 70
+                          ? withColorAlpha(ctxToneColor, 0.14)
+                          : "transparent",
+                      flexShrink: 0,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        color: ctxToneColor,
+                        fontSize: 10.5,
+                        fontWeight: ctxPct !== null && ctxPct >= 70 ? "600" : "400",
+                        opacity: ctxPct !== null && ctxPct >= 70 ? 0.95 : 0.56,
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {ctxLabel}
+                    </Text>
+                  </View>
+                ) : null}
                 {metrics.runningWorkers > 0 ? (
                   <Text
                     style={{

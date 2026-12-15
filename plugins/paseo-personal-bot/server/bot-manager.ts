@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { mkdir, access, writeFile } from "node:fs/promises";
+import { access, mkdir, open, readdir, stat, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
@@ -28,6 +28,7 @@ import {
   type HubWorkspaceItem,
   type PersonalBotSettings,
   type TaskRiskLevel,
+  type ThreadContextUsage,
   type WorkerPermissionPolicy,
   type WorkspaceIsolationMode,
   type WorktreeAction,
@@ -1021,6 +1022,279 @@ async function collectFromTargetHost(
   }
 }
 
+const PI_TAIL_READ_BYTES = 96 * 1024;
+const piHeaderIdCache = new Map<string, { mtimeMs: number; sessionId: string | null }>();
+const piTailUsageCache = new Map<
+  string,
+  {
+    mtimeMs: number;
+    size: number;
+    usage: {
+      usedTokens: number;
+      inputTokens?: number;
+      cachedInputTokens?: number;
+      outputTokens?: number;
+    } | null;
+  }
+>();
+
+function encodePiSessionDirName(cwd: string): string {
+  return `--${cwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
+}
+
+async function readPiSessionHeaderId(filePath: string, mtimeMs: number): Promise<string | null> {
+  const cached = piHeaderIdCache.get(filePath);
+  if (cached && cached.mtimeMs === mtimeMs) return cached.sessionId;
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    fh = await open(filePath, "r");
+    const buf = Buffer.alloc(512);
+    const { bytesRead } = await fh.read(buf, 0, buf.length, 0);
+    const firstLine = buf.subarray(0, bytesRead).toString("utf8").split("\n", 1)[0] ?? "";
+    const parsed = JSON.parse(firstLine) as { type?: string; id?: string };
+    const sessionId =
+      parsed.type === "session" && typeof parsed.id === "string" && parsed.id.trim()
+        ? parsed.id.trim()
+        : null;
+    piHeaderIdCache.set(filePath, { mtimeMs, sessionId });
+    return sessionId;
+  } catch {
+    piHeaderIdCache.set(filePath, { mtimeMs, sessionId: null });
+    return null;
+  } finally {
+    await fh?.close().catch(() => undefined);
+  }
+}
+
+async function findPiSessionFileForId(
+  cwd: string,
+  sessionId: string,
+  piSessionsRoot?: string,
+): Promise<{ filePath: string; mtimeMs: number; size: number } | null> {
+  if (!cwd || !sessionId) return null;
+  const root = piSessionsRoot ?? path.join(os.homedir(), ".pi", "agent", "sessions");
+  const dir = path.join(root, encodePiSessionDirName(cwd));
+  let entries: string[];
+  try {
+    entries = (await readdir(dir)).filter((name) => name.endsWith(".jsonl"));
+  } catch {
+    return null;
+  }
+  const suffix = `_${sessionId}.jsonl`;
+  const directMatch = entries.find((name) => name.endsWith(suffix));
+  if (directMatch) {
+    const filePath = path.join(dir, directMatch);
+    const st = await stat(filePath).catch(() => null);
+    if (st) return { filePath, mtimeMs: st.mtimeMs, size: st.size };
+  }
+  // Fallback for migrated/grafted sessions whose internal header `id` differs from filename
+  for (const name of entries) {
+    const filePath = path.join(dir, name);
+    const st = await stat(filePath).catch(() => null);
+    if (!st) continue;
+    const headerId = await readPiSessionHeaderId(filePath, st.mtimeMs);
+    if (headerId === sessionId) {
+      return { filePath, mtimeMs: st.mtimeMs, size: st.size };
+    }
+  }
+  return null;
+}
+
+/**
+ * Reads the last assistant message's token usage from the tail of a Pi session `.jsonl` file
+ * (bounded O(1) tail read, cached by `mtimeMs + size`). Used as a fallback when Paseo has not
+ * yet hydrated `agent.lastUsage` for a migrated or hibernated Pi commander thread.
+ */
+export async function readPiSessionTailUsage(
+  cwd: string | null | undefined,
+  sessionId: string | null | undefined,
+  piSessionsRoot?: string,
+): Promise<{
+  usedTokens: number;
+  inputTokens?: number;
+  cachedInputTokens?: number;
+  outputTokens?: number;
+} | null> {
+  if (!cwd || !sessionId) return null;
+  const found = await findPiSessionFileForId(cwd, sessionId, piSessionsRoot);
+  if (!found || found.size <= 0) return null;
+
+  const cached = piTailUsageCache.get(found.filePath);
+  if (cached && cached.mtimeMs === found.mtimeMs && cached.size === found.size) {
+    return cached.usage;
+  }
+
+  let fh: Awaited<ReturnType<typeof open>> | null = null;
+  try {
+    fh = await open(found.filePath, "r");
+    const readLen = Math.min(found.size, PI_TAIL_READ_BYTES);
+    const offset = Math.max(0, found.size - readLen);
+    const buf = Buffer.alloc(readLen);
+    const { bytesRead } = await fh.read(buf, 0, readLen, offset);
+    const text = buf.subarray(0, bytesRead).toString("utf8");
+    const lines = text.split("\n");
+    const startIdx = offset > 0 ? 1 : 0;
+    let parsedUsage: {
+      usedTokens: number;
+      inputTokens?: number;
+      cachedInputTokens?: number;
+      outputTokens?: number;
+    } | null = null;
+
+    for (let i = lines.length - 1; i >= startIdx; i -= 1) {
+      const line = lines[i]?.trim();
+      if (!line || !line.includes('"usage"')) continue;
+      try {
+        const obj = JSON.parse(line) as {
+          type?: string;
+          message?: {
+            role?: string;
+            usage?: {
+              input?: number;
+              output?: number;
+              cacheRead?: number;
+              cacheWrite?: number;
+              totalTokens?: number;
+            };
+          };
+        };
+        if (obj.type !== "message" || obj.message?.role !== "assistant" || !obj.message.usage) {
+          continue;
+        }
+        const u = obj.message.usage;
+        const input = typeof u.input === "number" && Number.isFinite(u.input) ? u.input : 0;
+        const output = typeof u.output === "number" && Number.isFinite(u.output) ? u.output : 0;
+        const cacheRead =
+          typeof u.cacheRead === "number" && Number.isFinite(u.cacheRead) ? u.cacheRead : 0;
+        const cacheWrite =
+          typeof u.cacheWrite === "number" && Number.isFinite(u.cacheWrite) ? u.cacheWrite : 0;
+        const total =
+          typeof u.totalTokens === "number" && Number.isFinite(u.totalTokens) && u.totalTokens > 0
+            ? u.totalTokens
+            : input + output + cacheRead + cacheWrite;
+        if (total > 0) {
+          parsedUsage = {
+            usedTokens: total,
+            inputTokens: input,
+            cachedInputTokens: cacheRead,
+            outputTokens: output,
+          };
+          break;
+        }
+      } catch {
+        // Ignore partial or malformed line
+      }
+    }
+
+    piTailUsageCache.set(found.filePath, {
+      mtimeMs: found.mtimeMs,
+      size: found.size,
+      usage: parsedUsage,
+    });
+    return parsedUsage;
+  } catch {
+    return null;
+  } finally {
+    await fh?.close().catch(() => undefined);
+  }
+}
+
+export async function resolveThreadContextUsage(
+  agent: {
+    provider?: string | null;
+    model?: string | null;
+    cwd?: string | null;
+    runtimeInfo?: { sessionId?: string | null; model?: string | null } | null;
+    lastUsage?: {
+      inputTokens?: number;
+      cachedInputTokens?: number;
+      outputTokens?: number;
+      totalCostUsd?: number;
+      contextWindowMaxTokens?: number;
+      contextWindowUsedTokens?: number;
+    } | null;
+  },
+  modelMaxTokensByKey: ReadonlyMap<string, number>,
+  piSessionsRoot?: string,
+): Promise<ThreadContextUsage | null> {
+  const effectiveModel = agent.runtimeInfo?.model || agent.model || "";
+  const modelKey = `${agent.provider || ""}::${effectiveModel}`;
+  const live = agent.lastUsage;
+
+  const liveUsed =
+    typeof live?.contextWindowUsedTokens === "number" &&
+    Number.isFinite(live.contextWindowUsedTokens) &&
+    live.contextWindowUsedTokens >= 0
+      ? live.contextWindowUsedTokens
+      : null;
+  const liveMax =
+    typeof live?.contextWindowMaxTokens === "number" &&
+    Number.isFinite(live.contextWindowMaxTokens) &&
+    live.contextWindowMaxTokens > 0
+      ? live.contextWindowMaxTokens
+      : null;
+
+  if (liveUsed !== null) {
+    const maxTokens = liveMax ?? modelMaxTokensByKey.get(modelKey) ?? null;
+    const percentage =
+      maxTokens && maxTokens > 0
+        ? Math.min(100, Math.max(0, Math.round((liveUsed / maxTokens) * 100)))
+        : null;
+    return {
+      usedTokens: liveUsed,
+      maxTokens,
+      percentage,
+      totalCostUsd:
+        typeof live?.totalCostUsd === "number" && Number.isFinite(live.totalCostUsd)
+          ? live.totalCostUsd
+          : null,
+      inputTokens:
+        typeof live?.inputTokens === "number" && Number.isFinite(live.inputTokens)
+          ? live.inputTokens
+          : null,
+      cachedInputTokens:
+        typeof live?.cachedInputTokens === "number" && Number.isFinite(live.cachedInputTokens)
+          ? live.cachedInputTokens
+          : null,
+      outputTokens:
+        typeof live?.outputTokens === "number" && Number.isFinite(live.outputTokens)
+          ? live.outputTokens
+          : null,
+      source: "live",
+    };
+  }
+
+  if (agent.provider === "pi" && agent.runtimeInfo?.sessionId) {
+    const fallback = await readPiSessionTailUsage(
+      agent.cwd,
+      agent.runtimeInfo.sessionId,
+      piSessionsRoot,
+    );
+    if (fallback && fallback.usedTokens > 0) {
+      const maxTokens = liveMax ?? modelMaxTokensByKey.get(modelKey) ?? null;
+      const percentage =
+        maxTokens && maxTokens > 0
+          ? Math.min(100, Math.max(0, Math.round((fallback.usedTokens / maxTokens) * 100)))
+          : null;
+      return {
+        usedTokens: fallback.usedTokens,
+        maxTokens,
+        percentage,
+        totalCostUsd:
+          typeof live?.totalCostUsd === "number" && Number.isFinite(live.totalCostUsd)
+            ? live.totalCostUsd
+            : null,
+        inputTokens: fallback.inputTokens ?? null,
+        cachedInputTokens: fallback.cachedInputTokens ?? null,
+        outputTokens: fallback.outputTokens ?? null,
+        source: "session",
+      };
+    }
+  }
+
+  return null;
+}
+
 export async function buildMultiHostHubState(
   paseo: PaseoApi,
   bridge: MultiHostBridge,
@@ -1034,6 +1308,7 @@ export async function buildMultiHostHubState(
     status: string;
     provider: string;
     title: string;
+    contextUsage?: ThreadContextUsage | null;
   } | null;
   botChats: BotChatThread[];
   hosts: HubHostItem[];
@@ -1116,6 +1391,7 @@ export async function buildMultiHostHubState(
         const entries = tail.entries ?? [];
         const lastEntry = entries[entries.length - 1];
         return {
+          agent: tail.agent ?? a,
           hasMessages: entries.length > 0,
           lastMessageAt:
             typeof lastEntry?.timestamp === "string" && lastEntry.timestamp
@@ -1126,6 +1402,7 @@ export async function buildMultiHostHubState(
         };
       } catch {
         return {
+          agent: a,
           hasMessages: undefined as boolean | undefined,
           lastMessageAt: null as string | null,
         };
@@ -1133,9 +1410,26 @@ export async function buildMultiHostHubState(
     }),
   );
 
+  // Build known context-window sizes per `provider::model` from live commander snapshots
+  // (e.g. sibling Pi threads on the same model) so migrated/hibernated threads inherit maxTokens.
+  const modelMaxTokensByKey = new Map<string, number>();
+  for (const tail of threadTailMeta) {
+    const ag = tail.agent;
+    const maxTok = ag.lastUsage?.contextWindowMaxTokens;
+    const model = ag.runtimeInfo?.model || ag.model || "";
+    if (typeof maxTok === "number" && Number.isFinite(maxTok) && maxTok > 0 && model) {
+      modelMaxTokensByKey.set(`${ag.provider || ""}::${model}`, maxTok);
+    }
+  }
+
+  const threadContextUsages = await Promise.all(
+    threadTailMeta.map((tail) => resolveThreadContextUsage(tail.agent, modelMaxTokensByKey)),
+  );
+
   const botChats: BotChatThread[] = visibleCommanders.map((a, idx) => {
     const meta = getCommanderThreadMeta(a);
     const tail = threadTailMeta[idx];
+    const contextUsage = threadContextUsages[idx] ?? null;
     return {
       agentId: a.id,
       workspaceId: a.workspaceId!,
@@ -1152,10 +1446,13 @@ export async function buildMultiHostHubState(
       threadKind: meta.threadKind,
       projectKey: meta.projectKey,
       projectName: meta.projectName,
+      contextUsage,
     };
   });
 
   const resolvedDecisionRules = await readResolvedDecisionRules();
+  const primaryBotUsage =
+    botAgent ? botChats.find((c) => c.agentId === botAgent.id)?.contextUsage ?? null : null;
 
   return {
     bot:
@@ -1170,6 +1467,7 @@ export async function buildMultiHostHubState(
               ? `${botAgent.provider}/${botAgent.model}`
               : botAgent.provider,
             title: botAgent.title || settings.botName || "Vesper",
+            contextUsage: primaryBotUsage,
           }
         : null,
     botChats,

@@ -22,6 +22,7 @@ import {
   readCommanderThreadMessages,
   resolveCommanderThreadByQuery,
   resolveCommanderThreadForProject,
+  resolveThreadContextUsage,
 } from "../server/bot-manager";
 import { buildPersonalBotSystemPrompt } from "../server/bot-tools";
 import { mergeThreadFeedBlocks } from "../shared/activity-summary";
@@ -649,5 +650,108 @@ describe("Project Threads & Auto-Routing", () => {
     const prompt = buildPersonalBotSystemPrompt(DEFAULT_PERSONAL_BOT_SETTINGS);
     assert.match(prompt, /personal_bot_thread_read/);
     assert.match(prompt, /Cross-thread from Inbox/);
+  });
+
+  it("resolves live context usage and falls back to Pi session JSONL tail (both filename and header id)", async () => {
+    const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "pb-pi-usage-"));
+    try {
+      const botCwd = "/tmp/fake-vesper-bot";
+      const sessionDir = path.join(tmpRoot, "--tmp-fake-vesper-bot--");
+      await fs.mkdir(sessionDir, { recursive: true });
+
+      // Direct filename match
+      await fs.writeFile(
+        path.join(sessionDir, "2026-12-09T08-00-47-901Z_sess-direct.jsonl"),
+        [
+          JSON.stringify({ type: "session", version: 3, id: "sess-direct", cwd: botCwd }),
+          JSON.stringify({ type: "message", message: { role: "user", content: "hi" } }),
+          JSON.stringify({
+            type: "message",
+            message: {
+              role: "assistant",
+              usage: { input: 3000, output: 500, cacheRead: 74112, totalTokens: 77612 },
+            },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      // Grafted/migrated file whose header `id` differs from filename suffix
+      await fs.writeFile(
+        path.join(sessionDir, "2026-12-09T11-53-35-216Z_old-file-id.jsonl"),
+        [
+          JSON.stringify({ type: "session", version: 3, id: "sess-grafted", cwd: botCwd }),
+          JSON.stringify({
+            type: "message",
+            message: {
+              role: "assistant",
+              usage: { input: 3916, output: 538, cacheRead: 322019, cacheWrite: 0 },
+            },
+          }),
+        ].join("\n") + "\n",
+      );
+
+      const modelMax = new Map<string, number>([["pi::magpie/group/neon", 400_000]]);
+
+      // 1. Live Paseo lastUsage takes precedence
+      const liveUsage = await resolveThreadContextUsage(
+        {
+          provider: "pi",
+          model: "magpie/group/neon",
+          cwd: botCwd,
+          runtimeInfo: { sessionId: "sess-direct", model: "magpie/group/neon" },
+          lastUsage: {
+            contextWindowUsedTokens: 336_473,
+            contextWindowMaxTokens: 400_000,
+            totalCostUsd: 12.34,
+          },
+        },
+        modelMax,
+        tmpRoot,
+      );
+      assert.ok(liveUsage);
+      assert.equal(liveUsage.source, "live");
+      assert.equal(liveUsage.usedTokens, 336_473);
+      assert.equal(liveUsage.maxTokens, 400_000);
+      assert.equal(liveUsage.percentage, 84);
+      assert.equal(liveUsage.totalCostUsd, 12.34);
+
+      // 2. Migrated/hibernated Pi thread without live lastUsage falls back to direct JSONL tail
+      const directFallback = await resolveThreadContextUsage(
+        {
+          provider: "pi",
+          model: "magpie/group/neon",
+          cwd: botCwd,
+          runtimeInfo: { sessionId: "sess-direct", model: "magpie/group/neon" },
+          lastUsage: undefined,
+        },
+        modelMax,
+        tmpRoot,
+      );
+      assert.ok(directFallback);
+      assert.equal(directFallback.source, "session");
+      assert.equal(directFallback.usedTokens, 77_612);
+      assert.equal(directFallback.maxTokens, 400_000);
+      assert.equal(directFallback.percentage, 19);
+
+      // 3. Grafted Pi session falls back via line-1 header id match
+      const graftedFallback = await resolveThreadContextUsage(
+        {
+          provider: "pi",
+          model: "magpie/group/neon",
+          cwd: botCwd,
+          runtimeInfo: { sessionId: "sess-grafted", model: "magpie/group/neon" },
+          lastUsage: undefined,
+        },
+        modelMax,
+        tmpRoot,
+      );
+      assert.ok(graftedFallback);
+      assert.equal(graftedFallback.source, "session");
+      assert.equal(graftedFallback.usedTokens, 326_473);
+      assert.equal(graftedFallback.maxTokens, 400_000);
+      assert.equal(graftedFallback.percentage, 82);
+    } finally {
+      await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined);
+    }
   });
 });

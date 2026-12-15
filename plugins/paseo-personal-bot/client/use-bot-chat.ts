@@ -109,7 +109,12 @@ function sameAgentSnapshot(
     prev.model === next.model &&
     prev.thinkingOptionId === next.thinkingOptionId &&
     prev.updatedAt === next.updatedAt &&
-    (prev.pendingPermissions?.length ?? 0) === (next.pendingPermissions?.length ?? 0)
+    (prev.pendingPermissions?.length ?? 0) === (next.pendingPermissions?.length ?? 0) &&
+    (prev.lastUsage?.contextWindowUsedTokens ?? null) ===
+      (next.lastUsage?.contextWindowUsedTokens ?? null) &&
+    (prev.lastUsage?.contextWindowMaxTokens ?? null) ===
+      (next.lastUsage?.contextWindowMaxTokens ?? null) &&
+    (prev.lastUsage?.totalCostUsd ?? null) === (next.lastUsage?.totalCostUsd ?? null)
   );
 }
 

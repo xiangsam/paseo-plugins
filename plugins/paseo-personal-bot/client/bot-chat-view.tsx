@@ -21,6 +21,15 @@ import {
 } from "../shared/contracts";
 import { formatStatusLabel, resolveStatusColor } from "./dispatch-card";
 import {
+  ContextRingIcon,
+  ContextUsagePopoverContent,
+  formatContextShortLabel,
+  formatContextSummaryLine,
+  mergeLiveContextUsage,
+  resolveContextColor,
+  type ThreadContextOverviewItem,
+} from "./context-meter";
+import {
   PermissionRequestCard,
   type PendingPermissionLike,
 } from "./question-permission-card";
@@ -2002,6 +2011,9 @@ const BotComposer = memo(function BotComposer({
   placeholderOverride,
   targetOptions,
   selectedTargetId,
+  contextTargetItem,
+  allThreadContextItems,
+  onSelectThread,
   onSelectTarget,
   onClearReplyQuote,
   onSend,
@@ -2032,6 +2044,9 @@ const BotComposer = memo(function BotComposer({
   placeholderOverride?: string;
   targetOptions?: readonly InboxTargetOption[];
   selectedTargetId?: string | null;
+  contextTargetItem?: ThreadContextOverviewItem | null;
+  allThreadContextItems?: readonly ThreadContextOverviewItem[];
+  onSelectThread?: (agentId: string) => void;
   onSelectTarget?: (agentId: string | null) => void;
   onClearReplyQuote: () => void;
   onSend: (
@@ -2071,11 +2086,11 @@ const BotComposer = memo(function BotComposer({
   const [dismissedMentionKey, setDismissedMentionKey] = useState<string | null>(null);
   const [mentionHighlightIdx, setMentionHighlightIdx] = useState<number>(0);
   const [composerFocused, setComposerFocused] = useState(false);
-  const [openMenu, setOpenMenu] = useState<"none" | "model" | "thinking" | "settings">("none");
+  const [openMenu, setOpenMenu] = useState<"none" | "model" | "thinking" | "settings" | "context">("none");
   const [mobileModelCameFromSettings, setMobileModelCameFromSettings] = useState(false);
 
   const openPickerMenu = useCallback(
-    (target: "model" | "thinking" | "settings") => {
+    (target: "model" | "thinking" | "settings" | "context") => {
       if (Platform.OS !== "web" || compact) {
         Keyboard.dismiss();
       }
@@ -2706,6 +2721,51 @@ const BotComposer = memo(function BotComposer({
         </View>
       ) : null}
 
+      {useFloatingPopover && openMenu === "context" ? (
+        <View
+          testID="pb-context-usage-popover"
+          style={[
+            {
+              position: "absolute",
+              bottom: "100%",
+              right: 0,
+              marginBottom: 8,
+              width: 300,
+              maxWidth: "100%",
+              borderRadius: 14,
+              borderWidth: 1,
+              borderColor: isDarkSurfaceColor(theme.colors.surface0)
+                ? "rgba(255, 255, 255, 0.08)"
+                : withColorAlpha(theme.colors.border, 0.72),
+              backgroundColor: withColorAlpha(
+                theme.colors.surface1,
+                isDarkSurfaceColor(theme.colors.surface0) ? 0.84 : 0.94,
+              ),
+              zIndex: 50,
+              overflow: "hidden",
+            },
+            Platform.OS === "web"
+              ? ({
+                  backdropFilter: "blur(24px) saturate(165%)",
+                  WebkitBackdropFilter: "blur(24px) saturate(165%)",
+                  boxShadow: isDarkSurfaceColor(theme.colors.surface0)
+                    ? "0 12px 34px rgba(0, 0, 0, 0.42), inset 0 0.5px 0 rgba(255, 255, 255, 0.08)"
+                    : "0 10px 28px rgba(15, 23, 42, 0.14), inset 0 0.5px 0 rgba(255, 255, 255, 0.8)",
+                } as Record<string, unknown>)
+              : null,
+          ]}
+        >
+          <ContextUsagePopoverContent
+            theme={theme}
+            t={t}
+            targetItem={contextTargetItem ?? null}
+            allItems={allThreadContextItems ?? []}
+            onSelectThread={onSelectThread}
+            onClose={() => setOpenMenu("none")}
+          />
+        </View>
+      ) : null}
+
       {showAtMentionPopover ? (
         <View
           testID="pb-at-mention-popover"
@@ -2851,7 +2911,9 @@ const BotComposer = memo(function BotComposer({
           title={
             openMenu === "model"
               ? t("modelModalTitle")
-              : t("agentSettingsTitle")
+              : openMenu === "context"
+                ? t("contextUsageTitle")
+                : t("agentSettingsTitle")
           }
           icon={
             openMenu === "model" ? (
@@ -2875,7 +2937,16 @@ const BotComposer = memo(function BotComposer({
               gap: 0,
             }}
           >
-            {openMenu === "model" ? (
+            {openMenu === "context" ? (
+              <ContextUsagePopoverContent
+                theme={theme}
+                t={t}
+                targetItem={contextTargetItem ?? null}
+                allItems={allThreadContextItems ?? []}
+                onSelectThread={onSelectThread}
+                onClose={() => setOpenMenu("none")}
+              />
+            ) : openMenu === "model" ? (
               <View style={{ flex: 1, minHeight: 0 }}>
                 {mobileModelCameFromSettings ? (
                   <Pressable
@@ -3333,6 +3404,70 @@ const BotComposer = memo(function BotComposer({
           </View>
 
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {contextTargetItem || (allThreadContextItems && allThreadContextItems.length > 0) ? (() => {
+              const ctxUsage = contextTargetItem?.usage ?? null;
+              const ctxPct =
+                typeof ctxUsage?.percentage === "number" ? ctxUsage.percentage : null;
+              const ctxShort = formatContextShortLabel(ctxUsage);
+              const ctxSummary = formatContextSummaryLine(ctxUsage);
+              const ctxWarnColor =
+                ctxPct !== null && ctxPct >= 70
+                  ? resolveContextColor(ctxPct, theme)
+                  : theme.colors.foregroundMuted;
+              return (
+                <Pressable
+                  testID="pb-context-window-meter"
+                  onPress={() => openPickerMenu("context")}
+                  accessibilityLabel={
+                    ctxSummary
+                      ? `${t("contextUsageTitle")}: ${ctxSummary}`
+                      : t("contextUsageTitle")
+                  }
+                  {...(Platform.OS === "web"
+                    ? ({
+                        title: ctxSummary
+                          ? `${contextTargetItem?.title ? `${contextTargetItem.title} · ` : ""}${ctxSummary}`
+                          : t("contextUsageTitle"),
+                      } as Record<string, unknown>)
+                    : {})}
+                  style={({ pressed }) => ({
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 5,
+                    height: 28,
+                    paddingHorizontal: ctxShort ? 8 : 6,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor:
+                      openMenu === "context"
+                        ? theme.colors.accent
+                        : ctxPct !== null && ctxPct >= 70
+                          ? withColorAlpha(ctxWarnColor, 0.42)
+                          : withColorAlpha(theme.colors.border, 0.72),
+                    backgroundColor:
+                      openMenu === "context" || pressed
+                        ? theme.colors.surface2
+                        : ctxPct !== null && ctxPct >= 70
+                          ? withColorAlpha(ctxWarnColor, 0.1)
+                          : "transparent",
+                  })}
+                >
+                  <ContextRingIcon percentage={ctxPct} size={14} strokeWidth={2} theme={theme} />
+                  {ctxShort ? (
+                    <Text
+                      style={{
+                        color: ctxWarnColor,
+                        fontSize: 11.5,
+                        fontWeight: ctxPct !== null && ctxPct >= 70 ? "600" : "500",
+                        fontVariant: ["tabular-nums"],
+                      }}
+                    >
+                      {ctxShort}
+                    </Text>
+                  ) : null}
+                </Pressable>
+              );
+            })() : null}
             {isRunning && canSendNow ? (
               <Pressable
                 onPress={() => submit(false)}
@@ -4317,6 +4452,78 @@ export function BotChatView({
     [onOpenFile],
   );
 
+  const allThreadContextItems = useMemo<ThreadContextOverviewItem[]>(() => {
+    const liveUsageById = new Map<
+      string,
+      NonNullable<BotChatState["agent"]>["lastUsage"]
+    >();
+    if (chat.agent?.id && chat.agent.lastUsage) {
+      liveUsageById.set(chat.agent.id, chat.agent.lastUsage);
+    }
+    if (unifiedSiblingFeeds) {
+      for (const feed of unifiedSiblingFeeds) {
+        if (feed.agent?.id && feed.agent.lastUsage) {
+          liveUsageById.set(feed.agent.id, feed.agent.lastUsage);
+        }
+      }
+    }
+    const effectiveTargetId =
+      isInboxView && inboxTargetAgentId
+        ? inboxTargetAgentId
+        : activeBotAgentId;
+    const threads = availableThreads ?? [];
+    if (threads.length === 0 && activeThread) {
+      const merged = mergeLiveContextUsage(
+        liveUsageById.get(activeThread.agentId),
+        activeThread.contextUsage,
+      );
+      return [
+        {
+          agentId: activeThread.agentId,
+          title:
+            activeThread.threadKind === "general"
+              ? t("threadGeneralLabel" as never)
+              : activeThread.title || activeThread.projectName || "Thread",
+          isGeneral: activeThread.threadKind === "general",
+          isActive: true,
+          isTarget: true,
+          usage: merged,
+        },
+      ];
+    }
+    return threads.map((th) => {
+      const isGeneral = th.threadKind === "general";
+      return {
+        agentId: th.agentId,
+        title: isGeneral
+          ? t("threadGeneralLabel" as never)
+          : th.title || th.projectName || "Thread",
+        isGeneral,
+        isActive: th.agentId === activeBotAgentId,
+        isTarget: th.agentId === effectiveTargetId,
+        usage: mergeLiveContextUsage(liveUsageById.get(th.agentId), th.contextUsage),
+      };
+    });
+  }, [
+    activeBotAgentId,
+    activeThread,
+    availableThreads,
+    chat.agent,
+    inboxTargetAgentId,
+    isInboxView,
+    t,
+    unifiedSiblingFeeds,
+  ]);
+
+  const contextTargetItem = useMemo<ThreadContextOverviewItem | null>(() => {
+    return (
+      allThreadContextItems.find((item) => item.isTarget) ??
+      allThreadContextItems.find((item) => item.isActive) ??
+      allThreadContextItems[0] ??
+      null
+    );
+  }, [allThreadContextItems]);
+
   const handleComposerSend = useCallback(
     (
       text: string,
@@ -5009,6 +5216,9 @@ export function BotChatView({
         hasQueuedItems={queuedItems.length > 0}
         targetOptions={isInboxView ? inboxTargetOptions : undefined}
         selectedTargetId={isInboxView ? inboxTargetAgentId : undefined}
+        contextTargetItem={contextTargetItem}
+        allThreadContextItems={allThreadContextItems}
+        onSelectThread={onSelectThread}
         onSelectTarget={isInboxView ? setInboxTargetAgentId : undefined}
         placeholderOverride={
           isFocusedSubThread && focusedThreadTitle

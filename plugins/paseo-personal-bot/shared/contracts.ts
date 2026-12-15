@@ -338,6 +338,18 @@ export const HubProjectItemSchema = z.object({
 });
 export type HubProjectItem = z.infer<typeof HubProjectItemSchema>;
 
+export const ThreadContextUsageSchema = z.object({
+  usedTokens: z.number().nonnegative().nullable().optional(),
+  maxTokens: z.number().positive().nullable().optional(),
+  percentage: z.number().min(0).max(100).nullable().optional(),
+  totalCostUsd: z.number().nonnegative().nullable().optional(),
+  inputTokens: z.number().nonnegative().nullable().optional(),
+  cachedInputTokens: z.number().nonnegative().nullable().optional(),
+  outputTokens: z.number().nonnegative().nullable().optional(),
+  source: z.enum(["live", "session"]).optional(),
+});
+export type ThreadContextUsage = z.infer<typeof ThreadContextUsageSchema>;
+
 export const BotChatThreadSchema = z.object({
   agentId: z.string(),
   workspaceId: z.string(),
@@ -350,6 +362,7 @@ export const BotChatThreadSchema = z.object({
   threadKind: BotThreadKindSchema.default("general"),
   projectKey: z.string().nullable().optional(),
   projectName: z.string().nullable().optional(),
+  contextUsage: ThreadContextUsageSchema.nullable().optional(),
 });
 export type BotChatThread = z.infer<typeof BotChatThreadSchema>;
 
@@ -393,6 +406,7 @@ export const getHubStateRpc = defineRpc({
         status: z.string(),
         provider: z.string(),
         title: z.string(),
+        contextUsage: ThreadContextUsageSchema.nullable().optional(),
       })
       .nullable(),
     botChats: z.array(BotChatThreadSchema),

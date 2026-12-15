@@ -33,6 +33,7 @@ import {
   type ComposerInsertRequest,
   type FailedSendState,
 } from "./bot-chat-view";
+import { mergeLiveContextUsage } from "./context-meter";
 import type { ComposerAttachmentsPayload } from "./composer-attachments";
 import type { PendingPreviewImage } from "./user-image-strip";
 import { FilePreviewModal, type FilePreviewRequest } from "./file-preview-modal";
@@ -502,6 +503,35 @@ export function PersonalBotHubScreen({
     tab,
     unifiedFeedCountSig,
   ]);
+
+  const botThreadsWithLiveUsage = useMemo(() => {
+    const liveById = new Map<string, NonNullable<typeof chat.agent>["lastUsage"]>();
+    if (chat.agent?.id && chat.agent.lastUsage) {
+      liveById.set(chat.agent.id, chat.agent.lastUsage);
+    }
+    for (const feed of unifiedFeeds.feeds) {
+      if (feed.agent?.id && feed.agent.lastUsage) {
+        liveById.set(feed.agent.id, feed.agent.lastUsage);
+      }
+    }
+    if (liveById.size === 0) return botThreads;
+    let changed = false;
+    const next = botThreads.map((th) => {
+      const live = liveById.get(th.agentId);
+      if (!live) return th;
+      const merged = mergeLiveContextUsage(live, th.contextUsage);
+      if (
+        merged?.usedTokens === th.contextUsage?.usedTokens &&
+        merged?.maxTokens === th.contextUsage?.maxTokens &&
+        merged?.percentage === th.contextUsage?.percentage
+      ) {
+        return th;
+      }
+      changed = true;
+      return { ...th, contextUsage: merged };
+    });
+    return changed ? next : botThreads;
+  }, [botThreads, chat.agent, unifiedFeeds.feeds]);
 
   const threadMetricsMap = useMemo(
     () =>
@@ -1255,7 +1285,7 @@ export function PersonalBotHubScreen({
               <ThreadsCardContent
                 theme={theme}
                 t={t as unknown as (key: never) => string}
-                threads={botThreads}
+                threads={botThreadsWithLiveUsage}
                 activeThreadId={activeBotAgentId}
                 workers={data?.dispatchedWorkers ?? []}
                 workspaces={data?.workspaces ?? []}
@@ -2119,7 +2149,7 @@ export function PersonalBotHubScreen({
         onClose={() => setThreadsSheetOpen(false)}
         theme={theme}
         t={t as unknown as (key: never) => string}
-        threads={botThreads}
+        threads={botThreadsWithLiveUsage}
         activeThreadId={activeBotAgentId}
         workers={data?.dispatchedWorkers ?? []}
         workspaces={data?.workspaces ?? []}
