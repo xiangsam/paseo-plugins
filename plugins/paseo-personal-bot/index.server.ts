@@ -9,6 +9,7 @@ import {
   BOT_HANDOFF_ID_LABEL,
   BOT_RISK_LEVEL_LABEL,
   BOT_ROLE_COMMANDER,
+  BOT_ROLE_HOUSEKEEPER,
   BOT_ROLE_LABEL,
   BOT_TASK_TITLE_LABEL,
   DEFAULT_PERSONAL_BOT_SETTINGS,
@@ -51,6 +52,7 @@ import {
   createCommanderChat,
   discoverRunningRemoteWorkers,
   ensureCommanderBot,
+  ensureHousekeeperAgent,
   ensureProjectThread,
   getCommanderThreadMeta,
   inspectWorkerAcrossHosts,
@@ -61,8 +63,10 @@ import {
   resolveProjectNameForWorker,
 } from "./server/bot-manager";
 import {
+  buildHousekeeperSystemPrompt,
   buildPersonalBotSystemPrompt,
   createPersonalBotTools,
+  HOUSEKEEPER_TOOL_NAMES,
 } from "./server/bot-tools";
 import {
   buildFinalPromptWithAttachments,
@@ -168,6 +172,10 @@ export default function contribute(server: PluginServerContext) {
         delayMs,
         nowMs,
       ),
+    resolveArchiveAgentId: async (paseo, settings) => {
+      const hk = await ensureHousekeeperAgent(paseo, settings);
+      return hk.agentId;
+    },
     sendWakePrompt: async (paseo, settings, botAgentId, prompt) => {
       await waker.enqueueIdleAction(
         paseo,
@@ -180,10 +188,24 @@ export default function contribute(server: PluginServerContext) {
     },
   });
   const commanderTools = createPersonalBotTools(readSettings, bridge, workerMonitor);
+  const housekeeperTools = commanderTools.filter((tool) => HOUSEKEEPER_TOOL_NAMES.has(tool.name));
 
   cleanups.push(
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
-      if (request.labels?.[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER) {
+      const role = request.labels?.[BOT_ROLE_LABEL];
+      if (role === BOT_ROLE_HOUSEKEEPER) {
+        const [settings, projects] = await Promise.all([
+          readSettings(),
+          readProjects().catch(() => null),
+        ]);
+        const prompt = buildHousekeeperSystemPrompt(settings, projects?.content);
+        return {
+          ...request,
+          appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt],
+          tools: [...request.tools, ...housekeeperTools],
+        };
+      }
+      if (role !== BOT_ROLE_COMMANDER) {
         return;
       }
       const [settings, memory, projects, knownHosts] = await Promise.all([
@@ -256,6 +278,7 @@ export default function contribute(server: PluginServerContext) {
       const snapshot = refreshed?.agent;
       if (
         snapshot?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER ||
+        snapshot?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_HOUSEKEEPER ||
         snapshot?.archivedAt ||
         isDelegatedSubagent(snapshot)
       ) {
@@ -547,6 +570,7 @@ export default function contribute(server: PluginServerContext) {
       const snapshot = refreshed?.agent;
       if (
         snapshot?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER ||
+        snapshot?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_HOUSEKEEPER ||
         snapshot?.archivedAt ||
         isDelegatedSubagent(snapshot)
       ) {

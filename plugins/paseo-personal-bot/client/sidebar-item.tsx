@@ -11,6 +11,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Animated, Easing, Platform, Pressable, Text, View } from "react-native";
 import {
   BOT_ROLE_COMMANDER,
+  BOT_ROLE_HOUSEKEEPER,
   BOT_ROLE_LABEL,
   getDelegatedParentAgentId,
   getHubStateRpc,
@@ -98,6 +99,8 @@ function classifyAgentSnapshot(
   const delegatedParentId = isDelegatedChild ? getDelegatedParentAgentId(a) : null;
 
   const labels = a.labels ?? {};
+  // Silent background Housekeeper runs completely invisibly — never counted as Commander or Worker.
+  if (labels[BOT_ROLE_LABEL] === BOT_ROLE_HOUSEKEEPER) return null;
   const isCommander = !isDelegatedChild && labels[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER;
   // Unified ownership: count ALL active non-commander, non-subagent sessions when running
   // or waiting for approval so the sidebar reflects full reality across all hosts.

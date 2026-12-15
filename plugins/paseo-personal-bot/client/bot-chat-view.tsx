@@ -3843,6 +3843,7 @@ export function BotChatView({
     if (isInboxView) {
       const pendingDispatchesByThread = new Map<string, DispatchCardData[]>();
       const pendingWakeByThread = new Map<string, string>();
+      const silentArchiveSweepByThread = new Set<string>();
       const result: InboxFoldedBlock[] = [];
 
       const formatWakeTag = (wake: NonNullable<ReturnType<typeof parseSystemWakeBanner>>): string => {
@@ -3915,6 +3916,12 @@ export function BotChatView({
         if (b.kind === "user") {
           const wake = parseSystemWakeBanner(b.text);
           if (wake) {
+            if (wake.isArchiveSweep) {
+              silentArchiveSweepByThread.add(threadKey);
+              pendingWakeByThread.delete(threadKey);
+              continue;
+            }
+            silentArchiveSweepByThread.delete(threadKey);
             if (!shouldFoldSystemWakeIntoDispatch(wake) || !pendingDispatchesByThread.has(threadKey)) {
               pendingWakeByThread.set(threadKey, formatWakeTag(wake));
             }
@@ -3922,6 +3929,7 @@ export function BotChatView({
           }
           // Real user message — discard stale wake tags from prior failed wakes,
           // and flush any orphan pending dispatches for this thread as a bubble first
+          silentArchiveSweepByThread.delete(threadKey);
           const rawOrphans = pendingDispatchesByThread.get(threadKey);
           const orphanWake = pendingWakeByThread.get(threadKey);
           pendingDispatchesByThread.delete(threadKey);
@@ -3967,6 +3975,12 @@ export function BotChatView({
           }
           const wakeTag = pendingWakeByThread.get(threadKey);
           pendingWakeByThread.delete(threadKey);
+          const wasSilentArchiveSweep = silentArchiveSweepByThread.delete(threadKey);
+          // Hide historical pure archive-sweep housekeeping replies from Unified Inbox so
+          // routine cleanup never drowns out real tasks and pending-decision bubbles.
+          if (wasSilentArchiveSweep && dispatches.length === 0) {
+            continue;
+          }
           result.push({
             ...b,
             ...(dispatches.length > 0 ? { attachedDispatches: dispatches } : {}),
@@ -3995,7 +4009,33 @@ export function BotChatView({
 
       return result;
     }
-    return raw.filter((b) => !(b.kind === "dispatch" && isNoisyInterruptedDispatch(b.data)));
+    // Single-thread view: also hide historical pure archive-sweep housekeeping turns
+    // (their wake banner, tool activity, and "无需回复" summary) so `#project` threads
+    // stay focused on real work.
+    const singleResult: InboxFoldedBlock[] = [];
+    let skippingArchiveSweepTurn = false;
+    for (const b of raw) {
+      if (b.kind === "dispatch" && isNoisyInterruptedDispatch(b.data)) continue;
+      if (b.kind === "user") {
+        const wake = parseSystemWakeBanner(b.text);
+        if (wake?.isArchiveSweep) {
+          skippingArchiveSweepTurn = true;
+          continue;
+        }
+        skippingArchiveSweepTurn = false;
+        singleResult.push(b);
+        continue;
+      }
+      if (skippingArchiveSweepTurn) {
+        if (b.kind === "activity_group") continue;
+        if (b.kind === "assistant") {
+          skippingArchiveSweepTurn = false;
+          continue;
+        }
+      }
+      singleResult.push(b);
+    }
+    return singleResult;
   }, [activeBotAgentId, activeThread?.title, botName, chat.entries, isInboxView, isUnifiedInbox, t, unifiedSiblingFeeds]);
 
   // Structural sharing across recomputes: every streaming delta (or hub poll) rebuilds the

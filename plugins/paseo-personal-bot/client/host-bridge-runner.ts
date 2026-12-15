@@ -6,6 +6,7 @@ import {
   BOT_DISPATCHED_BY_LABEL,
   BOT_RISK_LEVEL_LABEL,
   BOT_ROLE_COMMANDER,
+  BOT_ROLE_HOUSEKEEPER,
   BOT_ROLE_LABEL,
   BOT_TASK_TITLE_LABEL,
   getDelegatedParentAgentId,
@@ -140,6 +141,7 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
           !a.archivedAt &&
           !a.background &&
           a.labels?.[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER &&
+          a.labels?.[BOT_ROLE_LABEL] !== BOT_ROLE_HOUSEKEEPER &&
           !isDelegatedSubagent(a),
       );
 
@@ -591,8 +593,11 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
     const workspaceId = snap?.workspaceId ?? null;
     let alreadyArchived = false;
     if (snap) {
-      if (snap.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER) {
-        return { archived: false, error: "Refusing to archive Vesper commander session via archive_agent." };
+      if (
+        snap.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER ||
+        snap.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_HOUSEKEEPER
+      ) {
+        return { archived: false, error: "Refusing to archive Vesper internal system session via archive_agent." };
       }
       if (snap.archivedAt) {
         alreadyArchived = true;
@@ -658,7 +663,8 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
           (a) =>
             a.workspaceId === workspaceId &&
             !a.archivedAt &&
-            a.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER,
+            (a.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER ||
+              a.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_HOUSEKEEPER),
         );
         const remainingInWs = allAgents.filter(
           (a) => a.workspaceId === workspaceId && !a.archivedAt && a.id !== agentId,

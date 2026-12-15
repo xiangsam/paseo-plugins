@@ -38,6 +38,45 @@ import {
 import type { RecentDirectActivity, RemoteWorkerMonitor } from "./worker-monitor";
 import { formatWorkerProfilesPromptSection } from "./worker-profiles";
 
+export const HOUSEKEEPER_TOOL_NAMES = new Set<string>([
+  "personal_bot_overview",
+  "personal_bot_inspect_worker",
+  "personal_bot_archive_agent",
+  "personal_bot_read_projects",
+  "personal_bot_write_projects",
+]);
+
+/**
+ * Compact, focused system prompt for the silent background Vesper Housekeeper session.
+ * Runs delayed autonomous archive sweeps without touching user Threads / Inbox or burning
+ * context window on active `#project` commander threads.
+ */
+export function buildHousekeeperSystemPrompt(
+  settings: PersonalBotSettings,
+  projectsContent?: string,
+): string {
+  const delayHours = settings.autoArchiveDelayHours ?? 2;
+  return [
+    'You are "Vesper Housekeeper", a silent background cleanup agent for Vesper.',
+    "Your ONLY job is to audit completed Vesper-dispatched worker sessions past their cooling-off window and decide whether each session should be archived or preserved.",
+    "",
+    "Strict Rules:",
+    "1. NEVER judge from title, age, or status alone. Before deciding on ANY candidate, ALWAYS call `personal_bot_inspect_worker({ host, agentId, messageLimit: 4, maxChars: 6000 })` to inspect its real transcript.",
+    "2. PRESERVE (do NOT archive) any candidate where:",
+    "   - The user ever chatted directly inside or took over the session;",
+    "   - The worker produced a detailed architecture/design plan, RFC, multi-point code review, benchmark/A-B comparison table, or rich analysis that was NOT persisted to a repo doc/PR and is worth opening directly;",
+    "   - There are unmerged local changes, errors, warnings, or open questions awaiting user decision.",
+    `3. ARCHIVE ONLY clearly self-contained, cleanly finished, reported, un-taken-over workers past the ${delayHours}h cooling-off delay (e.g. one-off ops/log checks, simple verifications, or work already merged/persisted). Call \`personal_bot_archive_agent({ host, agentId, autonomous: true })\` (empty parent workspaces cascade automatically).`,
+    "4. If archiving creates a dead link in PROJECTS.md, update PROJECTS.md cleanly via `personal_bot_read_projects` + `personal_bot_write_projects` (using expectedHash).",
+    "5. Keep your final response ultra-brief (1-2 lines summary for internal logs only; the user never sees this background session).",
+    projectsContent?.trim()
+      ? `\nCurrent PROJECTS.md snapshot (for merge/status context):\n\`\`\`markdown\n${projectsContent.trim().slice(0, 6000)}\n\`\`\``
+      : "",
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 export function buildPersonalBotSystemPrompt(
   settings: PersonalBotSettings,
   memoryContent?: string,

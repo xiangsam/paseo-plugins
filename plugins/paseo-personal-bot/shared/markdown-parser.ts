@@ -332,6 +332,8 @@ export function parsePaseoDeepLink(url: string): PaseoDeepLinkTarget | null {
 export interface ParsedSystemWakeBanner {
   kind: "worker" | "sync" | "heartbeat" | "routine";
   summary: string;
+  /** True when a heartbeat wake is strictly delayed autonomous archive housekeeping (zero decisions/errors). */
+  isArchiveSweep?: boolean;
 }
 
 /**
@@ -424,6 +426,10 @@ export function parseSystemWakeBanner(rawText: string): ParsedSystemWakeBanner |
     };
   }
   if (firstLine.startsWith("[Proactive Chief-of-Staff Heartbeat")) {
+    const isArchiveSweep =
+      trimmed.includes("Autonomous Archive Review") &&
+      !trimmed.includes("Uninvestigated Error Sessions:") &&
+      !trimmed.includes("Open items under PROJECTS.md -> Needs Your Call");
     const bullets = trimmed
       .split("\n")
       .slice(1)
@@ -435,6 +441,7 @@ export function parseSystemWakeBanner(rawText: string): ParsedSystemWakeBanner |
     return {
       kind: "heartbeat",
       summary: lead ? `${lead}${extra}` : "",
+      ...(isArchiveSweep ? { isArchiveSweep: true } : {}),
     };
   }
   if (firstLine.startsWith("[Scheduled Routine:")) {

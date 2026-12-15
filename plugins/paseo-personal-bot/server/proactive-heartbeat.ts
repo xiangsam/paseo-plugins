@@ -116,6 +116,15 @@ export interface ProactiveHeartbeatOptions {
     fallbackBotAgentId: string,
   ) => Promise<string | null>;
   /**
+   * Optional silent background housekeeper agent resolver for delayed autonomous archive
+   * sweeps. When provided, archive candidates execute inside this dedicated invisible session
+   * so routine cleanup NEVER pollutes user Threads / Inbox or eats project-thread context.
+   */
+  resolveArchiveAgentId?: (
+    paseo: PaseoApi,
+    settings: PersonalBotSettings,
+  ) => Promise<string | null>;
+  /**
    * Optional ownership predicate. Only Vesper-managed / handed-off sessions are eligible for
    * proactive failed-worker triage; direct user sessions stay completely silent.
    */
@@ -327,6 +336,9 @@ export class ProactiveHeartbeat {
     projectName: string,
     fallbackBotAgentId: string,
   ) => Promise<string | null>;
+  private readonly resolveArchiveAgentIdFn:
+    | ((paseo: PaseoApi, settings: PersonalBotSettings) => Promise<string | null>)
+    | null;
   private readonly isManagedSessionFn: ((hostId: string, agentId: string) => boolean) | null;
   private readonly checkArchiveCandidateFn:
     | ((input: {
@@ -420,6 +432,7 @@ export class ProactiveHeartbeat {
         ).catch(() => null);
         return routed?.agentId ?? null;
       });
+    this.resolveArchiveAgentIdFn = options?.resolveArchiveAgentId ?? null;
     this.isManagedSessionFn = options?.isManagedSession ?? null;
     this.checkArchiveCandidateFn = options?.checkArchiveCandidate ?? null;
   }
@@ -490,9 +503,12 @@ export class ProactiveHeartbeat {
         return { triggered: false, staleDecisions: [], failedWorkers: [], archiveCandidates: [] };
       }
 
-      // Never interrupt Personal Bot while it is actively mid-turn
       const botStatus = String(hub.bot.status ?? "");
-      if (botStatus === "running" || botStatus === "initializing" || botStatus === "waiting") {
+      const botIsBusy =
+        botStatus === "running" || botStatus === "initializing" || botStatus === "waiting";
+      // If we don't have an independent background housekeeper, skip the whole tick while
+      // Personal Bot is actively streaming so we never interrupt a live commander turn.
+      if (botIsBusy && !this.resolveArchiveAgentIdFn) {
         return { triggered: false, staleDecisions: [], failedWorkers: [], archiveCandidates: [] };
       }
 
@@ -698,9 +714,11 @@ export class ProactiveHeartbeat {
       };
 
       for (const d of staleDecisions) {
+        if (botIsBusy) continue;
         pushDelivery(hub.bot.agentId, { decision: d });
       }
       for (const fw of failedWorkers) {
+        if (botIsBusy) continue;
         let targetId = hub.bot.agentId;
         if (fw.projectName) {
           const routedId = await this.resolveProjectBotAgentIdFn(
@@ -713,18 +731,32 @@ export class ProactiveHeartbeat {
         }
         pushDelivery(targetId, { failedWorker: fw });
       }
-      for (const ac of cappedArchiveCandidates) {
-        let targetId = hub.bot.agentId;
-        if (ac.projectName) {
-          const routedId = await this.resolveProjectBotAgentIdFn(
+      if (cappedArchiveCandidates.length > 0) {
+        if (this.resolveArchiveAgentIdFn) {
+          const housekeeperId = await this.resolveArchiveAgentIdFn(
             this.livePaseo,
             settings,
-            ac.projectName,
-            hub.bot.agentId,
           ).catch(() => null);
-          if (routedId) targetId = routedId;
+          if (housekeeperId) {
+            for (const ac of cappedArchiveCandidates) {
+              pushDelivery(housekeeperId, { archiveCandidate: ac });
+            }
+          }
+        } else if (!botIsBusy) {
+          for (const ac of cappedArchiveCandidates) {
+            let targetId = hub.bot.agentId;
+            if (ac.projectName) {
+              const routedId = await this.resolveProjectBotAgentIdFn(
+                this.livePaseo,
+                settings,
+                ac.projectName,
+                hub.bot.agentId,
+              ).catch(() => null);
+              if (routedId) targetId = routedId;
+            }
+            pushDelivery(targetId, { archiveCandidate: ac });
+          }
         }
-        pushDelivery(targetId, { archiveCandidate: ac });
       }
 
       const deliveredDecisions: ParsedDecisionItem[] = [];

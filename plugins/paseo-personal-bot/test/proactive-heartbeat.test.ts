@@ -760,4 +760,86 @@ describe("ProactiveHeartbeat (1h-idle decision nudges & autonomous error triage)
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }
   });
+
+  it("routes archive-only sweeps to silent background Housekeeper and tags archive-only wake banners", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pb-hk-route-"));
+    try {
+      const bridge = new MultiHostBridge();
+      const sent: Array<{ targetId: string; prompt: string }> = [];
+      const nowMs = Date.parse("2026-12-15T13:30:00.000Z");
+
+      const hb = new ProactiveHeartbeat(
+        async () => ({ ...DEFAULT_PERSONAL_BOT_SETTINGS, autoArchiveCompletedWorkers: true }),
+        bridge,
+        {
+          statePath: path.join(tmpDir, "hb.json"),
+          projectsBaseDir: tmpDir,
+          now: () => nowMs,
+          readHub: async () => ({
+            bot: { agentId: "bot-inbox", status: "running" },
+            botUpdatedAtMs: nowMs,
+            workspaces: [
+              {
+                hostId: "srv_dev",
+                hostLabel: "dev",
+                id: "wks_1",
+                projectId: "proj_1",
+                projectName: "director_artifact",
+                title: "cleanup-task",
+                directory: "/repo/director_artifact",
+                status: "idle",
+                agentCount: 1,
+                runningCount: 0,
+                attentionCount: 0,
+                primaryAgentId: "ag_old",
+                lastActivityAt: "2026-12-15T06:00:00.000Z",
+                isStale: false,
+                agents: [
+                  {
+                    agentId: "ag_old",
+                    title: "Old one-off check",
+                    provider: "pi/neon",
+                    status: "idle",
+                    updatedAt: "2026-12-15T06:00:00.000Z",
+                    isDispatched: true,
+                    isStale: false,
+                  },
+                ],
+              },
+            ],
+          }),
+          checkArchiveCandidate: () => ({ eligible: true, idleMinutes: 450 }),
+          resolveArchiveAgentId: async () => "bot-housekeeper-silent",
+          resolveProjectBotAgentId: async () => "bot-director-thread",
+          sendWakePrompt: async (_p, _s, targetId, prompt) => {
+            sent.push({ targetId, prompt });
+          },
+        },
+      );
+
+      hb.attachPaseo({} as PaseoApi);
+      try {
+        const res = await hb.tick();
+        assert.equal(res.triggered, true);
+        assert.equal(sent.length, 1);
+        // Routed to silent Housekeeper even while Commander is running — never touches #director_artifact or Inbox!
+        assert.equal(sent[0]!.targetId, "bot-housekeeper-silent");
+
+        const parsedArchiveOnly = parseSystemWakeBanner(sent[0]!.prompt);
+        assert.equal(parsedArchiveOnly?.kind, "heartbeat");
+        assert.equal(parsedArchiveOnly?.isArchiveSweep, true);
+
+        // Decision/error heartbeat prompts are NOT tagged as silent archive sweeps
+        const decisionWake = parseSystemWakeBanner(
+          "[Proactive Chief-of-Staff Heartbeat · Tiered Autonomy]\n\nOpen items under PROJECTS.md -> Needs Your Call (idle >= 60 min):\n- Approve rollout",
+        );
+        assert.equal(decisionWake?.kind, "heartbeat");
+        assert.equal(decisionWake?.isArchiveSweep, undefined);
+      } finally {
+        hb.dispose();
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
 });

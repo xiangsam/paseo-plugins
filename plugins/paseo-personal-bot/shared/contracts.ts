@@ -3,6 +3,7 @@ import { z } from "zod";
 
 export const BOT_ROLE_LABEL = "paseo-personal-bot.role";
 export const BOT_ROLE_COMMANDER = "commander";
+export const BOT_ROLE_HOUSEKEEPER = "housekeeper";
 export const BOT_DISPATCHED_BY_LABEL = "paseo-personal-bot.dispatched-by";
 export const BOT_TASK_TITLE_LABEL = "paseo-personal-bot.task-title";
 export const BOT_RISK_LEVEL_LABEL = "paseo-personal-bot.risk-level";

@@ -8,6 +8,7 @@ import {
   BOT_HANDOFF_ID_LABEL,
   BOT_RISK_LEVEL_LABEL,
   BOT_ROLE_COMMANDER,
+  BOT_ROLE_HOUSEKEEPER,
   BOT_ROLE_LABEL,
   BOT_TASK_TITLE_LABEL,
   BOT_THREAD_KIND_LABEL,
@@ -615,6 +616,91 @@ const inFlightProjectThreads = new Map<
   } | null>
 >();
 
+let inFlightHousekeeperPromise: Promise<{ workspaceId: string; agentId: string }> | null = null;
+
+/**
+ * Ensures a dedicated silent background Housekeeper agent exists inside Vesper's hidden
+ * workspace so delayed autonomous archive sweeps NEVER pollute user Threads / Inbox or
+ * consume precious context window in active `#project` threads.
+ * Automatically rotates the housekeeper session once its context exceeds 65% while idle.
+ */
+export async function ensureHousekeeperAgent(
+  paseo: PaseoApi,
+  settings: PersonalBotSettings,
+): Promise<{ workspaceId: string; agentId: string }> {
+  if (inFlightHousekeeperPromise) return inFlightHousekeeperPromise;
+  const task = (async (): Promise<{ workspaceId: string; agentId: string }> => {
+    const bot = await ensureCommanderBot(paseo, settings);
+    const workspace = paseo.workspaces.ref(bot.workspaceId);
+    const { entries } = await paseo.agents.list({
+      scope: "active",
+      includeBackground: true,
+    } as Parameters<typeof paseo.agents.list>[0]);
+    const existing = entries
+      .map((e) => e.agent)
+      .filter(
+        (a) =>
+          !a.archivedAt &&
+          a.workspaceId === bot.workspaceId &&
+          a.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_HOUSEKEEPER,
+      )
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
+
+    const current = existing[0];
+    if (current) {
+      const status = String(current.status ?? "");
+      const isBusy =
+        status === "running" || status === "initializing" || status === "waiting";
+      const used = current.lastUsage?.contextWindowUsedTokens;
+      const max = current.lastUsage?.contextWindowMaxTokens;
+      const shouldRotate =
+        !isBusy &&
+        typeof used === "number" &&
+        typeof max === "number" &&
+        max > 0 &&
+        used / max >= 0.65;
+      if (!shouldRotate) {
+        return { workspaceId: bot.workspaceId, agentId: current.id };
+      }
+      await paseo.agents.ref(current.id).archive().catch(() => undefined);
+    }
+
+    const commanders = await listCommanderAgents(paseo).catch(() => []);
+    const refCommander = commanders[0];
+    const refProviderSpec = refCommander
+      ? refCommander.model
+        ? `${refCommander.provider}/${refCommander.model}`
+        : refCommander.provider
+      : undefined;
+    const provider = await resolvePreferredProvider(
+      paseo,
+      refProviderSpec || settings.provider || "",
+    );
+    const created = await workspace.agents.create({
+      config: {
+        provider,
+        ...(settings.thinkingOptionId?.trim()
+          ? { thinkingOptionId: settings.thinkingOptionId.trim() }
+          : {}),
+      },
+      title: "Vesper Housekeeper",
+      labels: {
+        [BOT_ROLE_LABEL]: BOT_ROLE_HOUSEKEEPER,
+      },
+    });
+    return { workspaceId: bot.workspaceId, agentId: created.id };
+  })();
+
+  inFlightHousekeeperPromise = task;
+  try {
+    return await task;
+  } finally {
+    if (inFlightHousekeeperPromise === task) {
+      inFlightHousekeeperPromise = null;
+    }
+  }
+}
+
 /**
  * Finds or auto-creates a dedicated Vesper thread for a given project name
  * (e.g. `hot_graphv3`, `anime_director`). Never archives existing sibling threads,
@@ -846,6 +932,7 @@ export async function collectSingleHostState(
         !a.archivedAt &&
         !a.background &&
         a.labels?.[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER &&
+        a.labels?.[BOT_ROLE_LABEL] !== BOT_ROLE_HOUSEKEEPER &&
         !isDelegatedSubagent(a),
     );
 
@@ -3095,10 +3182,13 @@ export function validateAgentArchiveSafety(
   options: { autonomous?: boolean; force?: boolean },
 ): { allowed: boolean; alreadyArchived?: boolean; error?: string } {
   if (!agent) return { allowed: true };
-  if (agent.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER) {
+  if (
+    agent.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER ||
+    agent.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_HOUSEKEEPER
+  ) {
     return {
       allowed: false,
-      error: "Refusing to archive Vesper commander session via archive_agent.",
+      error: "Refusing to archive Vesper internal system session via archive_agent.",
     };
   }
   if (agent.archivedAt) {
@@ -3197,7 +3287,8 @@ export async function archiveWorkspaceIfEmpty(
           (a) =>
             a.workspaceId === workspaceId &&
             !a.archivedAt &&
-            a.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER,
+            (a.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER ||
+              a.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_HOUSEKEEPER),
         )
       ) {
         return { archived: false };
