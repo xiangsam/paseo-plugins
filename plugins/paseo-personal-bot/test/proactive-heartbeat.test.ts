@@ -11,7 +11,7 @@ import {
   DEFAULT_PERSONAL_BOT_SETTINGS,
 } from "../shared/contracts";
 import { parseSystemWakeBanner } from "../shared/markdown-parser";
-import { validateAgentArchiveSafety } from "../server/bot-manager";
+import { archiveWorkspaceIfEmpty, validateAgentArchiveSafety } from "../server/bot-manager";
 import {
   buildWorkerWakePrompt,
   CommanderWaker,
@@ -603,5 +603,161 @@ describe("ProactiveHeartbeat (1h-idle decision nudges & autonomous error triage)
     );
     assert.match(wakePrompt, /personal_bot_inspect_worker/);
     assert.match(wakePrompt, /Detail Fidelity/);
+  });
+
+  it("treats hibernated closed worker sessions as eligible for autonomous archive and cascades empty workspaces", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pb-cascade-"));
+    try {
+      const bridge = new MultiHostBridge();
+      const waker = new CommanderWaker({ coalesceMs: 10 });
+      const monitor = new RemoteWorkerMonitor(
+        async () => DEFAULT_PERSONAL_BOT_SETTINGS,
+        bridge,
+        { send: async () => undefined } as unknown as ConstructorParameters<
+          typeof RemoteWorkerMonitor
+        >[2],
+        waker,
+        { storagePath: path.join(tmpDir, "tracked.json") },
+      );
+
+      const nowMs = Date.parse("2026-12-15T12:00:00.000Z");
+      const oldIso = "2026-12-15T06:00:00.000Z";
+      const closedEligibility = monitor.getAutoArchiveEligibility(
+        "srv_dev",
+        "ag_closed",
+        { isDispatched: true, status: "closed", updatedAt: oldIso },
+        2 * 60 * 60 * 1000,
+        nowMs,
+      );
+      assert.equal(closedEligibility.eligible, true);
+      assert.equal(
+        validateAgentArchiveSafety(
+          { status: "closed", labels: { [BOT_DISPATCHED_BY_LABEL]: "bot-1" } },
+          { autonomous: true },
+        ).allowed,
+        true,
+      );
+
+      // 1. Cascades to archive workspace when last visible agent is archived
+      const archivedWorkspaces: string[] = [];
+      const mockApiEmpty = {
+        workspaces: {
+          list: async () => ({
+            entries: [
+              { id: "wks_done", background: false, archivingAt: null },
+              { id: "wks_bg", background: true, archivingAt: null },
+            ],
+          }),
+          archive: async (id: string) => {
+            archivedWorkspaces.push(id);
+            return { archivedAt: "2026-12-15T12:00:00.000Z" };
+          },
+        },
+        agents: {
+          list: async () => ({
+            entries: [
+              {
+                agent: {
+                  id: "ag_last",
+                  workspaceId: "wks_done",
+                  status: "closed",
+                  archivedAt: null,
+                  background: false,
+                  labels: {},
+                },
+              },
+            ],
+          }),
+        },
+      } as unknown as Pick<PaseoApi, "agents" | "workspaces">;
+
+      const emptyRes = await archiveWorkspaceIfEmpty(mockApiEmpty, "wks_done", "ag_last");
+      assert.equal(emptyRes.archived, true);
+      assert.deepEqual(archivedWorkspaces, ["wks_done"]);
+
+      // Never archives background workspace
+      const bgRes = await archiveWorkspaceIfEmpty(mockApiEmpty, "wks_bg", "ag_last");
+      assert.equal(bgRes.archived, false);
+
+      // 2. Does NOT archive workspace when another visible agent remains
+      const archivedWithSibling: string[] = [];
+      const mockApiSibling = {
+        workspaces: {
+          list: async () => ({
+            entries: [{ id: "wks_shared", background: false, archivingAt: null }],
+          }),
+          archive: async (id: string) => {
+            archivedWithSibling.push(id);
+            return { archivedAt: "2026-12-15T12:00:00.000Z" };
+          },
+        },
+        agents: {
+          list: async () => ({
+            entries: [
+              {
+                agent: {
+                  id: "ag_1",
+                  workspaceId: "wks_shared",
+                  status: "closed",
+                  archivedAt: null,
+                  background: false,
+                  labels: {},
+                },
+              },
+              {
+                agent: {
+                  id: "ag_2",
+                  workspaceId: "wks_shared",
+                  status: "idle",
+                  archivedAt: null,
+                  background: false,
+                  labels: {},
+                },
+              },
+            ],
+          }),
+        },
+      } as unknown as Pick<PaseoApi, "agents" | "workspaces">;
+
+      const siblingRes = await archiveWorkspaceIfEmpty(mockApiSibling, "wks_shared", "ag_1");
+      assert.equal(siblingRes.archived, false);
+      assert.deepEqual(archivedWithSibling, []);
+
+      // 3. Does NOT archive workspace when a background helper is still running
+      const archivedWithBgRunning: string[] = [];
+      const mockApiBgRunning = {
+        workspaces: {
+          list: async () => ({
+            entries: [{ id: "wks_busy_helper", background: false, archivingAt: null }],
+          }),
+          archive: async (id: string) => {
+            archivedWithBgRunning.push(id);
+            return { archivedAt: "2026-12-15T12:00:00.000Z" };
+          },
+        },
+        agents: {
+          list: async () => ({
+            entries: [
+              {
+                agent: {
+                  id: "ag_helper",
+                  workspaceId: "wks_busy_helper",
+                  status: "running",
+                  archivedAt: null,
+                  background: true,
+                  labels: {},
+                },
+              },
+            ],
+          }),
+        },
+      } as unknown as Pick<PaseoApi, "agents" | "workspaces">;
+
+      const helperRes = await archiveWorkspaceIfEmpty(mockApiBgRunning, "wks_busy_helper", "ag_1");
+      assert.equal(helperRes.archived, false);
+      assert.deepEqual(archivedWithBgRunning, []);
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   });
 });

@@ -471,7 +471,10 @@ export class RemoteWorkerMonitor {
   ): AutoArchiveEligibility {
     if (!hostId || !agentId) return { eligible: false, reason: "invalid_id" };
     if (!observed.isDispatched) return { eligible: false, reason: "not_dispatched" };
-    if (observed.status !== "idle") return { eligible: false, reason: "not_idle" };
+    const normalizedStatus = String(observed.status ?? "");
+    if (normalizedStatus !== "idle" && normalizedStatus !== "closed") {
+      return { eligible: false, reason: "not_idle" };
+    }
     const key = `${hostId}:${agentId}`;
     if (this.releasedSessions.has(key)) {
       return { eligible: false, reason: "user_released" };

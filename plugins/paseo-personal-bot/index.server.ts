@@ -46,6 +46,7 @@ import {
   archiveAgentAcrossHosts,
   archiveCommanderChat,
   archiveWorkspaceAcrossHosts,
+  archiveWorkspaceIfEmpty,
   buildMultiHostHubState,
   createCommanderChat,
   discoverRunningRemoteWorkers,
@@ -618,6 +619,22 @@ export default function contribute(server: PluginServerContext) {
         });
       } else if (emitPermCard) {
         void waker.enqueueIdleAction(paseo, botAgentId, emitPermCard, settings);
+      }
+    }),
+  );
+
+  // Whenever ANY visible top-level agent is archived on this host (via Vesper, Paseo UI,
+  // sidebar, or CLI), clean up tracking and cascade-archive its workspace if zero
+  // subordinate visible/active agents remain.
+  cleanups.push(
+    server.addHook("agent.archive.after", async ({ agent }, { paseo }) => {
+      const dir = await paseo.hosts.list().catch(() => null);
+      if (dir?.self.serverId) {
+        workerMonitor.unmarkHandedOff(dir.self.serverId, agent.id);
+        workerMonitor.untrack(dir.self.serverId, agent.id);
+      }
+      if (agent.workspaceId && !agent.background && !agent.parentAgentId) {
+        await archiveWorkspaceIfEmpty(paseo, agent.workspaceId, agent.id).catch(() => undefined);
       }
     }),
   );

@@ -2780,6 +2780,7 @@ export async function approveWorkerAcrossHosts(
 
 export interface ArchiveAgentGuardSnapshot {
   id?: string;
+  workspaceId?: string | null;
   status?: string | null;
   archivedAt?: string | null;
   labels?: Record<string, string> | null;
@@ -2855,6 +2856,99 @@ export function validateAgentArchiveSafety(
   return { allowed: true };
 }
 
+const inFlightEmptyWorkspaceArchives = new Map<
+  string,
+  Promise<{ archived: boolean; workspaceId?: string; archivedAt?: string; error?: string }>
+>();
+
+/**
+ * Archives `workspaceId` when ALL of its subordinate non-background visible agents have been
+ * archived (and no active/running background helper or Vesper commander agent remains).
+ * Safe no-op for already-archived, archiving, background, or commander workspaces.
+ */
+export async function archiveWorkspaceIfEmpty(
+  targetApi: Pick<PaseoApi, "agents" | "workspaces">,
+  workspaceId: string | null | undefined,
+  excludeAgentId?: string,
+): Promise<{ archived: boolean; workspaceId?: string; archivedAt?: string; error?: string }> {
+  if (!workspaceId) return { archived: false };
+  const existing = inFlightEmptyWorkspaceArchives.get(workspaceId);
+  if (existing) return existing;
+
+  const task = (async (): Promise<{
+    archived: boolean;
+    workspaceId?: string;
+    archivedAt?: string;
+    error?: string;
+  }> => {
+    try {
+      const [wsResult, agentResult] = await Promise.all([
+        targetApi.workspaces.list(),
+        targetApi.agents.list({ scope: "active", includeBackground: true } as Parameters<
+          typeof targetApi.agents.list
+        >[0]),
+      ]);
+      const ws = (wsResult.entries ?? []).find((w) => w.id === workspaceId);
+      if (!ws || ws.background || ws.archivingAt) {
+        return { archived: false };
+      }
+      const allAgents = (agentResult.entries ?? []).map((e) => e.agent);
+      // Never auto-archive Vesper's own commander workspace.
+      if (
+        allAgents.some(
+          (a) =>
+            a.workspaceId === workspaceId &&
+            !a.archivedAt &&
+            a.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER,
+        )
+      ) {
+        return { archived: false };
+      }
+      const remainingInWs = allAgents.filter(
+        (a) => a.workspaceId === workspaceId && !a.archivedAt && a.id !== excludeAgentId,
+      );
+      // Keep if any visible top-level agent remains.
+      if (remainingInWs.some((a) => !a.background && !isDelegatedSubagent(a))) {
+        return { archived: false };
+      }
+      // Keep if any remaining helper/subagent is still running, waiting, or awaiting permission.
+      const anyStillActive = remainingInWs.some((a) => {
+        const s = String(a.status ?? "");
+        return (
+          s === "running" ||
+          s === "initializing" ||
+          s === "waiting" ||
+          (a.pendingPermissions?.length ?? 0) > 0 ||
+          (s !== "error" && (a.backgroundWork?.count ?? 0) > 0)
+        );
+      });
+      if (anyStillActive) {
+        return { archived: false };
+      }
+      const res = await targetApi.workspaces.archive(workspaceId);
+      if (res.error) {
+        return { archived: false, workspaceId, error: res.error };
+      }
+      return {
+        archived: true,
+        workspaceId,
+        archivedAt: res.archivedAt ?? undefined,
+      };
+    } catch (error) {
+      return {
+        archived: false,
+        workspaceId,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      inFlightEmptyWorkspaceArchives.delete(workspaceId);
+    }
+  })();
+
+  inFlightEmptyWorkspaceArchives.set(workspaceId, task);
+  return task;
+}
+
 export async function archiveAgentAcrossHosts(
   paseo: PaseoApi,
   bridge: MultiHostBridge,
@@ -2863,6 +2957,7 @@ export async function archiveAgentAcrossHosts(
     agentId: string;
     autonomous?: boolean;
     force?: boolean;
+    archiveEmptyWorkspace?: boolean;
     checkAutonomousAllowed?: (
       hostId: string,
       agentId: string,
@@ -2874,6 +2969,8 @@ export async function archiveAgentAcrossHosts(
   hostId?: string;
   hostLabel?: string;
   alreadyArchived?: boolean;
+  workspaceArchived?: boolean;
+  archivedWorkspaceId?: string;
   error?: string;
 }> {
   const host = await bridge.resolveHost(paseo, input.hostQuery);
@@ -2882,10 +2979,13 @@ export async function archiveAgentAcrossHosts(
   }
   const autonomous = Boolean(input.autonomous);
   const force = autonomous ? false : Boolean(input.force);
+  const cascadeEmptyWorkspace = input.archiveEmptyWorkspace !== false;
 
   const checkLiveAgent = async (
     targetApi: Pick<PaseoApi, "agents">,
-  ): Promise<{ ok: true; alreadyArchived?: boolean } | { ok: false; error: string }> => {
+  ): Promise<
+    { ok: true; alreadyArchived?: boolean; workspaceId?: string | null } | { ok: false; error: string }
+  > => {
     const refreshed = await targetApi.agents.ref(input.agentId).refresh().catch(() => null);
     const snap = refreshed?.agent as ArchiveAgentGuardSnapshot | undefined;
     const safety = validateAgentArchiveSafety(snap, { autonomous, force });
@@ -2893,13 +2993,13 @@ export async function archiveAgentAcrossHosts(
       return { ok: false, error: safety.error ?? "Archive blocked by safety guard." };
     }
     if (safety.alreadyArchived) {
-      return { ok: true, alreadyArchived: true };
+      return { ok: true, alreadyArchived: true, workspaceId: snap?.workspaceId ?? null };
     }
     if (autonomous && input.checkAutonomousAllowed) {
       const guardErr = input.checkAutonomousAllowed(host.serverId, input.agentId, snap ?? null);
       if (guardErr) return { ok: false, error: guardErr };
     }
-    return { ok: true };
+    return { ok: true, workspaceId: snap?.workspaceId ?? null };
   };
 
   try {
@@ -2911,11 +3011,18 @@ export async function archiveAgentAcrossHosts(
       if (!check.alreadyArchived) {
         await paseo.agents.ref(input.agentId).archive();
       }
+      const wsCascade =
+        cascadeEmptyWorkspace && check.workspaceId
+          ? await archiveWorkspaceIfEmpty(paseo, check.workspaceId, input.agentId)
+          : { archived: false };
       return {
         ok: true,
         hostId: host.serverId,
         hostLabel: host.label,
         ...(check.alreadyArchived ? { alreadyArchived: true } : {}),
+        ...(wsCascade.archived
+          ? { workspaceArchived: true, archivedWorkspaceId: wsCascade.workspaceId }
+          : {}),
       };
     }
     if (host.transport === "daemon") {
@@ -2927,11 +3034,18 @@ export async function archiveAgentAcrossHosts(
       if (!check.alreadyArchived) {
         await remoteApi.agents.ref(input.agentId).archive();
       }
+      const wsCascade =
+        cascadeEmptyWorkspace && check.workspaceId
+          ? await archiveWorkspaceIfEmpty(remoteApi, check.workspaceId, input.agentId)
+          : { archived: false };
       return {
         ok: true,
         hostId: host.serverId,
         hostLabel: host.label,
         ...(check.alreadyArchived ? { alreadyArchived: true } : {}),
+        ...(wsCascade.archived
+          ? { workspaceArchived: true, archivedWorkspaceId: wsCascade.workspaceId }
+          : {}),
       };
     }
 
@@ -2944,6 +3058,8 @@ export async function archiveAgentAcrossHosts(
     const bridgeRes = await bridge.callClientBridge<{
       archived?: boolean;
       alreadyArchived?: boolean;
+      workspaceArchived?: boolean;
+      archivedWorkspaceId?: string;
       error?: string;
     }>(
       host.serverId,
@@ -2952,6 +3068,7 @@ export async function archiveAgentAcrossHosts(
         agentId: input.agentId,
         autonomous,
         force,
+        archiveEmptyWorkspace: cascadeEmptyWorkspace,
       },
       45_000,
     );
@@ -2968,6 +3085,12 @@ export async function archiveAgentAcrossHosts(
       hostId: host.serverId,
       hostLabel: host.label,
       ...(bridgeRes?.alreadyArchived ? { alreadyArchived: true } : {}),
+      ...(bridgeRes?.workspaceArchived
+        ? {
+            workspaceArchived: true,
+            archivedWorkspaceId: bridgeRes.archivedWorkspaceId,
+          }
+        : {}),
     };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };

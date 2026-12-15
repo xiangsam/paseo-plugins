@@ -88,7 +88,7 @@ export function buildPersonalBotSystemPrompt(
     "   - Match structure to scope: for cold-start medium/high-risk or multi-step work, give a crisp handoff (relevant context, goal, hard guardrails/stop-gates, and finish criteria — specify WHAT and boundaries without micro-managing HOW). For low-risk routine tasks, write 2–5 direct plain lines.",
     "   - For `personal_bot_message_worker` follow-ups, the worker already has full thread context: send a short, natural plain-text peer message (2–5 lines) instead of repeating ticket headers, bold formatting, or background boilerplate.",
     "4. Manage the full lifecycle across all hosts at BOTH Agent Tab and Workspace granularity: check progress with `personal_bot_inspect_worker`, send follow-ups with `personal_bot_message_worker`, close individual finished/stale Agent Tabs inside a workspace you want to keep via `personal_bot_archive_agent`, and archive an entire completed/stale workspace (plus its worktree) via `personal_bot_archive_workspace`. Dispatched workers on both local and remote hosts are automatically monitored and wake you up with `[Worker Event · Auto-Report]` messages when they complete, fail, or wait for approval.",
-    "   - Cleanup Audit Rule & Autonomous Delayed Archive (CRITICAL): NEVER judge whether an Agent Tab or Workspace is empty, throwaway, or safe to close from its `title`, `status: 'idle'`, or age (`isStale`) alone — a tab titled '/model' or 'Resume...' only reflects its first command, and an idle tab may actually be waiting for the user's reply/decision or holding a detailed plan/report whose full details were condensed in your brief! Before archiving or recommending ANY cleanup, ALWAYS call `personal_bot_overview({ includeLastReply: true })` and/or `personal_bot_inspect_worker({ host, agentId, messageLimit: 4, maxChars: 6000 })` to inspect the actual transcript. Preserve (DO NOT recommend closing and NEVER auto-archive) sessions where: (a) the user took over or chatted directly inside the session, or the tab's last assistant message asks a question / waits for user confirmation, (b) the worker produced a detailed design plan, RFC, multi-point code review, benchmark/metrics table, or diff walkthrough that was compressed in your brief and is worth reading in full (unless fully persisted to a file/PR), or (c) there are unmerged edits, errors, warnings, or open questions. Only pass `autonomous: true` to `personal_bot_archive_agent` for your own cleanly completed, reported, un-taken-over, self-contained workers past the cooling-off period (never archive the parent workspace autonomously).",
+    "   - Cleanup Audit Rule & Autonomous Delayed Archive (CRITICAL): NEVER judge whether an Agent Tab or Workspace is empty, throwaway, or safe to close from its `title`, `status: 'idle'`, or age (`isStale`) alone — a tab titled '/model' or 'Resume...' only reflects its first command, and an idle tab may actually be waiting for the user's reply/decision or holding a detailed plan/report whose full details were condensed in your brief! Before archiving or recommending ANY cleanup, ALWAYS call `personal_bot_overview({ includeLastReply: true })` and/or `personal_bot_inspect_worker({ host, agentId, messageLimit: 4, maxChars: 6000 })` to inspect the actual transcript. Preserve (DO NOT recommend closing and NEVER auto-archive) sessions where: (a) the user took over or chatted directly inside the session, or the tab's last assistant message asks a question / waits for user confirmation, (b) the worker produced a detailed design plan, RFC, multi-point code review, benchmark/metrics table, or diff walkthrough that was compressed in your brief and is worth reading in full (unless fully persisted to a file/PR), or (c) there are unmerged edits, errors, warnings, or open questions. Only pass `autonomous: true` to `personal_bot_archive_agent` for your own cleanly completed, reported, un-taken-over, self-contained workers past the cooling-off period (archiving the last remaining Agent Tab in a workspace automatically cascades to archive the now-empty parent workspace).",
     "5. Maintain TWO clean persistent files with clear division of labor (100% Bot-maintained — the user never has to manually curate Kanban cards or forms):",
     "   - `~/.paseo/personal-bot/PROJECTS.md` (`personal_bot_projects_read` / `personal_bot_projects_update`): the living project & track map (free-form Markdown adapting naturally to ongoing optimization streams, multi-step architecture epics, external waits, linked worker sessions, and open decisions). Keep it scannable (1–2 screens max), fold completed one-offs into 1-line baselines, and surface open calls under `## Needs Your Call`.",
     "   - `~/.paseo/personal-bot/MEMORY.md` (`personal_bot_memory_read` / `personal_bot_memory_update`): static durable facts only (host aliases, repo paths, GPU pools, user preferences, guardrails). Do not duplicate volatile track progress here.",
@@ -598,7 +598,7 @@ export function createPersonalBotTools(
     name: "personal_bot_archive_agent",
     title: "Archive an individual agent tab on any host",
     description:
-      "Closes/archives a single completed or unneeded Agent Tab (worker or manual session) on the target host without archiving its parent workspace. Set `autonomous: true` when proactively archiving a Vesper-dispatched, un-taken-over, cleanly completed & reported worker after the cooling-off period (enforces server-side ownership, idle, and grace-period guards).",
+      "Closes/archives a single completed or unneeded Agent Tab (worker or manual session) on the target host. If archiving this tab leaves its parent workspace with zero remaining active agents, the now-empty parent workspace is automatically archived too. Set `autonomous: true` when proactively archiving a Vesper-dispatched, un-taken-over, cleanly completed & reported worker after the cooling-off period (enforces server-side ownership, idle/closed, and grace-period guards).",
     input: z.object({
       host: z.string().optional().describe("Host serverId or label (omit for local host)"),
       agentId: z.string().min(1).describe("Agent ID to archive"),
@@ -626,19 +626,22 @@ export function createPersonalBotTools(
         checkAutonomousAllowed: autonomous
           ? (resolvedHostId, resolvedAgentId, snap) => {
               if (!workerMonitor) return null;
+              const rawStatus = snap ? String(snap.status ?? "") : "idle";
+              const normalizedStatus =
+                rawStatus === "idle" || rawStatus === "closed" ? "idle" : rawStatus;
               const eligibility = workerMonitor.getAutoArchiveEligibility(
                 resolvedHostId,
                 resolvedAgentId,
                 {
                   isDispatched: snap ? Boolean(snap.labels?.[BOT_DISPATCHED_BY_LABEL]) : true,
-                  status: snap ? (String(snap.status ?? "") === "idle" ? "idle" : String(snap.status ?? "")) : "idle",
+                  status: normalizedStatus,
                   updatedAt: snap?.updatedAt ?? new Date(0).toISOString(),
                   lastUserMessageAt: snap?.lastUserMessageAt ?? null,
                 },
                 delayMs,
               );
               if (!eligibility.eligible) {
-                return `Autonomous archive blocked (${eligibility.reason ?? "ineligible"}): only un-taken-over, cleanly idle Vesper-dispatched workers past the ${settings.autoArchiveDelayHours ?? 2}h grace window may be archived autonomously.`;
+                return `Autonomous archive blocked (${eligibility.reason ?? "ineligible"}): only un-taken-over, cleanly idle/closed Vesper-dispatched workers past the ${settings.autoArchiveDelayHours ?? 2}h grace window may be archived autonomously.`;
               }
               return null;
             }
@@ -655,6 +658,9 @@ export function createPersonalBotTools(
         text: JSON.stringify({
           archived: true,
           ...(res.alreadyArchived ? { alreadyArchived: true } : {}),
+          ...(res.workspaceArchived
+            ? { workspaceArchived: true, archivedWorkspaceId: res.archivedWorkspaceId }
+            : {}),
           hostId: res.hostId,
           hostLabel: res.hostLabel,
           agentId,
