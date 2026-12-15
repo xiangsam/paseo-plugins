@@ -2778,32 +2778,197 @@ export async function approveWorkerAcrossHosts(
   }
 }
 
+export interface ArchiveAgentGuardSnapshot {
+  id?: string;
+  status?: string | null;
+  archivedAt?: string | null;
+  labels?: Record<string, string> | null;
+  pendingPermissions?: readonly unknown[] | null;
+  requiresAttention?: boolean | null;
+  attentionReason?: string | null;
+  backgroundWork?: { count?: number | null } | null;
+  updatedAt?: string | null;
+  lastUserMessageAt?: string | null;
+}
+
+export function validateAgentArchiveSafety(
+  agent: ArchiveAgentGuardSnapshot | null | undefined,
+  options: { autonomous?: boolean; force?: boolean },
+): { allowed: boolean; alreadyArchived?: boolean; error?: string } {
+  if (!agent) return { allowed: true };
+  if (agent.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER) {
+    return {
+      allowed: false,
+      error: "Refusing to archive Vesper commander session via archive_agent.",
+    };
+  }
+  if (agent.archivedAt) {
+    return { allowed: true, alreadyArchived: true };
+  }
+  const rawStatus = String(agent.status ?? "");
+  const isActive =
+    rawStatus === "running" ||
+    rawStatus === "initializing" ||
+    rawStatus === "waiting" ||
+    (rawStatus !== "error" && (agent.backgroundWork?.count ?? 0) > 0);
+  const needsPermission =
+    (agent.pendingPermissions?.length ?? 0) > 0 ||
+    (Boolean(agent.requiresAttention) && agent.attentionReason === "permission");
+
+  if (options.autonomous || !options.force) {
+    if (isActive) {
+      return {
+        allowed: false,
+        error:
+          "Agent is still running or waiting on background work; refusing to archive (pass force=true only if the user explicitly asked to stop & archive it).",
+      };
+    }
+    if (needsPermission) {
+      return {
+        allowed: false,
+        error:
+          "Agent is waiting for user permission/input; refusing to archive without explicit user confirmation.",
+      };
+    }
+  }
+
+  if (options.autonomous) {
+    if (!agent.labels?.[BOT_DISPATCHED_BY_LABEL]) {
+      return {
+        allowed: false,
+        error:
+          "Autonomous archiving is restricted to Vesper-dispatched worker sessions (never manually created or CLI-imported sessions).",
+      };
+    }
+    if (
+      rawStatus === "error" ||
+      (Boolean(agent.requiresAttention) && agent.attentionReason === "error")
+    ) {
+      return {
+        allowed: false,
+        error:
+          "Agent is in an error state; refusing to autonomously archive without user confirmation.",
+      };
+    }
+  }
+
+  return { allowed: true };
+}
+
 export async function archiveAgentAcrossHosts(
   paseo: PaseoApi,
   bridge: MultiHostBridge,
-  input: { hostQuery?: string; agentId: string },
-): Promise<{ ok: boolean; hostId?: string; hostLabel?: string; error?: string }> {
+  input: {
+    hostQuery?: string;
+    agentId: string;
+    autonomous?: boolean;
+    force?: boolean;
+    checkAutonomousAllowed?: (
+      hostId: string,
+      agentId: string,
+      snapshot?: ArchiveAgentGuardSnapshot | null,
+    ) => string | null;
+  },
+): Promise<{
+  ok: boolean;
+  hostId?: string;
+  hostLabel?: string;
+  alreadyArchived?: boolean;
+  error?: string;
+}> {
   const host = await bridge.resolveHost(paseo, input.hostQuery);
   if (!host || host.status !== "online") {
     return { ok: false, error: `Host "${input.hostQuery || "local"}" is offline or not found.` };
   }
+  const autonomous = Boolean(input.autonomous);
+  const force = autonomous ? false : Boolean(input.force);
+
+  const checkLiveAgent = async (
+    targetApi: Pick<PaseoApi, "agents">,
+  ): Promise<{ ok: true; alreadyArchived?: boolean } | { ok: false; error: string }> => {
+    const refreshed = await targetApi.agents.ref(input.agentId).refresh().catch(() => null);
+    const snap = refreshed?.agent as ArchiveAgentGuardSnapshot | undefined;
+    const safety = validateAgentArchiveSafety(snap, { autonomous, force });
+    if (!safety.allowed) {
+      return { ok: false, error: safety.error ?? "Archive blocked by safety guard." };
+    }
+    if (safety.alreadyArchived) {
+      return { ok: true, alreadyArchived: true };
+    }
+    if (autonomous && input.checkAutonomousAllowed) {
+      const guardErr = input.checkAutonomousAllowed(host.serverId, input.agentId, snap ?? null);
+      if (guardErr) return { ok: false, error: guardErr };
+    }
+    return { ok: true };
+  };
+
   try {
     if (host.transport === "self") {
-      await paseo.agents.ref(input.agentId).archive();
-    } else if (host.transport === "daemon") {
-      const remoteApi = await paseo.hosts.client(host.serverId);
-      await remoteApi.agents.ref(input.agentId).archive();
-    } else {
-      await bridge.callClientBridge(
-        host.serverId,
-        "archive-agent",
-        {
-          agentId: input.agentId,
-        },
-        45_000,
-      );
+      const check = await checkLiveAgent(paseo);
+      if (!check.ok) {
+        return { ok: false, hostId: host.serverId, hostLabel: host.label, error: check.error };
+      }
+      if (!check.alreadyArchived) {
+        await paseo.agents.ref(input.agentId).archive();
+      }
+      return {
+        ok: true,
+        hostId: host.serverId,
+        hostLabel: host.label,
+        ...(check.alreadyArchived ? { alreadyArchived: true } : {}),
+      };
     }
-    return { ok: true, hostId: host.serverId, hostLabel: host.label };
+    if (host.transport === "daemon") {
+      const remoteApi = await paseo.hosts.client(host.serverId);
+      const check = await checkLiveAgent(remoteApi);
+      if (!check.ok) {
+        return { ok: false, hostId: host.serverId, hostLabel: host.label, error: check.error };
+      }
+      if (!check.alreadyArchived) {
+        await remoteApi.agents.ref(input.agentId).archive();
+      }
+      return {
+        ok: true,
+        hostId: host.serverId,
+        hostLabel: host.label,
+        ...(check.alreadyArchived ? { alreadyArchived: true } : {}),
+      };
+    }
+
+    if (autonomous && input.checkAutonomousAllowed) {
+      const preCheckErr = input.checkAutonomousAllowed(host.serverId, input.agentId, null);
+      if (preCheckErr) {
+        return { ok: false, hostId: host.serverId, hostLabel: host.label, error: preCheckErr };
+      }
+    }
+    const bridgeRes = await bridge.callClientBridge<{
+      archived?: boolean;
+      alreadyArchived?: boolean;
+      error?: string;
+    }>(
+      host.serverId,
+      "archive-agent",
+      {
+        agentId: input.agentId,
+        autonomous,
+        force,
+      },
+      45_000,
+    );
+    if (bridgeRes?.error) {
+      return {
+        ok: false,
+        hostId: host.serverId,
+        hostLabel: host.label,
+        error: bridgeRes.error,
+      };
+    }
+    return {
+      ok: true,
+      hostId: host.serverId,
+      hostLabel: host.label,
+      ...(bridgeRes?.alreadyArchived ? { alreadyArchived: true } : {}),
+    };
   } catch (error) {
     return { ok: false, error: error instanceof Error ? error.message : String(error) };
   }
@@ -2820,6 +2985,16 @@ export async function archiveWorkspaceAcrossHosts(
   }
   try {
     if (host.transport === "self") {
+      // Never allow archiving Vesper's own commander workspace.
+      const commanders = await listCommanderAgents(paseo).catch(() => []);
+      if (commanders.some((c) => c.workspaceId === input.workspaceId)) {
+        return {
+          ok: false,
+          hostId: host.serverId,
+          hostLabel: host.label,
+          error: "Refusing to archive Vesper's own commander workspace.",
+        };
+      }
       const res = await paseo.workspaces.archive(input.workspaceId);
       if (res.error) return { ok: false, error: res.error };
       return {

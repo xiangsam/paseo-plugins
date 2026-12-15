@@ -4,8 +4,19 @@ import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
-import { DEFAULT_PERSONAL_BOT_SETTINGS } from "../shared/contracts";
+import {
+  BOT_DISPATCHED_BY_LABEL,
+  BOT_ROLE_COMMANDER,
+  BOT_ROLE_LABEL,
+  DEFAULT_PERSONAL_BOT_SETTINGS,
+} from "../shared/contracts";
 import { parseSystemWakeBanner } from "../shared/markdown-parser";
+import { validateAgentArchiveSafety } from "../server/bot-manager";
+import {
+  buildWorkerWakePrompt,
+  CommanderWaker,
+  formatWorkerWakeSnippet,
+} from "../server/commander-wake";
 import { MultiHostBridge } from "../server/host-bridge";
 import { writeProjects } from "../server/memory-store";
 import {
@@ -13,6 +24,7 @@ import {
   ProactiveHeartbeat,
   type HeartbeatHubSnapshot,
 } from "../server/proactive-heartbeat";
+import { RemoteWorkerMonitor } from "../server/worker-monitor";
 
 type PaseoApi = PluginHandlerContext["paseo"];
 
@@ -307,5 +319,289 @@ describe("ProactiveHeartbeat (1h-idle decision nudges & autonomous error triage)
       bridge.dispose();
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it("queues delayed autonomous archive review only for un-taken-over completed Vesper workers past grace period and dedupes kept sessions", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pb-hb-archive-"));
+    const statePath = path.join(tmpDir, "heartbeat-state.json");
+    const storagePath = path.join(tmpDir, "tracked-workers.json");
+    let nowMs = Date.parse("2026-12-15T10:00:00Z");
+    const wakes: Array<{ botAgentId: string; prompt: string }> = [];
+    const bridge = new MultiHostBridge();
+    const waker = new CommanderWaker();
+    const mockPaseo = {} as PaseoApi;
+    const mockNotif = { send: async () => undefined } as unknown as Parameters<
+      typeof RemoteWorkerMonitor extends new (...args: infer A) => unknown ? never : never
+    >;
+    void mockNotif;
+
+    const monitor = new RemoteWorkerMonitor(
+      async () => ({ ...DEFAULT_PERSONAL_BOT_SETTINGS }),
+      bridge,
+      { send: async () => undefined } as never,
+      waker,
+      {
+        storagePath,
+        pollIntervalMs: 0,
+        ambientReconcileIntervalMs: 0,
+        now: () => nowMs,
+      },
+    );
+
+    try {
+      await monitor.ensureReady();
+      // Worker A: dispatched by Vesper, reported cleanly at 07:30 (> 2h ago) -> ELIGIBLE
+      monitor.markHandedOff("srv_dev", "ag-ready", { promptPrefix: "Check logs" });
+      monitor.markWorkerReported("srv_dev", "ag-ready", {
+        reportedAt: Date.parse("2026-12-15T07:30:00Z"),
+        workerUpdatedAt: "2026-12-15T07:29:00Z",
+      });
+
+      // Worker B: dispatched by Vesper, reported cleanly at 09:15 (< 2h grace) -> NOT YET
+      monitor.markHandedOff("srv_dev", "ag-too-fresh", { promptPrefix: "Quick check" });
+      monitor.markWorkerReported("srv_dev", "ag-too-fresh", {
+        reportedAt: Date.parse("2026-12-15T09:15:00Z"),
+        workerUpdatedAt: "2026-12-15T09:14:00Z",
+      });
+
+      // Worker C: dispatched by Vesper, then taken over by user -> NEVER ELIGIBLE
+      monitor.markHandedOff("srv_dev", "ag-taken-over", { promptPrefix: "Refactor" });
+      monitor.releaseSession("srv_dev", "ag-taken-over");
+
+      let autoArchiveEnabled = true;
+      let workerAUpdatedAt = "2026-12-15T07:29:00Z";
+
+      const hb = new ProactiveHeartbeat(
+        async () => ({
+          ...DEFAULT_PERSONAL_BOT_SETTINGS,
+          autoArchiveCompletedWorkers: autoArchiveEnabled,
+          autoArchiveDelayHours: 2,
+        }),
+        bridge,
+        {
+          statePath,
+          projectsBaseDir: tmpDir,
+          checkIntervalMs: 0,
+          now: () => nowMs,
+          resolveProjectBotAgentId: async (_p, _s, projectName) =>
+            projectName === "hot_graphv3" ? "bot-hot-graph" : null,
+          checkArchiveCandidate: ({
+            hostId,
+            agentId,
+            isDispatched,
+            status,
+            updatedAt,
+            lastUserMessageAt,
+            delayMs,
+            nowMs: currentNow,
+          }) =>
+            monitor.getAutoArchiveEligibility(
+              hostId,
+              agentId,
+              { isDispatched, status, updatedAt, lastUserMessageAt },
+              delayMs,
+              currentNow,
+            ),
+          readHub: async (): Promise<HeartbeatHubSnapshot> => ({
+            bot: { agentId: "bot-inbox", status: "idle" },
+            botUpdatedAtMs: Date.parse("2026-12-15T06:00:00Z"),
+            workspaces: [
+              {
+                hostId: "srv_dev",
+                hostLabel: "dev",
+                id: "wks_hot",
+                projectId: "prj_hot",
+                projectName: "hot_graphv3",
+                title: "hot_graphv3",
+                directory: "/repo/hot_graphv3",
+                status: "done",
+                agentCount: 4,
+                runningCount: 0,
+                attentionCount: 0,
+                primaryAgentId: "ag-ready",
+                lastActivityAt: workerAUpdatedAt,
+                isStale: false,
+                agents: [
+                  {
+                    agentId: "ag-ready",
+                    title: "Log Check",
+                    provider: "pi",
+                    status: "idle",
+                    updatedAt: workerAUpdatedAt,
+                    isDispatched: true,
+                    isStale: false,
+                  },
+                  {
+                    agentId: "ag-too-fresh",
+                    title: "Fresh Check",
+                    provider: "pi",
+                    status: "idle",
+                    updatedAt: "2026-12-15T09:14:00Z",
+                    isDispatched: true,
+                    isStale: false,
+                  },
+                  {
+                    agentId: "ag-taken-over",
+                    title: "Taken Over",
+                    provider: "claude",
+                    status: "idle",
+                    updatedAt: "2026-12-15T05:00:00Z",
+                    isDispatched: true,
+                    isStale: false,
+                  },
+                  {
+                    agentId: "ag-manual",
+                    title: "Human Manual Tab",
+                    provider: "claude",
+                    status: "idle",
+                    updatedAt: "2026-12-15T04:00:00Z",
+                    isDispatched: false,
+                    isStale: false,
+                  },
+                ],
+              },
+            ],
+          }),
+          sendWakePrompt: async (_p, _s, botId, prompt) => {
+            wakes.push({ botAgentId: botId, prompt });
+          },
+        },
+      );
+      hb.attachPaseo(mockPaseo);
+
+      // Tick 1: only ag-ready is eligible; routed to #hot_graphv3 thread with detail-preservation instructions
+      const r1 = await hb.tick();
+      assert.equal(r1.triggered, true);
+      assert.equal(r1.reason, "archive_review");
+      assert.deepEqual(
+        r1.archiveCandidates.map((c) => c.agentId),
+        ["ag-ready"],
+      );
+      assert.equal(wakes.length, 1);
+      assert.equal(wakes[0]!.botAgentId, "bot-hot-graph");
+      assert.match(wakes[0]!.prompt, /personal_bot_inspect_worker/);
+      assert.match(wakes[0]!.prompt, /Detail-Loss & Rich-Report Check/);
+      assert.match(wakes[0]!.prompt, /autonomous: true/);
+
+      // Tick 2: Vesper decided to KEEP ag-ready (unchanged updatedAt) -> must NOT re-wake!
+      nowMs += 30 * 60 * 1000;
+      const r2 = await hb.tick();
+      assert.equal(r2.triggered, false);
+      assert.equal(wakes.length, 1);
+
+      // Tick 3: disable autoArchiveCompletedWorkers even after ag-too-fresh passes 2h -> stays silent
+      autoArchiveEnabled = false;
+      nowMs += 2 * 60 * 60 * 1000;
+      const r3 = await hb.tick();
+      assert.equal(r3.triggered, false);
+      assert.equal(wakes.length, 1);
+
+      // Tick 4: re-enable -> ag-too-fresh is now past 2h and gets reviewed once
+      autoArchiveEnabled = true;
+      const r4 = await hb.tick();
+      assert.equal(r4.triggered, true);
+      assert.deepEqual(
+        r4.archiveCandidates.map((c) => c.agentId),
+        ["ag-too-fresh"],
+      );
+
+      hb.dispose();
+    } finally {
+      monitor.dispose();
+      waker.dispose();
+      bridge.dispose();
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("enforces hard server-side archive safety guards and preserves head+tail details on long worker replies", () => {
+    // 1. Commander session can NEVER be archived via archive_agent (even with force=true)
+    const cmdGuard = validateAgentArchiveSafety(
+      {
+        status: "idle",
+        labels: { [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER },
+      },
+      { force: true },
+    );
+    assert.equal(cmdGuard.allowed, false);
+
+    // 2. Running / waiting / permission-blocked sessions are blocked by default & in autonomous mode
+    assert.equal(
+      validateAgentArchiveSafety(
+        { status: "running", labels: { [BOT_DISPATCHED_BY_LABEL]: "bot-1" } },
+        { autonomous: true },
+      ).allowed,
+      false,
+    );
+    assert.equal(
+      validateAgentArchiveSafety(
+        { status: "waiting", labels: { [BOT_DISPATCHED_BY_LABEL]: "bot-1" } },
+        { autonomous: false },
+      ).allowed,
+      false,
+    );
+    assert.equal(
+      validateAgentArchiveSafety(
+        {
+          status: "idle",
+          pendingPermissions: [{ id: "p1" }],
+          labels: { [BOT_DISPATCHED_BY_LABEL]: "bot-1" },
+        },
+        { autonomous: true },
+      ).allowed,
+      false,
+    );
+
+    // 3. Autonomous mode blocks non-dispatched manual sessions and errored sessions
+    assert.equal(
+      validateAgentArchiveSafety({ status: "idle", labels: {} }, { autonomous: true }).allowed,
+      false,
+    );
+    assert.equal(
+      validateAgentArchiveSafety(
+        { status: "error", labels: { [BOT_DISPATCHED_BY_LABEL]: "bot-1" } },
+        { autonomous: true },
+      ).allowed,
+      false,
+    );
+
+    // 4. Clean idle Vesper-dispatched worker is allowed in autonomous mode
+    assert.equal(
+      validateAgentArchiveSafety(
+        { status: "idle", labels: { [BOT_DISPATCHED_BY_LABEL]: "bot-1" } },
+        { autonomous: true },
+      ).allowed,
+      true,
+    );
+
+    // 5. Long worker replies preserve both head and tail with explicit truncation notice in wake prompt
+    const longPlan =
+      "HEAD_ARCHITECTURE_SECTION: " +
+      "details ".repeat(400) +
+      "TAIL_RECOMMENDATION_AND_RISKS: Option A vs Option B";
+    const excerpt = formatWorkerWakeSnippet(longPlan, 1200);
+    assert.equal(excerpt.truncated, true);
+    assert.equal(excerpt.totalChars, longPlan.length);
+    assert.match(excerpt.snippet!, /HEAD_ARCHITECTURE_SECTION/);
+    assert.match(excerpt.snippet!, /TAIL_RECOMMENDATION_AND_RISKS/);
+    assert.match(excerpt.snippet!, /omitted \d+ chars of/);
+
+    const wakePrompt = buildWorkerWakePrompt(
+      {
+        botAgentId: "bot-1",
+        workerAgentId: "ag-1",
+        workspaceId: "wks-1",
+        workspaceName: "hot_graphv3",
+        taskTitle: "Design Review",
+        status: "completed",
+        riskLevel: "medium",
+        summary: excerpt.snippet,
+        fullOutputChars: excerpt.totalChars,
+        outputTruncated: excerpt.truncated,
+      },
+      "balanced",
+    );
+    assert.match(wakePrompt, /personal_bot_inspect_worker/);
+    assert.match(wakePrompt, /Detail Fidelity/);
   });
 });

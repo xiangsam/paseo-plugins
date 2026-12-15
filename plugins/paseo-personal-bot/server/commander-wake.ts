@@ -20,6 +20,10 @@ export interface WorkerWakeEvent {
   status: DispatchCardStatus;
   riskLevel?: TaskRiskLevel;
   summary?: string;
+  /** Total character length of the worker's latest reply before any truncation. */
+  fullOutputChars?: number;
+  /** True when `summary` is a truncated excerpt of a longer worker reply/plan/report. */
+  outputTruncated?: boolean;
   provider?: string;
   /** Whether this worker was dispatched by Personal Bot or started directly / imported from CLI. */
   source?: "dispatched" | "external";
@@ -38,6 +42,27 @@ export type WakeResult = "sent" | "deduped" | "skipped" | "failed";
 const DEFAULT_DEDUPE_COOLDOWN_MS = 45_000;
 const DEFAULT_BUSY_POLL_MS = 1_500;
 const DEFAULT_BUSY_WAIT_TIMEOUT_MS = 180_000;
+const DEFAULT_WAKE_SNIPPET_CHARS = 1_800;
+
+/**
+ * Formats a worker's latest reply for Commander wake prompts without silently chopping off
+ * the conclusion or hiding the fact that a long plan/report was truncated.
+ */
+export function formatWorkerWakeSnippet(
+  fullText: string | null | undefined,
+  maxChars = DEFAULT_WAKE_SNIPPET_CHARS,
+): { snippet?: string; totalChars: number; truncated: boolean } {
+  const trimmed = typeof fullText === "string" ? fullText.trim() : "";
+  if (!trimmed) return { totalChars: 0, truncated: false };
+  if (trimmed.length <= maxChars) {
+    return { snippet: trimmed, totalChars: trimmed.length, truncated: false };
+  }
+  const headChars = Math.max(240, Math.floor(maxChars * 0.62));
+  const tailChars = Math.max(180, maxChars - headChars - 64);
+  const omitted = Math.max(0, trimmed.length - headChars - tailChars);
+  const snippet = `${trimmed.slice(0, headChars).trimEnd()}\n\n... [omitted ${omitted} chars of ${trimmed.length} total] ...\n\n${trimmed.slice(-tailChars).trimStart()}`;
+  return { snippet, totalChars: trimmed.length, truncated: true };
+}
 
 export function isCommanderBusyStatus(status: unknown): boolean {
   const s = String(status ?? "");
@@ -77,7 +102,13 @@ function formatEventBullet(event: WorkerWakeEvent): string {
     `- [${statusTag}] ${workerLink} · ${location} (hostId: ${event.hostId ?? "local"}, workspaceId: ${event.workspaceId}, workerId: ${event.workerAgentId}${event.provider ? `, provider: ${event.provider}` : ""})`,
   ];
   if (event.summary?.trim()) {
-    lines.push(`  Output:\n  ${event.summary.trim().slice(0, 700).replace(/\n/g, "\n  ")}`);
+    const truncatedNote =
+      event.outputTruncated && event.fullOutputChars
+        ? ` (truncated excerpt from ${event.fullOutputChars} chars — call personal_bot_inspect_worker if rich details/plans may be omitted)`
+        : "";
+    lines.push(
+      `  Output${truncatedNote}:\n  ${event.summary.trim().slice(0, 1_400).replace(/\n/g, "\n  ")}`,
+    );
   }
   return lines.join("\n");
 }
@@ -112,16 +143,22 @@ export function buildWorkerWakePrompt(
   ];
 
   if (event.summary?.trim()) {
-    lines.push(`- Worker Output / Detail:\n${event.summary.trim().slice(0, 800)}`);
+    const truncatedHeader =
+      event.outputTruncated && event.fullOutputChars
+        ? ` (excerpt from ${event.fullOutputChars} chars — call personal_bot_inspect_worker BEFORE summarizing if key plan/design/review details may lie in the omitted middle)`
+        : "";
+    lines.push(`- Worker Output / Detail${truncatedHeader}:\n${event.summary.trim().slice(0, 2_000)}`);
   }
 
   const risk = event.riskLevel ?? "medium";
   const applyRigor =
     senseGuard !== "off" && event.status === "completed" && risk !== "low";
+  const hasRichWorkerOutput =
+    Boolean(event.outputTruncated) || (event.fullOutputChars ?? event.summary?.length ?? 0) >= 1_400;
 
   const instructions: string[] = [
     "",
-    "Chief-of-Staff Reporting Protocol (anti-overload — ZERO sprawling essays):",
+    "Chief-of-Staff Reporting Protocol (anti-overload — concise yet faithful to critical details):",
   ];
 
   if (event.status === "needs_input") {
@@ -139,9 +176,12 @@ export function buildWorkerWakePrompt(
     );
   } else if (applyRigor) {
     instructions.push(
-      "1. Default to an Elevator Brief (<= 5–8 lines total in the user's language; NEVER paste English boilerplate labels or headings or 1,000-char walls of text; details stay in file links or expand only if asked):",
+      "1. Default to an Elevator Brief (<= 6–10 lines total in the user's language; NEVER paste English boilerplate labels or headings; keep key numbers, decisions, file paths, and caveats accurate):",
       `   - Line 1: Bottom-line conclusion + key verified metric/artifact + clickable ${workerLink} (naming host & workspace).`,
-      "   - Middle (1–3 tight flat 1-level bullets max, omit if empty): only non-obvious gap, tradeoff, or anomaly worth a glance. If you spot an unexpected anomaly/cost spike/failure, inspect 1 step deeper FIRST so you bring root cause + options instead of forcing follow-up questions.",
+      "   - Middle (1–4 tight flat 1-level bullets max, omit if empty): concrete findings, tradeoffs, caveats, or anomalies worth a glance. If you spot an unexpected anomaly/cost spike/failure, inspect 1 step deeper FIRST so you bring root cause + options instead of forcing follow-up questions.",
+      hasRichWorkerOutput
+        ? `   - Detail Fidelity: the worker wrote a substantial reply (${event.fullOutputChars ?? event.summary?.length ?? 0} chars). If key design/plan/review details were truncated, call personal_bot_inspect_worker first so you don't drop critical points; and if the worker contains a full proposal/plan/review/table worth reading directly, explicitly flag in 1 short phrase that the user can open ${workerLink} for the complete details.`
+        : `   - If the worker produced a detailed plan/report worth reading directly beyond your brief, mention it in 1 short phrase alongside ${workerLink}.`,
       "   - Last line: **Needs your call?** — if no action is needed (or the best default is simply to keep waiting), explicitly say NO reply is needed (never force the user to burn a turn replying 'Option A' to do nothing; mention any optional override in a short parenthetical). Only offer Option A (Recommended) / Option B when progress is genuinely blocked on a human decision.",
     );
     if (senseGuard === "strict" && risk === "high") {
@@ -151,7 +191,9 @@ export function buildWorkerWakePrompt(
     }
   } else {
     instructions.push(
-      `1. Reply in 2–3 ultra-crisp lines in the user's language linking ${workerLink}: bottom-line outcome + whether any user action is needed (usually none).`,
+      hasRichWorkerOutput
+        ? `1. Reply in 3–5 crisp lines in the user's language linking ${workerLink}: bottom-line outcome + key concrete findings (call personal_bot_inspect_worker first if truncated details matter; flag in 1 short phrase if the full worker report is worth opening) + whether any user action is needed.`
+        : `1. Reply in 2–3 ultra-crisp lines in the user's language linking ${workerLink}: bottom-line outcome + whether any user action is needed (usually none).`,
     );
   }
 

@@ -1002,6 +1002,29 @@ export function PersonalBotSettingsScreen({ theme, host, layout }: PluginSurface
             disabled={state.saving}
             onValueChange={(autoWakeCommander) => update({ autoWakeCommander })}
           />
+          <SettingsSwitch
+            label={t("settingAutoArchiveLabel")}
+            hint={t("settingAutoArchiveHint")}
+            value={values.autoArchiveCompletedWorkers}
+            disabled={state.saving}
+            onValueChange={(autoArchiveCompletedWorkers) =>
+              update({ autoArchiveCompletedWorkers })
+            }
+          />
+          {values.autoArchiveCompletedWorkers ? (
+            <SettingsInput
+              label={t("settingAutoArchiveHoursLabel")}
+              hint={t("settingAutoArchiveHoursHint")}
+              initialValue={String(values.autoArchiveDelayHours)}
+              disabled={state.saving}
+              onChangeText={(raw) => {
+                const num = Number.parseInt(raw.trim(), 10);
+                if (Number.isFinite(num) && num >= 1 && num <= 168) {
+                  update({ autoArchiveDelayHours: num });
+                }
+              }}
+            />
+          ) : null}
           <SettingsSelect<SenseGuardMode>
             label={t("settingSenseGuardLabel")}
             hint={t("settingSenseGuardHint")}

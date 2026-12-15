@@ -73,6 +73,7 @@ import {
 import { clearWorkerAttention } from "./server/attention-cleaner";
 import {
   CommanderWaker,
+  formatWorkerWakeSnippet,
   isCommanderBusyStatus,
   shouldSendWorkerNotification,
 } from "./server/commander-wake";
@@ -148,6 +149,33 @@ export default function contribute(server: PluginServerContext) {
       const key = `${hostId}:${agentId}`;
       if (workerMonitor.isSessionReleased(hostId, agentId)) return false;
       return workerMonitor.listManagedSessionKeys(hostId).includes(key);
+    },
+    checkArchiveCandidate: ({
+      hostId,
+      agentId,
+      isDispatched,
+      status,
+      updatedAt,
+      lastUserMessageAt,
+      delayMs,
+      nowMs,
+    }) =>
+      workerMonitor.getAutoArchiveEligibility(
+        hostId,
+        agentId,
+        { isDispatched, status, updatedAt, lastUserMessageAt },
+        delayMs,
+        nowMs,
+      ),
+    sendWakePrompt: async (paseo, settings, botAgentId, prompt) => {
+      await waker.enqueueIdleAction(
+        paseo,
+        botAgentId,
+        async (resolvedId) => {
+          await paseo.agents.ref(resolvedId).send(prompt);
+        },
+        settings,
+      );
     },
   });
   const commanderTools = createPersonalBotTools(readSettings, bridge, workerMonitor);
@@ -304,6 +332,12 @@ export default function contribute(server: PluginServerContext) {
       // on completions, cancellations, AND errors — never interrupt Vesper or emit DispatchCards
       // for sessions the user is driving directly. Record only a compact freshness note on clean completion.
       if (isExternalSession) {
+        // If this was originally a Vesper-dispatched worker and the user directly ran a turn
+        // inside it (even from mobile/TUI), permanently mark it as user-taken-over so Vesper
+        // never auto-archives it later.
+        if (dispatchedBy && hostId) {
+          workerMonitor.releaseSession(hostId, agent.id);
+        }
         if (outcome.kind === "completed") {
           const tail = await paseo.agents
             .ref(agent.id)
@@ -391,12 +425,14 @@ export default function contribute(server: PluginServerContext) {
             ? outcome.reason
             : latestReplyFull?.slice(0, 260);
 
+      const wakeExcerpt =
+        outcome.kind === "completed" ? formatWorkerWakeSnippet(latestReplyFull) : null;
       const wakeDetail =
         outcome.kind === "failed"
           ? outcome.error.message
           : outcome.kind === "canceled"
             ? outcome.reason
-            : latestReplyFull?.slice(0, 700);
+            : wakeExcerpt?.snippet;
 
       const emitLocalTurnCard =
         settings.autoReportWorkers &&
@@ -446,26 +482,42 @@ export default function contribute(server: PluginServerContext) {
         snapshot?.labels?.[BOT_ROLE_LABEL] !== BOT_ROLE_COMMANDER &&
         (outcome.kind === "completed" || outcome.kind === "failed")
       ) {
-        void waker.wake(paseo, settings, {
-          botAgentId,
-          workerAgentId: agent.id,
-          hostId,
-          hostLabel,
-          workspaceId,
-          workspaceName,
-          taskTitle,
-          status,
-          riskLevel: resolvedRiskLevel,
-          source: isExternalSession ? "external" : "dispatched",
-          summary: wakeDetail,
-          provider: snapshot?.model
-            ? `${snapshot.provider}/${snapshot.model}`
-            : agent.provider,
-          eventKey: `${snapshot?.updatedAt ?? ""}:${outcome.kind}`,
-          beforeSend: emitLocalTurnCard,
-        });
+        void waker
+          .wake(paseo, settings, {
+            botAgentId,
+            workerAgentId: agent.id,
+            hostId,
+            hostLabel,
+            workspaceId,
+            workspaceName,
+            taskTitle,
+            status,
+            riskLevel: resolvedRiskLevel,
+            source: isExternalSession ? "external" : "dispatched",
+            summary: wakeDetail,
+            fullOutputChars: wakeExcerpt?.totalChars || undefined,
+            outputTruncated: wakeExcerpt?.truncated || undefined,
+            provider: snapshot?.model
+              ? `${snapshot.provider}/${snapshot.model}`
+              : agent.provider,
+            eventKey: `${snapshot?.updatedAt ?? ""}:${outcome.kind}`,
+            beforeSend: emitLocalTurnCard,
+          })
+          .then((wakeRes) => {
+            if (wakeRes !== "failed" && outcome.kind === "completed" && !isExternalSession && hostId) {
+              workerMonitor.markWorkerReported(hostId, agent.id, {
+                workerUpdatedAt: snapshot?.updatedAt ?? null,
+              });
+            }
+          });
       } else if (emitLocalTurnCard) {
-        void waker.enqueueIdleAction(paseo, botAgentId, emitLocalTurnCard, settings);
+        void waker.enqueueIdleAction(paseo, botAgentId, emitLocalTurnCard, settings).then(() => {
+          if (outcome.kind === "completed" && !isExternalSession && hostId) {
+            workerMonitor.markWorkerReported(hostId, agent.id, {
+              workerUpdatedAt: snapshot?.updatedAt ?? null,
+            });
+          }
+        });
       }
 
       // Auto-clear the local worker's unread dot once Personal Bot has ingested its clean completion
@@ -889,8 +941,13 @@ export default function contribute(server: PluginServerContext) {
       const res = await archiveAgentAcrossHosts(paseo, bridge, {
         hostQuery: hostId,
         agentId,
+        force: true,
       });
       if (!res.ok) return { ok: false, error: res.error };
+      if (res.hostId) {
+        workerMonitor.unmarkHandedOff(res.hostId, agentId);
+        workerMonitor.untrack(res.hostId, agentId);
+      }
       return { ok: true };
     } catch (error) {
       return {

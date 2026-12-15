@@ -14,7 +14,11 @@ import {
   type TaskRiskLevel,
 } from "../shared/contracts";
 import { appendDispatchCard, inspectWorkerAcrossHosts } from "./bot-manager";
-import { shouldSendWorkerNotification, type CommanderWaker } from "./commander-wake";
+import {
+  formatWorkerWakeSnippet,
+  shouldSendWorkerNotification,
+  type CommanderWaker,
+} from "./commander-wake";
 import type { MultiHostBridge } from "./host-bridge";
 
 type PaseoApi = PluginHandlerContext["paseo"];
@@ -114,6 +118,17 @@ export interface ManagedSessionMeta {
   managedAt: number;
   promptPrefix?: string | null;
   lastUserMessageAt?: string | null;
+  /** Epoch ms when Vesper successfully received a clean completion report for this worker. */
+  lastReportedAt?: number | null;
+  /** Worker updatedAt ISO timestamp at the time its clean completion was reported. */
+  lastReportedUpdatedAt?: string | null;
+}
+
+export interface AutoArchiveEligibility {
+  eligible: boolean;
+  reason?: string;
+  reportedAt?: number | null;
+  idleMinutes?: number;
 }
 
 export interface ObservedRemoteWorker {
@@ -279,7 +294,13 @@ export class RemoteWorkerMonitor {
 
   private addManagedKey(
     key: string,
-    meta?: { promptPrefix?: string | null; lastUserMessageAt?: string | null },
+    meta?: {
+      promptPrefix?: string | null;
+      lastUserMessageAt?: string | null;
+      lastReportedAt?: number | null;
+      lastReportedUpdatedAt?: string | null;
+      resetReported?: boolean;
+    },
   ): boolean {
     const removedReleased = this.releasedSessions.delete(key);
     const hadManaged = this.handedOffSessions.has(key);
@@ -297,14 +318,28 @@ export class RemoteWorkerMonitor {
       meta?.lastUserMessageAt !== undefined
         ? meta.lastUserMessageAt
         : prevMeta?.lastUserMessageAt ?? null;
+    const nextLastReportedAt = meta?.resetReported
+      ? null
+      : meta?.lastReportedAt !== undefined
+        ? meta.lastReportedAt
+        : prevMeta?.lastReportedAt ?? null;
+    const nextLastReportedUpdatedAt = meta?.resetReported
+      ? null
+      : meta?.lastReportedUpdatedAt !== undefined
+        ? meta.lastReportedUpdatedAt
+        : prevMeta?.lastReportedUpdatedAt ?? null;
     const metaChanged =
       !prevMeta ||
       prevMeta.promptPrefix !== nextPromptPrefix ||
-      prevMeta.lastUserMessageAt !== nextLastUserMessageAt;
+      prevMeta.lastUserMessageAt !== nextLastUserMessageAt ||
+      prevMeta.lastReportedAt !== nextLastReportedAt ||
+      prevMeta.lastReportedUpdatedAt !== nextLastReportedUpdatedAt;
     this.managedMeta.set(key, {
       managedAt: this.nowFn(),
       promptPrefix: nextPromptPrefix,
       lastUserMessageAt: nextLastUserMessageAt,
+      lastReportedAt: nextLastReportedAt,
+      lastReportedUpdatedAt: nextLastReportedUpdatedAt,
     });
     for (const k of this.managedMeta.keys()) {
       if (!this.handedOffSessions.has(k)) this.managedMeta.delete(k);
@@ -392,6 +427,88 @@ export class RemoteWorkerMonitor {
   isSessionReleased(hostId: string, agentId: string): boolean {
     if (!hostId || !agentId) return false;
     return this.releasedSessions.has(`${hostId}:${agentId}`);
+  }
+
+  /**
+   * Records that Vesper successfully received a clean completion report for a Vesper-dispatched
+   * worker session (no-op if the user already took over / released the session).
+   */
+  markWorkerReported(
+    hostId: string | undefined,
+    agentId: string,
+    opts?: { reportedAt?: number; workerUpdatedAt?: string | null },
+  ): void {
+    if (this.disposed || !hostId || !agentId) return;
+    const key = `${hostId}:${agentId}`;
+    if (this.releasedSessions.has(key)) return;
+    const reportedAt = typeof opts?.reportedAt === "number" ? opts.reportedAt : this.nowFn();
+    if (
+      this.addManagedKey(key, {
+        lastReportedAt: reportedAt,
+        lastReportedUpdatedAt: opts?.workerUpdatedAt ?? null,
+      })
+    ) {
+      void this.persistManaged();
+    }
+  }
+
+  /**
+   * Deterministic server-side eligibility gate for deferred autonomous worker archiving.
+   * Ensures only Vesper-dispatched, un-taken-over, cleanly idle & reported sessions past
+   * the cooling-off delay can ever be evaluated or autonomously archived.
+   */
+  getAutoArchiveEligibility(
+    hostId: string,
+    agentId: string,
+    observed: {
+      isDispatched: boolean;
+      status: string;
+      updatedAt: string;
+      lastUserMessageAt?: string | null;
+    },
+    delayMs: number,
+    nowMs = this.nowFn(),
+  ): AutoArchiveEligibility {
+    if (!hostId || !agentId) return { eligible: false, reason: "invalid_id" };
+    if (!observed.isDispatched) return { eligible: false, reason: "not_dispatched" };
+    if (observed.status !== "idle") return { eligible: false, reason: "not_idle" };
+    const key = `${hostId}:${agentId}`;
+    if (this.releasedSessions.has(key)) {
+      return { eligible: false, reason: "user_released" };
+    }
+    if (this.getUnseenDirectActivity(hostId, agentId)) {
+      return { eligible: false, reason: "direct_user_activity" };
+    }
+    if (this.isLocalBotTurnActive(agentId) || this.tracked.has(key)) {
+      return { eligible: false, reason: "active_round" };
+    }
+    if (
+      this.handedOffSessions.has(key) &&
+      this.isNewDirectUserTurn(key, { lastUserMessageAt: observed.lastUserMessageAt })
+    ) {
+      return { eligible: false, reason: "direct_user_turn" };
+    }
+    const updatedAtMs = Date.parse(observed.updatedAt);
+    if (!Number.isFinite(updatedAtMs)) {
+      return { eligible: false, reason: "invalid_timestamp" };
+    }
+    const meta = this.managedMeta.get(key);
+    const reportedAt = typeof meta?.lastReportedAt === "number" ? meta.lastReportedAt : null;
+    const anchorMs = reportedAt !== null ? Math.max(reportedAt, updatedAtMs) : updatedAtMs;
+    const idleMs = Math.max(0, nowMs - anchorMs);
+    if (idleMs < Math.max(0, delayMs)) {
+      return {
+        eligible: false,
+        reason: "within_grace_period",
+        reportedAt,
+        idleMinutes: Math.max(0, Math.round(idleMs / 60_000)),
+      };
+    }
+    return {
+      eligible: true,
+      reportedAt,
+      idleMinutes: Math.max(1, Math.round(idleMs / 60_000)),
+    };
   }
 
   /**
@@ -571,7 +688,7 @@ export class RemoteWorkerMonitor {
     });
     if (opts?.localHostId) {
       const key = `${opts.localHostId}:${agentId}`;
-      if (this.addManagedKey(key, { promptPrefix: opts.dispatchedPrompt })) {
+      if (this.addManagedKey(key, { promptPrefix: opts.dispatchedPrompt, resetReported: true })) {
         void this.persistManaged();
       }
     }
@@ -742,6 +859,10 @@ export class RemoteWorkerMonitor {
                 promptPrefix: typeof m.promptPrefix === "string" ? m.promptPrefix : null,
                 lastUserMessageAt:
                   typeof m.lastUserMessageAt === "string" ? m.lastUserMessageAt : null,
+                lastReportedAt:
+                  typeof m.lastReportedAt === "number" ? m.lastReportedAt : null,
+                lastReportedUpdatedAt:
+                  typeof m.lastReportedUpdatedAt === "string" ? m.lastReportedUpdatedAt : null,
               });
             }
           }
@@ -973,7 +1094,7 @@ export class RemoteWorkerMonitor {
     const key = `${worker.hostId}:${worker.agentId}`;
     const prev = this.tracked.get(key);
     const now = this.nowFn();
-    this.addManagedKey(key, { promptPrefix: worker.dispatchedPrompt });
+    this.addManagedKey(key, { promptPrefix: worker.dispatchedPrompt, resetReported: true });
     this.tracked.set(key, {
       hostId: worker.hostId,
       hostLabel: worker.hostLabel || prev?.hostLabel || worker.hostId,
@@ -1288,7 +1409,8 @@ export class RemoteWorkerMonitor {
           )
           ?.text?.trim();
         const summary = latestAssistant ? latestAssistant.slice(0, 260) : undefined;
-        const wakeSummary = latestAssistant ? latestAssistant.slice(0, 700) : undefined;
+        const wakeExcerpt = formatWorkerWakeSnippet(latestAssistant);
+        const wakeSummary = wakeExcerpt.snippet;
 
         let nextStatus: DispatchCardStatus;
         if (
@@ -1585,6 +1707,8 @@ export class RemoteWorkerMonitor {
             riskLevel: entry.riskLevel ?? "medium",
             source: entry.source ?? "dispatched",
             summary: wakeSummary,
+            fullOutputChars: wakeExcerpt.totalChars || undefined,
+            outputTruncated: wakeExcerpt.truncated || undefined,
             provider: entry.provider,
             eventKey,
             beforeSend: emitTerminalCard,
@@ -1593,6 +1717,12 @@ export class RemoteWorkerMonitor {
             // Keep persisted entry so the next poll or post-restart reconnect retries auto-report.
             continue;
           }
+          if (nextStatus === "completed" && !isExternal) {
+            this.markWorkerReported(entry.hostId, entry.agentId, {
+              reportedAt: this.nowFn(),
+              workerUpdatedAt: remoteUpdatedAt,
+            });
+          }
         } else if (emitTerminalCard) {
           await this.waker.enqueueIdleAction(
             this.livePaseo,
@@ -1600,6 +1730,12 @@ export class RemoteWorkerMonitor {
             emitTerminalCard,
             settings,
           );
+          if (nextStatus === "completed" && !isExternal) {
+            this.markWorkerReported(entry.hostId, entry.agentId, {
+              reportedAt: this.nowFn(),
+              workerUpdatedAt: remoteUpdatedAt,
+            });
+          }
         }
 
         // Clear the worker's unread/attention dot once Personal Bot has ingested a clean

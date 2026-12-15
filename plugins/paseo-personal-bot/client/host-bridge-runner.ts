@@ -583,6 +583,58 @@ async function executeBridgeAction(cmd: BridgeCommand): Promise<unknown> {
 
   if (cmd.action === "archive-agent") {
     const agentId = String(p.agentId ?? "");
+    const autonomous = p.autonomous === true;
+    const force = autonomous ? false : p.force === true;
+    const refreshed = await api.agents.ref(agentId).refresh().catch(() => null);
+    const snap = refreshed?.agent;
+    if (snap) {
+      if (snap.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER) {
+        return { archived: false, error: "Refusing to archive Vesper commander session via archive_agent." };
+      }
+      if (snap.archivedAt) {
+        return { archived: true, alreadyArchived: true };
+      }
+      const rawStatus = String(snap.status ?? "");
+      const isActive =
+        rawStatus === "running" ||
+        rawStatus === "initializing" ||
+        rawStatus === "waiting" ||
+        (rawStatus !== "error" && (snap.backgroundWork?.count ?? 0) > 0);
+      const needsPermission =
+        (snap.pendingPermissions?.length ?? 0) > 0 ||
+        (Boolean(snap.requiresAttention) && snap.attentionReason === "permission");
+      if (autonomous || !force) {
+        if (isActive) {
+          return {
+            archived: false,
+            error: "Agent is still running or waiting on background work; refusing to archive.",
+          };
+        }
+        if (needsPermission) {
+          return {
+            archived: false,
+            error: "Agent is waiting for user permission/input; refusing to archive.",
+          };
+        }
+      }
+      if (autonomous) {
+        if (!snap.labels?.[BOT_DISPATCHED_BY_LABEL]) {
+          return {
+            archived: false,
+            error: "Autonomous archiving is restricted to Vesper-dispatched worker sessions.",
+          };
+        }
+        if (
+          rawStatus === "error" ||
+          (Boolean(snap.requiresAttention) && snap.attentionReason === "error")
+        ) {
+          return {
+            archived: false,
+            error: "Agent is in an error state; refusing to autonomously archive.",
+          };
+        }
+      }
+    }
     await api.agents.ref(agentId).archive();
     return { archived: true };
   }

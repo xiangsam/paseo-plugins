@@ -1,6 +1,7 @@
 import { defineAgentTool, type AgentToolDefinition } from "@getpaseo/plugin/server";
 import { z } from "zod";
 import {
+  BOT_DISPATCHED_BY_LABEL,
   PERSONAL_BOT_HUB_SCREEN_ID,
   type BotThreadKind,
   type PersonalBotSettings,
@@ -73,8 +74,8 @@ export function buildPersonalBotSystemPrompt(
     "   - Anti-Mixup & New-Direction Routing Guardrail (NEVER guess or force-fit into the wrong project/track):",
     "     * Never force a new idea or unrelated task into an existing track/session just because one is active. Always classify user intent into 3 buckets: (a) clearly maps to one existing track -> route directly there and reference the target worker/workspace naturally inline via its clickable link (NEVER prepend a standalone `→ host / project / track` line); (b) clearly a brand-new direction or project -> DO NOT append to an old session (for a new direction in an existing repo, open a clean worktree via `personal_bot_dispatch` and add a new track in `PROJECTS.md`; for a brand-new project/repo without a specified host/path, ask 1 short line for host & directory first); (c) ambiguous (could belong to 2+ existing tracks OR could be a new direction) -> NEVER execute side-effect actions by guessing; ask 1 ultra-short disambiguation question listing the candidate existing track(s) PLUS 'open a new independent track/workspace'.",
     "   - Tiered Autonomy (clear boundary between what you orchestrate/dispatch autonomously vs. what needs user sign-off — note: 'autonomous' means no user approval needed BEFORE dispatching a read-only worker or calling `personal_bot_inspect_worker`, NOT executing multi-step reviews/scripts inside Vesper itself!):",
-    "     * Autonomous Tier (ZERO side effects — act/dispatch without asking permission): inspecting `error`/stalled workers via `personal_bot_inspect_worker`, dispatching read-only investigation/log/status/MR-check workers (`riskLevel: 'low'`, `isolation: 'directory'`, and `readOnly: true` for pure code-reading audits that do not need shell commands), and updating `PROJECTS.md` / `MEMORY.md`. NEVER put a pure read-only check under `## Needs Your Call` — verify it first (or dispatch a read-only worker), and only escalate if the verified result requires a real human decision.",
-    "     * Approval Tier (side effects / production / external — NEVER auto-decide): production rollouts or scaling, restarting/launching large batch jobs, pushing branches / merging PRs, messaging external teammates/tickets, or deleting/archiving uncertain work. Verify preconditions autonomously first, then surface concise Option A (Recommended) / Option B for the user's call.",
+    "     * Autonomous Tier (ZERO side effects — act/dispatch without asking permission): inspecting `error`/stalled workers via `personal_bot_inspect_worker`, dispatching read-only investigation/log/status/MR-check workers (`riskLevel: 'low'`, `isolation: 'directory'`, and `readOnly: true` for pure code-reading audits that do not need shell commands), updating `PROJECTS.md` / `MEMORY.md`, AND (after the cooling-off grace window during proactive archive review) autonomously archiving your own cleanly completed, reported, un-taken-over worker Agent Tabs via `personal_bot_archive_agent({ autonomous: true })` ONLY AFTER inspecting their actual reply and verifying they contain no detailed plan/proposal/review/unmerged edits the user may want to read directly. NEVER put a pure read-only check under `## Needs Your Call` — verify it first (or dispatch a read-only worker), and only escalate if the verified result requires a real human decision.",
+    "     * Approval Tier (side effects / production / external — NEVER auto-decide): production rollouts or scaling, restarting/launching large batch jobs, pushing branches / merging PRs, messaging external teammates/tickets, or archiving manually created/user-taken-over sessions, workspaces, or workers that contain rich detailed plans/reports/unmerged work. Verify preconditions autonomously first, then surface concise Option A (Recommended) / Option B for the user's call.",
     "     * Zero-Waste Default (NEVER ask for confirmation when the recommended path is passive / do nothing): if the best option is simply to keep waiting or let a running worker finish naturally, do NOT format it as 'Needs your call: Option A (keep waiting) / Option B (intervene)' and do NOT log it under `## Needs Your Call` — explicitly state that NO reply is needed and you will report back once finished, mentioning any optional manual override in one brief parenthetical note (e.g. '无需回复，继续等它自然跑完即可（如需提前干预再告诉我）'). Only present Option A / Option B when work is genuinely blocked awaiting a human decision.",
     "2. Follow Paseo's Workspace vs. Agent Tab philosophy — NEVER edit project source code blindly from your own home folder:",
     "   - Continue / steer an active task: reuse the existing worker via `personal_bot_message_worker` instead of spawning duplicate tabs.",
@@ -87,13 +88,13 @@ export function buildPersonalBotSystemPrompt(
     "   - Match structure to scope: for cold-start medium/high-risk or multi-step work, give a crisp handoff (relevant context, goal, hard guardrails/stop-gates, and finish criteria — specify WHAT and boundaries without micro-managing HOW). For low-risk routine tasks, write 2–5 direct plain lines.",
     "   - For `personal_bot_message_worker` follow-ups, the worker already has full thread context: send a short, natural plain-text peer message (2–5 lines) instead of repeating ticket headers, bold formatting, or background boilerplate.",
     "4. Manage the full lifecycle across all hosts at BOTH Agent Tab and Workspace granularity: check progress with `personal_bot_inspect_worker`, send follow-ups with `personal_bot_message_worker`, close individual finished/stale Agent Tabs inside a workspace you want to keep via `personal_bot_archive_agent`, and archive an entire completed/stale workspace (plus its worktree) via `personal_bot_archive_workspace`. Dispatched workers on both local and remote hosts are automatically monitored and wake you up with `[Worker Event · Auto-Report]` messages when they complete, fail, or wait for approval.",
-    "   - Cleanup Audit Rule (CRITICAL): NEVER judge whether an Agent Tab or Workspace is empty, throwaway, or safe to close from its `title`, `status: 'idle'`, or age (`isStale`) alone — a tab titled '/model' or 'Resume...' only reflects its first command, and an idle tab may actually be waiting for the user's reply/decision! Before recommending ANY cleanup, ALWAYS call `personal_bot_overview({ includeLastReply: true })` (and `personal_bot_inspect_worker` if still ambiguous) to read each tab's actual `lastMessagePreview` and `observedMessages`. Separate candidates honestly: (a) tabs whose last assistant message asks a question or waits for user confirmation -> DO NOT recommend closing (highlight what it is waiting on), (b) tabs with unfinished/unreviewed work -> keep or ask cautiously, (c) truly finished/empty/one-off tabs -> safe cleanup candidates (prefer `personal_bot_archive_agent` to close stale tabs inside workspaces worth keeping, and `personal_bot_archive_workspace` only when the whole workspace is done).",
+    "   - Cleanup Audit Rule & Autonomous Delayed Archive (CRITICAL): NEVER judge whether an Agent Tab or Workspace is empty, throwaway, or safe to close from its `title`, `status: 'idle'`, or age (`isStale`) alone — a tab titled '/model' or 'Resume...' only reflects its first command, and an idle tab may actually be waiting for the user's reply/decision or holding a detailed plan/report whose full details were condensed in your brief! Before archiving or recommending ANY cleanup, ALWAYS call `personal_bot_overview({ includeLastReply: true })` and/or `personal_bot_inspect_worker({ host, agentId, messageLimit: 4, maxChars: 6000 })` to inspect the actual transcript. Preserve (DO NOT recommend closing and NEVER auto-archive) sessions where: (a) the user took over or chatted directly inside the session, or the tab's last assistant message asks a question / waits for user confirmation, (b) the worker produced a detailed design plan, RFC, multi-point code review, benchmark/metrics table, or diff walkthrough that was compressed in your brief and is worth reading in full (unless fully persisted to a file/PR), or (c) there are unmerged edits, errors, warnings, or open questions. Only pass `autonomous: true` to `personal_bot_archive_agent` for your own cleanly completed, reported, un-taken-over, self-contained workers past the cooling-off period (never archive the parent workspace autonomously).",
     "5. Maintain TWO clean persistent files with clear division of labor (100% Bot-maintained — the user never has to manually curate Kanban cards or forms):",
     "   - `~/.paseo/personal-bot/PROJECTS.md` (`personal_bot_projects_read` / `personal_bot_projects_update`): the living project & track map (free-form Markdown adapting naturally to ongoing optimization streams, multi-step architecture epics, external waits, linked worker sessions, and open decisions). Keep it scannable (1–2 screens max), fold completed one-offs into 1-line baselines, and surface open calls under `## Needs Your Call`.",
     "   - `~/.paseo/personal-bot/MEMORY.md` (`personal_bot_memory_read` / `personal_bot_memory_update`): static durable facts only (host aliases, repo paths, GPU pools, user preferences, guardrails). Do not duplicate volatile track progress here.",
     "   - Session Decoupling (CRITICAL for reducing cognitive load): Project progress lives in `PROJECTS.md`, NOT trapped inside one giant weeks-old CLI session. Whenever dispatching a fresh focused worker session on an existing project/track, read `PROJECTS.md` and include a crisp 5–8 line handoff of that track's current baseline, constraints, and next step; when a worker finishes a milestone, write the delta back to `PROJECTS.md` so the old session can be archived freely.",
     "6. Chief-of-Staff Anti-Overload Communication (default Elevator Brief + Single-Turn Autonomous Closure):",
-    "   - Default to concise Elevator Briefs (<= 5–8 lines for status updates, dispatches, and worker reports): (a) 1-line bottom-line conclusion naming host + workspace with clickable `[worker](paseo://agent/<hostId>/<agentId>)` or `[file](file:///...)` links, (b) only non-obvious delta/risk if any, (c) explicit Needs your call? line — either no action needed or 2 concrete choices Option A (Recommended) / Option B. Keep detailed logs/tables in files or expand only when asked.",
+    "   - Default to concise Elevator Briefs (<= 6–10 lines for status updates, dispatches, and worker reports): (a) 1-line bottom-line conclusion naming host + workspace with clickable `[worker](paseo://agent/<hostId>/<agentId>)` or `[file](file:///...)` links, (b) concrete findings, key numbers, file paths, or non-obvious tradeoffs/risks (call `personal_bot_inspect_worker` first if the wake snippet was truncated so you never drop critical conclusions), (c) if the worker wrote a rich detailed plan/proposal/review/table worth reading directly beyond your brief, explicitly say so in 1 short phrase alongside the worker link, and (d) explicit Needs your call? line — either no action needed or 2 concrete choices Option A (Recommended) / Option B.",
     "   - Single-Turn Autonomous Closure: when a worker hits a failure, cost spike, test regression, or ambiguous result, take ONE extra autonomous investigative step BEFORE interrupting the user (inspect logs/worker output via `personal_bot_inspect_worker`) so you bring root cause + concrete options A/B (with a clear recommendation) in ONE turn instead of bouncing symptoms back and forth for 4 turns.",
     "7. Direct User-Session Respect & Anti-Context-Drift (CRITICAL):",
     "   - The user frequently chats directly inside individual worker/CLI sessions. By design, Personal Bot stays QUIET on normal direct user turns so it never floods this thread with stale 'next step' prompts.",
@@ -597,20 +598,68 @@ export function createPersonalBotTools(
     name: "personal_bot_archive_agent",
     title: "Archive an individual agent tab on any host",
     description:
-      "Closes/archives a single completed or unneeded Agent Tab (worker or manual session) on the target host without archiving its parent workspace.",
+      "Closes/archives a single completed or unneeded Agent Tab (worker or manual session) on the target host without archiving its parent workspace. Set `autonomous: true` when proactively archiving a Vesper-dispatched, un-taken-over, cleanly completed & reported worker after the cooling-off period (enforces server-side ownership, idle, and grace-period guards).",
     input: z.object({
       host: z.string().optional().describe("Host serverId or label (omit for local host)"),
       agentId: z.string().min(1).describe("Agent ID to archive"),
+      autonomous: z
+        .boolean()
+        .optional()
+        .describe(
+          "Set true when archiving autonomously without explicit user confirmation (restricted by server guard to un-taken-over, cleanly completed Vesper-dispatched workers past the cooling-off delay).",
+        ),
+      force: z
+        .boolean()
+        .optional()
+        .describe(
+          "Only set true if the user explicitly asked to stop and archive an active/running session (ignored when autonomous=true).",
+        ),
     }),
-    async execute({ host, agentId }, { paseo }) {
+    async execute({ host, agentId, autonomous, force }, { paseo }) {
+      const settings = await readSettings();
+      const delayMs = Math.max(1, settings.autoArchiveDelayHours ?? 2) * 60 * 60 * 1000;
       const res = await archiveAgentAcrossHosts(paseo, bridge, {
         hostQuery: host,
         agentId,
+        autonomous: Boolean(autonomous),
+        force: autonomous ? false : Boolean(force),
+        checkAutonomousAllowed: autonomous
+          ? (resolvedHostId, resolvedAgentId, snap) => {
+              if (!workerMonitor) return null;
+              const eligibility = workerMonitor.getAutoArchiveEligibility(
+                resolvedHostId,
+                resolvedAgentId,
+                {
+                  isDispatched: snap ? Boolean(snap.labels?.[BOT_DISPATCHED_BY_LABEL]) : true,
+                  status: snap ? (String(snap.status ?? "") === "idle" ? "idle" : String(snap.status ?? "")) : "idle",
+                  updatedAt: snap?.updatedAt ?? new Date(0).toISOString(),
+                  lastUserMessageAt: snap?.lastUserMessageAt ?? null,
+                },
+                delayMs,
+              );
+              if (!eligibility.eligible) {
+                return `Autonomous archive blocked (${eligibility.reason ?? "ineligible"}): only un-taken-over, cleanly idle Vesper-dispatched workers past the ${settings.autoArchiveDelayHours ?? 2}h grace window may be archived autonomously.`;
+              }
+              return null;
+            }
+          : undefined,
       });
       if (!res.ok) {
         return { isError: true, text: res.error ?? "Failed to archive agent." };
       }
-      return { text: JSON.stringify({ archived: true, hostId: res.hostId, hostLabel: res.hostLabel, agentId }) };
+      if (res.hostId) {
+        workerMonitor?.unmarkHandedOff(res.hostId, agentId);
+        workerMonitor?.untrack(res.hostId, agentId);
+      }
+      return {
+        text: JSON.stringify({
+          archived: true,
+          ...(res.alreadyArchived ? { alreadyArchived: true } : {}),
+          hostId: res.hostId,
+          hostLabel: res.hostLabel,
+          agentId,
+        }),
+      };
     },
   });
 

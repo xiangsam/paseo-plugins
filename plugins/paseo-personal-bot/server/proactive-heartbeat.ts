@@ -27,6 +27,7 @@ const DEFAULT_CHECK_INTERVAL_MS = 10 * 60 * 1000; // 10 minutes
 const DEFAULT_IDLE_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour idle before nudging open decisions
 const DEFAULT_REMIND_COOLDOWN_MS = 4 * 60 * 60 * 1000; // cooldown when maxRemindersPerItem > 1
 const DEFAULT_MAX_REMINDERS_PER_ITEM = 1; // remind once per open decision; never nag repeatedly
+const DEFAULT_MAX_ARCHIVE_CANDIDATES_PER_TICK = 5;
 
 export interface ParsedDecisionItem {
   key: string;
@@ -43,6 +44,7 @@ interface TrackedDecisionState {
 interface HeartbeatPersistedState {
   decisions: Record<string, TrackedDecisionState>;
   investigatedErrors: Record<string, number>;
+  evaluatedArchives: Record<string, number>;
 }
 
 export interface HeartbeatHubSnapshot {
@@ -66,11 +68,26 @@ export interface FailedWorkerSignal {
   signature: string;
 }
 
+export interface ArchiveCandidateSignal {
+  hostId: string;
+  hostLabel: string;
+  workspaceId: string;
+  workspaceName: string;
+  projectName?: string | null;
+  agentId: string;
+  title: string;
+  updatedAt: string;
+  idleMinutes: number;
+  reportedAt?: number | null;
+  signature: string;
+}
+
 export interface HeartbeatTickResult {
   triggered: boolean;
-  reason?: "stale_decisions" | "failed_workers" | "combined";
+  reason?: "stale_decisions" | "failed_workers" | "archive_review" | "combined";
   staleDecisions: ParsedDecisionItem[];
   failedWorkers: FailedWorkerSignal[];
+  archiveCandidates: ArchiveCandidateSignal[];
 }
 
 export interface ProactiveHeartbeatOptions {
@@ -80,6 +97,7 @@ export interface ProactiveHeartbeatOptions {
   idleThresholdMs?: number;
   remindCooldownMs?: number;
   maxRemindersPerItem?: number;
+  maxArchiveCandidatesPerTick?: number;
   now?: () => number;
   readHub?: (
     paseo: PaseoApi,
@@ -102,6 +120,21 @@ export interface ProactiveHeartbeatOptions {
    * proactive failed-worker triage; direct user sessions stay completely silent.
    */
   isManagedSession?: (hostId: string, agentId: string) => boolean;
+  /**
+   * Optional deterministic eligibility gate for deferred autonomous archive review.
+   * Only Vesper-dispatched, un-taken-over, cleanly idle & reported sessions past the
+   * configured cooling-off delay should return `{ eligible: true }`.
+   */
+  checkArchiveCandidate?: (input: {
+    hostId: string;
+    agentId: string;
+    isDispatched: boolean;
+    status: string;
+    updatedAt: string;
+    lastUserMessageAt?: string | null;
+    delayMs: number;
+    nowMs: number;
+  }) => { eligible: boolean; reportedAt?: number | null; idleMinutes?: number };
 }
 
 const PLACEHOLDER_RE =
@@ -176,8 +209,10 @@ export function parsePendingDecisionsFromProjects(markdown: string): ParsedDecis
 export function buildProactiveHeartbeatPrompt(input: {
   staleDecisions: readonly ParsedDecisionItem[];
   failedWorkers: readonly FailedWorkerSignal[];
+  archiveCandidates?: readonly ArchiveCandidateSignal[];
   idleMinutes: number;
 }): string {
+  const archiveCandidates = input.archiveCandidates ?? [];
   const lines: string[] = [
     "[Proactive Chief-of-Staff Heartbeat · Tiered Autonomy]",
   ];
@@ -202,13 +237,53 @@ export function buildProactiveHeartbeatPrompt(input: {
     }
   }
 
+  if (archiveCandidates.length > 0) {
+    lines.push(
+      "",
+      "Completed Vesper Worker Sessions Eligible for Autonomous Archive Review (un-taken-over & quiet past grace period):",
+    );
+    for (const c of archiveCandidates) {
+      const link = `[${c.title}](paseo://agent/${c.hostId}/${c.agentId})`;
+      lines.push(
+        `- ${link} on ${c.hostLabel} / ${c.workspaceName} (hostId: ${c.hostId}, workspaceId: ${c.workspaceId}, agentId: ${c.agentId}, idle: ~${c.idleMinutes}m, updatedAt: ${c.updatedAt})`,
+      );
+    }
+  }
+
   lines.push(
     "",
     "Instructions (follow Tiered Autonomy strictly — ZERO nagging, ZERO unauthorized side effects):",
-    "1. Autonomous Read-Only Actions (DO IT NOW without asking): for any error session above or any item that only needs read-only verification (checking Bore/GPU job status, reading logs, checking issue/ticket updates, inspecting worker output via personal_bot_inspect_worker), investigate autonomously right now and update PROJECTS.md with the verified facts. Always inspect the relevant live session(s) first — the user may have already resolved the item directly inside that session.",
-    "2. High-Impact / Side-Effect Decisions (NEVER execute unilaterally): for production rollouts, full scaling, batch restarts, code pushes, or external messages, verify preconditions read-only if helpful, then present a crisp Elevator Brief (<= 6–8 lines in the user's language) with concrete Option A (Recommended) / Option B so the user can approve in one short reply.",
-    "3. If everything turns out to be already resolved or needs zero user action after your read-only check, update PROJECTS.md silently and leave just a 1–2 line note.",
   );
+
+  let step = 1;
+  if (input.failedWorkers.length > 0 || input.staleDecisions.length > 0) {
+    lines.push(
+      `${step}. Autonomous Read-Only Actions (DO IT NOW without asking): for any error session above or any item that only needs read-only verification (checking Bore/GPU job status, reading logs, checking issue/ticket updates, inspecting worker output via personal_bot_inspect_worker), investigate autonomously right now and update PROJECTS.md with the verified facts. Always inspect the relevant live session(s) first — the user may have already resolved the item directly inside that session.`,
+    );
+    step++;
+    lines.push(
+      `${step}. High-Impact / Side-Effect Decisions (NEVER execute unilaterally): for production rollouts, full scaling, batch restarts, code pushes, or external messages, verify preconditions read-only if helpful, then present a crisp Elevator Brief (<= 6–8 lines in the user's language) with concrete Option A (Recommended) / Option B so the user can approve in one short reply.`,
+    );
+    step++;
+  }
+
+  if (archiveCandidates.length > 0) {
+    lines.push(
+      `${step}. Autonomous Delayed Archive Review (CRITICAL — protect detailed plans & reports from detail loss):`,
+      "   - For EVERY candidate above, you MUST call personal_bot_inspect_worker({ host, agentId, messageLimit: 4, maxChars: 6000 }) FIRST. NEVER decide from title, age, or memory alone.",
+      "   - Takeover Check: if the recent messages show the user chatted directly inside that worker session (taking over from Vesper), KEEP it immediately (do NOT archive).",
+      "   - Detail-Loss & Rich-Report Check: Vesper's earlier brief often condenses long worker replies. KEEP the session (do NOT archive) if the worker's output contains a detailed plan, architecture/design proposal, multi-point code review, benchmark/metrics table, diff walkthrough, unmerged code edits, warnings, or open questions that the user may want to open and read carefully (unless all substantive details were already saved to a persistent file/PR/doc and nothing unique remains in the worker transcript).",
+      "   - Archive ONLY when clearly safe: cleanly finished, never taken over by the user, already reported, AND self-contained / fully captured (e.g. one-off status/log check, simple verification, ops query, or fully merged/file-backed deliverable) so the user has no need to open that worker terminal. Call personal_bot_archive_agent({ host, agentId, autonomous: true }) (archive the Agent Tab only, NEVER archive the workspace unless explicitly asked), and silently tidy any dead link in PROJECTS.md.",
+      "   - Crisp Zero-Nag Note: reply in 1–3 ultra-short lines in the user's language listing what you archived and/or why a candidate was kept (e.g. '保留了 [worker]：包含完整方案/细节表，方便你点进去细看，无需回复'). NEVER ask for confirmation and NEVER add archive-review notes to PROJECTS.md -> Needs Your Call.",
+    );
+    step++;
+  }
+
+  if (input.failedWorkers.length > 0 || input.staleDecisions.length > 0) {
+    lines.push(
+      `${step}. If everything turns out to be already resolved or needs zero user action after your read-only check, update PROJECTS.md silently and leave just a 1–2 line note.`,
+    );
+  }
 
   return lines.join("\n");
 }
@@ -234,6 +309,7 @@ export class ProactiveHeartbeat {
   private readonly idleThresholdMs: number;
   private readonly remindCooldownMs: number;
   private readonly maxRemindersPerItem: number;
+  private readonly maxArchiveCandidatesPerTick: number;
   private readonly nowFn: () => number;
   private readonly readHubFn: (
     paseo: PaseoApi,
@@ -252,6 +328,18 @@ export class ProactiveHeartbeat {
     fallbackBotAgentId: string,
   ) => Promise<string | null>;
   private readonly isManagedSessionFn: ((hostId: string, agentId: string) => boolean) | null;
+  private readonly checkArchiveCandidateFn:
+    | ((input: {
+        hostId: string;
+        agentId: string;
+        isDispatched: boolean;
+        status: string;
+        updatedAt: string;
+        lastUserMessageAt?: string | null;
+        delayMs: number;
+        nowMs: number;
+      }) => { eligible: boolean; reportedAt?: number | null; idleMinutes?: number })
+    | null;
 
   constructor(
     private readonly readSettings: () => Promise<PersonalBotSettings>,
@@ -264,6 +352,8 @@ export class ProactiveHeartbeat {
     this.idleThresholdMs = options?.idleThresholdMs ?? DEFAULT_IDLE_THRESHOLD_MS;
     this.remindCooldownMs = options?.remindCooldownMs ?? DEFAULT_REMIND_COOLDOWN_MS;
     this.maxRemindersPerItem = options?.maxRemindersPerItem ?? DEFAULT_MAX_REMINDERS_PER_ITEM;
+    this.maxArchiveCandidatesPerTick =
+      options?.maxArchiveCandidatesPerTick ?? DEFAULT_MAX_ARCHIVE_CANDIDATES_PER_TICK;
     this.nowFn = options?.now ?? (() => Date.now());
     this.readHubFn =
       options?.readHub ??
@@ -331,6 +421,7 @@ export class ProactiveHeartbeat {
         return routed?.agentId ?? null;
       });
     this.isManagedSessionFn = options?.isManagedSession ?? null;
+    this.checkArchiveCandidateFn = options?.checkArchiveCandidate ?? null;
   }
 
   attachPaseo(paseo: PaseoApi): void {
@@ -357,9 +448,13 @@ export class ProactiveHeartbeat {
           parsed?.investigatedErrors && typeof parsed.investigatedErrors === "object"
             ? parsed.investigatedErrors
             : {},
+        evaluatedArchives:
+          parsed?.evaluatedArchives && typeof parsed.evaluatedArchives === "object"
+            ? parsed.evaluatedArchives
+            : {},
       };
     } catch {
-      return { decisions: {}, investigatedErrors: {} };
+      return { decisions: {}, investigatedErrors: {}, evaluatedArchives: {} };
     }
   }
 
@@ -376,13 +471,13 @@ export class ProactiveHeartbeat {
 
   async tick(): Promise<HeartbeatTickResult> {
     if (this.disposed || this.running || !this.livePaseo) {
-      return { triggered: false, staleDecisions: [], failedWorkers: [] };
+      return { triggered: false, staleDecisions: [], failedWorkers: [], archiveCandidates: [] };
     }
     this.running = true;
     try {
       const settings = await this.readSettings();
       if (!settings.autoWakeCommander) {
-        return { triggered: false, staleDecisions: [], failedWorkers: [] };
+        return { triggered: false, staleDecisions: [], failedWorkers: [], archiveCandidates: [] };
       }
 
       const [projectsSnap, hub, state] = await Promise.all([
@@ -392,13 +487,13 @@ export class ProactiveHeartbeat {
       ]);
 
       if (!hub?.bot?.agentId) {
-        return { triggered: false, staleDecisions: [], failedWorkers: [] };
+        return { triggered: false, staleDecisions: [], failedWorkers: [], archiveCandidates: [] };
       }
 
       // Never interrupt Personal Bot while it is actively mid-turn
       const botStatus = String(hub.bot.status ?? "");
       if (botStatus === "running" || botStatus === "initializing" || botStatus === "waiting") {
-        return { triggered: false, staleDecisions: [], failedWorkers: [] };
+        return { triggered: false, staleDecisions: [], failedWorkers: [], archiveCandidates: [] };
       }
 
       const now = this.nowFn();
@@ -482,7 +577,72 @@ export class ProactiveHeartbeat {
         }
       }
 
-      // Prune old error signatures older than 7 days that are no longer active
+      // 3. Scan for completed, un-taken-over Vesper-dispatched workers past the cooling-off delay
+      // so Vesper can inspect their actual output and autonomously archive ones with no omitted
+      // detailed plans/reports worth reading directly.
+      const activeArchiveSignatures = new Set<string>();
+      const archiveCandidates: ArchiveCandidateSignal[] = [];
+      const autoArchiveEnabled = settings.autoArchiveCompletedWorkers !== false;
+      const archiveDelayMs = Math.max(1, settings.autoArchiveDelayHours ?? 2) * 60 * 60 * 1000;
+
+      if (autoArchiveEnabled) {
+        for (const ws of hub.workspaces) {
+          for (const ag of ws.agents ?? []) {
+            if (!ag.isDispatched || ag.status !== "idle") continue;
+            const sig = `${ws.hostId}:${ag.agentId}@${ag.updatedAt}`;
+            activeArchiveSignatures.add(sig);
+            if (sig in state.evaluatedArchives) continue;
+
+            let eligibility: { eligible: boolean; reportedAt?: number | null; idleMinutes?: number };
+            if (this.checkArchiveCandidateFn) {
+              eligibility = this.checkArchiveCandidateFn({
+                hostId: ws.hostId,
+                agentId: ag.agentId,
+                isDispatched: Boolean(ag.isDispatched),
+                status: ag.status,
+                updatedAt: ag.updatedAt,
+                lastUserMessageAt: ag.lastUserMessageAt ?? null,
+                delayMs: archiveDelayMs,
+                nowMs: now,
+              });
+            } else {
+              const managedOk = this.isManagedSessionFn
+                ? this.isManagedSessionFn(ws.hostId, ag.agentId)
+                : true;
+              const updatedAtMs = Date.parse(ag.updatedAt);
+              const idleMs = Number.isFinite(updatedAtMs) ? Math.max(0, now - updatedAtMs) : 0;
+              eligibility = {
+                eligible: managedOk && Number.isFinite(updatedAtMs) && idleMs >= archiveDelayMs,
+                idleMinutes: Math.max(1, Math.round(idleMs / 60_000)),
+              };
+            }
+
+            if (!eligibility.eligible) continue;
+            archiveCandidates.push({
+              hostId: ws.hostId,
+              hostLabel: ws.hostLabel,
+              workspaceId: ws.id,
+              workspaceName: ws.title,
+              projectName: ws.projectName || null,
+              agentId: ag.agentId,
+              title: ag.title || ws.title,
+              updatedAt: ag.updatedAt,
+              idleMinutes: eligibility.idleMinutes ?? Math.round(archiveDelayMs / 60_000),
+              reportedAt: eligibility.reportedAt ?? null,
+              signature: sig,
+            });
+          }
+        }
+      }
+
+      // Oldest completed candidates first, capped per tick to avoid bursty prompts on first rollout
+      archiveCandidates.sort((a, b) => Date.parse(a.updatedAt) - Date.parse(b.updatedAt));
+      const cappedArchiveCandidates = archiveCandidates.slice(
+        0,
+        Math.max(1, this.maxArchiveCandidatesPerTick),
+      );
+
+      // Prune old error & archive-review signatures older than 7 days that are no longer active
       const sevenDaysMs = 7 * 24 * 60 * 60 * 1000;
       for (const [sig, ts] of Object.entries(state.investigatedErrors)) {
         if (!activeErrorSignatures.has(sig) && now - ts > sevenDaysMs) {
@@ -490,32 +650,51 @@ export class ProactiveHeartbeat {
           stateMutated = true;
         }
       }
+      for (const [sig, ts] of Object.entries(state.evaluatedArchives)) {
+        if (!activeArchiveSignatures.has(sig) && now - ts > sevenDaysMs) {
+          delete state.evaluatedArchives[sig];
+          stateMutated = true;
+        }
+      }
 
-      if (staleDecisions.length === 0 && failedWorkers.length === 0) {
+      if (
+        staleDecisions.length === 0 &&
+        failedWorkers.length === 0 &&
+        cappedArchiveCandidates.length === 0
+      ) {
         if (stateMutated) {
           await this.saveState(state);
         }
-        return { triggered: false, staleDecisions: [], failedWorkers: [] };
+        return { triggered: false, staleDecisions: [], failedWorkers: [], archiveCandidates: [] };
       }
 
       const idleMinutes = Math.max(1, Math.round(this.idleThresholdMs / 60_000));
-      // Route failed workers to their matching project threads while keeping global
-      // Needs Your Call reminders in the Inbox (general) thread.
+      // Route failed workers & archive review candidates to their matching project threads while
+      // keeping global Needs Your Call reminders in the Inbox (general) thread.
       const deliveries = new Map<
         string,
-        { staleDecisions: ParsedDecisionItem[]; failedWorkers: FailedWorkerSignal[] }
+        {
+          staleDecisions: ParsedDecisionItem[];
+          failedWorkers: FailedWorkerSignal[];
+          archiveCandidates: ArchiveCandidateSignal[];
+        }
       >();
       const pushDelivery = (
         targetAgentId: string,
-        patch: { decision?: ParsedDecisionItem; failedWorker?: FailedWorkerSignal },
+        patch: {
+          decision?: ParsedDecisionItem;
+          failedWorker?: FailedWorkerSignal;
+          archiveCandidate?: ArchiveCandidateSignal;
+        },
       ) => {
         let bucket = deliveries.get(targetAgentId);
         if (!bucket) {
-          bucket = { staleDecisions: [], failedWorkers: [] };
+          bucket = { staleDecisions: [], failedWorkers: [], archiveCandidates: [] };
           deliveries.set(targetAgentId, bucket);
         }
         if (patch.decision) bucket.staleDecisions.push(patch.decision);
         if (patch.failedWorker) bucket.failedWorkers.push(patch.failedWorker);
+        if (patch.archiveCandidate) bucket.archiveCandidates.push(patch.archiveCandidate);
       };
 
       for (const d of staleDecisions) {
@@ -534,30 +713,50 @@ export class ProactiveHeartbeat {
         }
         pushDelivery(targetId, { failedWorker: fw });
       }
+      for (const ac of cappedArchiveCandidates) {
+        let targetId = hub.bot.agentId;
+        if (ac.projectName) {
+          const routedId = await this.resolveProjectBotAgentIdFn(
+            this.livePaseo,
+            settings,
+            ac.projectName,
+            hub.bot.agentId,
+          ).catch(() => null);
+          if (routedId) targetId = routedId;
+        }
+        pushDelivery(targetId, { archiveCandidate: ac });
+      }
 
       const deliveredDecisions: ParsedDecisionItem[] = [];
       const deliveredWorkers: FailedWorkerSignal[] = [];
+      const deliveredArchives: ArchiveCandidateSignal[] = [];
 
       for (const [targetAgentId, bucket] of deliveries.entries()) {
         const prompt = buildProactiveHeartbeatPrompt({
           staleDecisions: bucket.staleDecisions,
           failedWorkers: bucket.failedWorkers,
+          archiveCandidates: bucket.archiveCandidates,
           idleMinutes,
         });
         try {
           await this.sendWakePromptFn(this.livePaseo, settings, targetAgentId, prompt);
           deliveredDecisions.push(...bucket.staleDecisions);
           deliveredWorkers.push(...bucket.failedWorkers);
+          deliveredArchives.push(...bucket.archiveCandidates);
         } catch {
           // Keep failed delivery un-marked so next heartbeat retries cleanly
         }
       }
 
-      if (deliveredDecisions.length === 0 && deliveredWorkers.length === 0) {
+      if (
+        deliveredDecisions.length === 0 &&
+        deliveredWorkers.length === 0 &&
+        deliveredArchives.length === 0
+      ) {
         if (stateMutated) {
           await this.saveState(state);
         }
-        return { triggered: false, staleDecisions: [], failedWorkers: [] };
+        return { triggered: false, staleDecisions: [], failedWorkers: [], archiveCandidates: [] };
       }
 
       for (const item of deliveredDecisions) {
@@ -570,20 +769,24 @@ export class ProactiveHeartbeat {
       for (const fw of deliveredWorkers) {
         state.investigatedErrors[fw.signature] = now;
       }
+      for (const ac of deliveredArchives) {
+        state.evaluatedArchives[ac.signature] = now;
+      }
       await this.saveState(state);
 
-      const reason =
-        deliveredDecisions.length > 0 && deliveredWorkers.length > 0
-          ? "combined"
-          : deliveredDecisions.length > 0
-            ? "stale_decisions"
-            : "failed_workers";
+      const activeKinds = [
+        deliveredDecisions.length > 0 ? "stale_decisions" : null,
+        deliveredWorkers.length > 0 ? "failed_workers" : null,
+        deliveredArchives.length > 0 ? "archive_review" : null,
+      ].filter(Boolean) as Array<"stale_decisions" | "failed_workers" | "archive_review">;
+      const reason = activeKinds.length > 1 ? "combined" : activeKinds[0];
 
       return {
         triggered: true,
         reason,
         staleDecisions: deliveredDecisions,
         failedWorkers: deliveredWorkers,
+        archiveCandidates: deliveredArchives,
       };
     } finally {
       this.running = false;

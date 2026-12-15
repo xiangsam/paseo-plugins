@@ -217,6 +217,8 @@ export const PersonalBotSettingsSchema = z.object({
   botDirectory: z.string().default(""),
   autoReportWorkers: z.boolean().default(true),
   autoWakeCommander: z.boolean().default(true),
+  autoArchiveCompletedWorkers: z.boolean().default(true),
+  autoArchiveDelayHours: z.number().int().min(1).max(168).default(2),
   notifyOnWorkerEvent: z.boolean().default(true),
   staleWorkspaceHours: z.number().int().min(1).max(720).default(24),
   remoteSshHosts: z.string().default(""),
