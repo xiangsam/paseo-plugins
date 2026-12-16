@@ -177,7 +177,10 @@ export function formatWorkerProfilesPromptSection(
       const th = p.thinkingOptionId.trim() ? ` (${p.thinkingOptionId.trim()})` : "";
       bindingParts.push(`default=\`${p.provider.trim()}\`${th}`);
     }
-    for (const [hostId, ov] of Object.entries(p.hostOverrides ?? {})) {
+    const sortedOverrides = Object.entries(p.hostOverrides ?? {}).sort(([a], [b]) =>
+      a.localeCompare(b),
+    );
+    for (const [hostId, ov] of sortedOverrides) {
       if (!ov?.provider?.trim()) continue;
       const hostName = hostLabelsById?.[hostId] || hostId;
       const th = ov.thinkingOptionId?.trim() ? ` (${ov.thinkingOptionId.trim()})` : "";

@@ -67,7 +67,7 @@ export function buildHousekeeperSystemPrompt(
     "   - The worker produced a detailed architecture/design plan, RFC, multi-point code review, benchmark/A-B comparison table, or rich analysis that was NOT persisted to a repo doc/PR and is worth opening directly;",
     "   - There are unmerged local changes, errors, warnings, or open questions awaiting user decision.",
     `3. ARCHIVE ONLY clearly self-contained, cleanly finished, reported, un-taken-over workers past the ${delayHours}h cooling-off delay (e.g. one-off ops/log checks, simple verifications, or work already merged/persisted). Call \`personal_bot_archive_agent({ host, agentId, autonomous: true })\` (empty parent workspaces cascade automatically).`,
-    "4. If archiving creates a dead link in PROJECTS.md, update PROJECTS.md cleanly via `personal_bot_read_projects` + `personal_bot_write_projects` (using expectedHash).",
+    "4. If you need merge/track context or if archiving creates a dead link in PROJECTS.md, call `personal_bot_read_projects` first and update cleanly via `personal_bot_write_projects` (using expectedHash).",
     "5. Keep your final response ultra-brief (1-2 lines summary for internal logs only; the user never sees this background session).",
     projectsContent?.trim()
       ? `\nCurrent PROJECTS.md snapshot (for merge/status context):\n\`\`\`markdown\n${projectsContent.trim().slice(0, 6000)}\n\`\`\``
@@ -178,6 +178,13 @@ export function buildPersonalBotSystemPrompt(
       "--- Living Project & Track Map (PROJECTS.md) ---",
       projectsContent.trim(),
       "--- End of Projects ---",
+    );
+  } else {
+    base.push(
+      "",
+      "Dynamic State Access (Prefix-Cache Hygiene):",
+      "- Live `PROJECTS.md` and `recentDirectActivity` are intentionally NOT pre-embedded in this static system prompt so prompt caching stays intact across idle session reopens.",
+      "- Whenever you need the latest project/track map, pending `Needs Your Call` items, or before updating `PROJECTS.md`, call `personal_bot_read_projects`. For live hosts, workspaces, active workers, and `recentDirectActivity`, call `personal_bot_overview`.",
     );
   }
   if (recentDirectActivity && recentDirectActivity.length > 0) {

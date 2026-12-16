@@ -273,4 +273,49 @@ describe("Memory snapshots, Undo rollback, and Security guardrails", () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("keeps static system prompt byte-identical and guides on-demand PROJECTS.md/overview reads when dynamic state is omitted", () => {
+    const settingsA = PersonalBotSettingsSchema.parse({
+      workerProfiles: [
+        {
+          id: "quick",
+          name: "Quick",
+          provider: "",
+          thinkingOptionId: "",
+          hostOverrides: {
+            srv_z: { provider: "pi/magpie/group/hydrogen", thinkingOptionId: "high" },
+            srv_a: { provider: "pi/magpie/group/neon", thinkingOptionId: "medium" },
+          },
+          riskLevels: ["low"],
+          useWhen: "fast checks",
+          enabled: true,
+        },
+      ],
+    });
+    const settingsB = PersonalBotSettingsSchema.parse({
+      workerProfiles: [
+        {
+          id: "quick",
+          name: "Quick",
+          provider: "",
+          thinkingOptionId: "",
+          hostOverrides: {
+            srv_a: { provider: "pi/magpie/group/neon", thinkingOptionId: "medium" },
+            srv_z: { provider: "pi/magpie/group/hydrogen", thinkingOptionId: "high" },
+          },
+          riskLevels: ["low"],
+          useWhen: "fast checks",
+          enabled: true,
+        },
+      ],
+    });
+
+    const p1 = buildPersonalBotSystemPrompt(settingsA, "# Memory\n- Prefer zh-CN");
+    const p2 = buildPersonalBotSystemPrompt(settingsB, "# Memory\n- Prefer zh-CN");
+    assert.equal(p1, p2, "Host override key order must not mutate the system prompt prefix");
+    assert.match(p1, /Prefix-Cache Hygiene/);
+    assert.match(p1, /personal_bot_read_projects/);
+    assert.doesNotMatch(p1, /Living Project & Track Map/);
+    assert.doesNotMatch(p1, /Recent Direct Session Activity/);
+  });
 });

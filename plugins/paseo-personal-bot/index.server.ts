@@ -84,7 +84,7 @@ import {
 } from "./server/commander-wake";
 import { readFilePreview } from "./server/file-preview";
 import { MultiHostBridge } from "./server/host-bridge";
-import { readDoc, readMemory, readProjects, undoDoc, writeDoc } from "./server/memory-store";
+import { readDoc, readMemory, undoDoc, writeDoc } from "./server/memory-store";
 import {
   exportVesperMigrationBundle,
   importVesperMigrationBundle,
@@ -194,11 +194,10 @@ export default function contribute(server: PluginServerContext) {
     server.addHook("agent.open.before", async ({ request }, { paseo }) => {
       const role = request.labels?.[BOT_ROLE_LABEL];
       if (role === BOT_ROLE_HOUSEKEEPER) {
-        const [settings, projects] = await Promise.all([
-          readSettings(),
-          readProjects().catch(() => null),
-        ]);
-        const prompt = buildHousekeeperSystemPrompt(settings, projects?.content);
+        const settings = await readSettings();
+        // Omit mutable PROJECTS.md from Housekeeper's system prompt so prompt-cache prefix
+        // stays byte-stable across 10-minute sweeps; Housekeeper reads PROJECTS.md via tool.
+        const prompt = buildHousekeeperSystemPrompt(settings);
         return {
           ...request,
           appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt],
@@ -208,16 +207,16 @@ export default function contribute(server: PluginServerContext) {
       if (role !== BOT_ROLE_COMMANDER) {
         return;
       }
-      const [settings, memory, projects, knownHosts] = await Promise.all([
+      // Prefix-cache stability: NEVER embed frequently-mutating state (PROJECTS.md,
+      // recentDirectActivity, or transient connected hostLabels) in the system prompt prefix!
+      // Paseo collects idle Pi runtimes after ~60m and re-runs `agent.open.before` on wake;
+      // any single byte change here invalidates the entire 100k–350k KV cache.
+      // Vesper reads live PROJECTS.md via `personal_bot_read_projects` and live
+      // `recentDirectActivity` + host labels via `personal_bot_overview` at the conversation tail.
+      const [settings, memory] = await Promise.all([
         readSettings(),
         readMemory().catch(() => null),
-        readProjects().catch(() => null),
-        bridge.listKnownHosts(paseo).catch(() => null),
       ]);
-      const hostLabelsById: Record<string, string> = {};
-      for (const h of knownHosts?.hosts ?? []) {
-        hostLabelsById[h.serverId] = h.label;
-      }
       const handoffId = request.labels?.[BOT_HANDOFF_ID_LABEL];
       const handoffContext = handoffId ? getPendingHandoff(handoffId) : undefined;
       const threadMeta = getCommanderThreadMeta({
@@ -228,9 +227,9 @@ export default function contribute(server: PluginServerContext) {
         settings,
         memory?.content,
         handoffContext,
-        projects?.content,
-        workerMonitor.listRecentDirectActivity(8),
-        hostLabelsById,
+        undefined,
+        undefined,
+        undefined,
         {
           title: request.title || settings.botName || "Vesper",
           threadKind: threadMeta.threadKind,
