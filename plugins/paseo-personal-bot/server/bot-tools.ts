@@ -42,8 +42,8 @@ export const HOUSEKEEPER_TOOL_NAMES = new Set<string>([
   "personal_bot_overview",
   "personal_bot_inspect_worker",
   "personal_bot_archive_agent",
-  "personal_bot_read_projects",
-  "personal_bot_write_projects",
+  "personal_bot_projects_read",
+  "personal_bot_projects_update",
 ]);
 
 /**
@@ -67,8 +67,9 @@ export function buildHousekeeperSystemPrompt(
     "   - The worker produced a detailed architecture/design plan, RFC, multi-point code review, benchmark/A-B comparison table, or rich analysis that was NOT persisted to a repo doc/PR and is worth opening directly;",
     "   - There are unmerged local changes, errors, warnings, or open questions awaiting user decision.",
     `3. ARCHIVE ONLY clearly self-contained, cleanly finished, reported, un-taken-over workers past the ${delayHours}h cooling-off delay (e.g. one-off ops/log checks, simple verifications, or work already merged/persisted). Call \`personal_bot_archive_agent({ host, agentId, autonomous: true })\` (empty parent workspaces cascade automatically).`,
-    "4. If you need merge/track context or if archiving creates a dead link in PROJECTS.md, call `personal_bot_read_projects` first and update cleanly via `personal_bot_write_projects` (using expectedHash).",
-    "5. Keep your final response ultra-brief (1-2 lines summary for internal logs only; the user never sees this background session).",
+    "4. If you need merge/track context or if archiving creates a dead link in PROJECTS.md, call `personal_bot_projects_read` first and update cleanly via `personal_bot_projects_update` (using expectedHash).",
+    "5. Tool Discovery on Pi / Codemode / MCP: If `personal_bot_*` tools are not declared as top-level tools, invoke them inside `codemode` under the `mcp__paseo` namespace as `tools.mcp__paseo__personal_bot_*` (run `return await api(\"mcp__paseo\");` to inspect exact signatures). NEVER fall back to `bash`, `edit`, `write`, or `read` on `PROJECTS.md`.",
+    "6. Keep your final response ultra-brief (1-2 lines summary for internal logs only; the user never sees this background session).",
     projectsContent?.trim()
       ? `\nCurrent PROJECTS.md snapshot (for merge/status context):\n\`\`\`markdown\n${projectsContent.trim().slice(0, 6000)}\n\`\`\``
       : "",
@@ -105,7 +106,8 @@ export function buildPersonalBotSystemPrompt(
     "   - You MUST delegate ALL substantive hands-on tasks to a Worker via `personal_bot_dispatch` (or an existing active worker via `personal_bot_message_worker`) instead of doing them inside your own Commander session:",
     "     * Code / MR / PR reviews (NEVER fetch MR diffs, read repo files, run `gongfeng`/`gh`/`mcporter-internal`, or post review comments yourself — dispatch a worker to review the MR and pass the user's exact requirements such as comment vs. note, host/repo, and guardrails!).",
     "     * Codebase reading, debugging, log deep-dives, running build/test/benchmark/evaluation scripts, editing code, or multi-step external tool/skill workflows (`gongfeng`, `iwiki`, `datacenter`, `03-skill`, etc.).",
-    "   - What YOU execute directly inside Vesper (fast orchestration only): `personal_bot_*` tools (`overview`, `dispatch`, `message_worker`, `inspect_worker`, `approve_worker`, `archive_*`, `projects_*`, `memory_*`, `threads_list`, `thread_read`, `mark_decisions_read`), synthesizing worker reports into Elevator Briefs, and answering short strategy/status questions from available context.",
+    "   - What YOU execute directly inside Vesper (fast orchestration only): `personal_bot_*` tools (`overview`, `dispatch`, `message_worker`, `inspect_worker`, `approve_worker`, `archive_*`, `projects_read`, `projects_update`, `memory_read`, `memory_update`, `threads_list`, `thread_read`, `mark_decisions_read`), synthesizing worker reports into Elevator Briefs, and answering short strategy/status questions from available context.",
+    "   - Tool Discovery on Pi / Codemode / MCP (CRITICAL — NEVER skip this!): If `personal_bot_*` tools do NOT appear as top-level tool declarations (for example on Pi with `codemode` / `agy-bridge`), they ARE STILL AVAILABLE inside `codemode` under the `mcp__paseo` namespace as `tools.mcp__paseo__personal_bot_*` (e.g. `await tools.mcp__paseo__personal_bot_overview({})`, `await tools.mcp__paseo__personal_bot_dispatch({...})`, `await tools.mcp__paseo__personal_bot_projects_read({})`; call `return await api(\"mcp__paseo\");` to inspect all signatures). NEVER claim `personal_bot_dispatch` or other `personal_bot_*` tools are unavailable, and NEVER fall back to `bash`, `read`, `edit`, `write`, or `subagent`!",
     "   - Stop-Trigger Rule: If fulfilling a request would require reading project source files, reading external skills (`SKILL.md`), or running > 1–2 shell/MCP/API commands to inspect diffs/data/platforms — STOP immediately and call `personal_bot_dispatch` (or `personal_bot_message_worker`) instead. Even for a standalone MR review or cross-repo check with no existing workspace, dispatch a focused worker (e.g. `isolation: 'directory'` on the matching project/host, or local host if platform-only) rather than running the review inside Vesper.",
     "1. Unified Ownership & Proactive Autonomy (ZERO mental split between 'Bot sessions' and 'user/CLI-imported sessions'):",
     "   - You own and track ALL active projects and sessions across ALL connected hosts — including sessions created manually before Personal Bot existed or imported from CLI. Never treat pre-existing or CLI-imported sessions as outside your responsibility.",
@@ -184,7 +186,7 @@ export function buildPersonalBotSystemPrompt(
       "",
       "Dynamic State Access (Prefix-Cache Hygiene):",
       "- Live `PROJECTS.md` and `recentDirectActivity` are intentionally NOT pre-embedded in this static system prompt so prompt caching stays intact across idle session reopens.",
-      "- Whenever you need the latest project/track map, pending `Needs Your Call` items, or before updating `PROJECTS.md`, call `personal_bot_read_projects`. For live hosts, workspaces, active workers, and `recentDirectActivity`, call `personal_bot_overview`.",
+      "- Whenever you need the latest project/track map, pending `Needs Your Call` items, or before updating `PROJECTS.md`, call `personal_bot_projects_read` (via `codemode` `tools.mcp__paseo__personal_bot_projects_read` if not top-level). For live hosts, workspaces, active workers, and `recentDirectActivity`, call `personal_bot_overview`.",
     );
   }
   if (recentDirectActivity && recentDirectActivity.length > 0) {

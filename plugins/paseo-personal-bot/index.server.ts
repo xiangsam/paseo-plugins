@@ -201,6 +201,11 @@ export default function contribute(server: PluginServerContext) {
         const prompt = buildHousekeeperSystemPrompt(settings);
         return {
           ...request,
+          env: {
+            ...request.env,
+            PASEO_VESPER_ROLE: BOT_ROLE_HOUSEKEEPER,
+            PASEO_VESPER_BOT_NAME: settings.botName || "Vesper",
+          },
           appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt],
           tools: [...request.tools, ...housekeeperTools],
         };
@@ -212,7 +217,7 @@ export default function contribute(server: PluginServerContext) {
       // recentDirectActivity, or transient connected hostLabels) in the system prompt prefix!
       // Paseo collects idle Pi runtimes after ~60m and re-runs `agent.open.before` on wake;
       // any single byte change here invalidates the entire 100k–350k KV cache.
-      // Vesper reads live PROJECTS.md via `personal_bot_read_projects` and live
+      // Vesper reads live PROJECTS.md via `personal_bot_projects_read` and live
       // `recentDirectActivity` + host labels via `personal_bot_overview` at the conversation tail.
       const [settings, memory] = await Promise.all([
         readSettings(),
@@ -252,6 +257,11 @@ export default function contribute(server: PluginServerContext) {
       // into the live session when returned here.
       return {
         ...request,
+        env: {
+          ...request.env,
+          PASEO_VESPER_ROLE: BOT_ROLE_COMMANDER,
+          PASEO_VESPER_BOT_NAME: settings.botName || "Vesper",
+        },
         appendSystemPrompt: [...(request.appendSystemPrompt ?? []), prompt],
         tools: [...request.tools, ...commanderTools],
       };

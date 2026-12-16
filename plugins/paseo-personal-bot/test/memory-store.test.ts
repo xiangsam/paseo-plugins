@@ -314,7 +314,8 @@ describe("Memory snapshots, Undo rollback, and Security guardrails", () => {
     const p2 = buildPersonalBotSystemPrompt(settingsB, "# Memory\n- Prefer zh-CN");
     assert.equal(p1, p2, "Host override key order must not mutate the system prompt prefix");
     assert.match(p1, /Prefix-Cache Hygiene/);
-    assert.match(p1, /personal_bot_read_projects/);
+    assert.match(p1, /personal_bot_projects_read/);
+    assert.match(p1, /tools\.mcp__paseo__personal_bot_dispatch/);
     assert.doesNotMatch(p1, /Living Project & Track Map/);
     assert.doesNotMatch(p1, /Recent Direct Session Activity/);
   });
