@@ -501,8 +501,9 @@ export const ContextUsagePopoverContent = memo(function ContextUsagePopoverConte
                     ) : null}
                   </View>
                   <Text
+                    numberOfLines={1}
                     style={{
-                      width: 32,
+                      minWidth: 38,
                       textAlign: "right",
                       color:
                         pct !== null && pct >= 70
