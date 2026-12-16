@@ -842,4 +842,122 @@ describe("ProactiveHeartbeat (1h-idle decision nudges & autonomous error triage)
       await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
     }
   });
+
+  it("re-evaluates previously kept workers at Pass 2 (18h) and Pass 3 (+48h), supports legacy numeric state, and caps at 3 passes", async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "pb-hb-aging-"));
+    try {
+      const statePath = path.join(tmpDir, "heartbeat-state.json");
+      const updatedAt = "2026-12-14T06:00:00Z";
+      const sig = `srv_dev:ag-kept@${updatedAt}`;
+      // Seed legacy numeric evaluatedArchives format (Pass 1 happened at Dec 15 12:00Z)
+      const pass1At = Date.parse("2026-12-15T12:00:00Z");
+      await fs.writeFile(
+        statePath,
+        JSON.stringify({
+          decisions: {},
+          investigatedErrors: {},
+          evaluatedArchives: { [sig]: pass1At },
+        }),
+        "utf8",
+      );
+
+      let nowMs = pass1At + 10 * 60 * 60 * 1000; // +10h (< 18h)
+      const sent: string[] = [];
+      const bridge = new MultiHostBridge();
+      const hb = new ProactiveHeartbeat(
+        async () => ({
+          ...DEFAULT_PERSONAL_BOT_SETTINGS,
+          autoWakeCommander: true,
+          autoArchiveCompletedWorkers: true,
+          autoArchiveDelayHours: 6,
+        }),
+        bridge,
+        {
+          statePath,
+          projectsBaseDir: tmpDir,
+          checkIntervalMs: 0,
+          now: () => nowMs,
+          readHub: async () => ({
+            bot: { agentId: "bot-general", status: "idle" },
+            botUpdatedAtMs: nowMs,
+            workspaces: [
+              {
+                id: "wks_da",
+                hostId: "srv_dev",
+                hostLabel: "dev",
+                projectId: "proj_da",
+                title: "director_artifact",
+                projectName: "director_artifact",
+                directory: "/workspace/director_artifact",
+                status: "idle",
+                agentCount: 1,
+                runningCount: 0,
+                attentionCount: 0,
+                primaryAgentId: "ag-kept",
+                lastActivityAt: updatedAt,
+                isStale: true,
+                agents: [
+                  {
+                    agentId: "ag-kept",
+                    title: "Old Benchmark",
+                    provider: "pi",
+                    status: "idle",
+                    updatedAt,
+                    isDispatched: true,
+                    isStale: true,
+                  },
+                ],
+              },
+            ],
+          }),
+          checkArchiveCandidate: () => ({
+            eligible: true,
+            idleMinutes: Math.round((nowMs - Date.parse(updatedAt)) / 60_000),
+          }),
+          resolveArchiveAgentId: async () => "bot-housekeeper",
+          sendWakePrompt: async (_p, _s, _targetId, prompt) => {
+            sent.push(prompt);
+          },
+        },
+      );
+      hb.attachPaseo({} as PaseoApi);
+
+      try {
+        // At +10h (< 18h): still within Pass 1 cooldown -> silent
+        const r0 = await hb.tick();
+        assert.equal(r0.triggered, false);
+
+        // At +19h (>= 18h): Pass 2 aging re-review triggers with explicit Re-review #2 tag
+        nowMs = pass1At + 19 * 60 * 60 * 1000;
+        const r2 = await hb.tick();
+        assert.equal(r2.triggered, true);
+        assert.equal(r2.archiveCandidates[0]?.reviewPass, 2);
+        assert.match(sent[0]!, /\[Re-review #2/);
+        assert.match(sent[0]!, /Aging Re-Review Policy/);
+
+        // 24h after Pass 2 (< 48h): silent
+        nowMs += 24 * 60 * 60 * 1000;
+        const r2Wait = await hb.tick();
+        assert.equal(r2Wait.triggered, false);
+
+        // +49h after Pass 2 (>= 48h): Pass 3 final aging re-review triggers
+        nowMs += 25 * 60 * 60 * 1000;
+        const r3 = await hb.tick();
+        assert.equal(r3.triggered, true);
+        assert.equal(r3.archiveCandidates[0]?.reviewPass, 3);
+        assert.match(sent[1]!, /\[Re-review #3/);
+
+        // Even 100h after Pass 3: capped at 3 reviews -> stays silent forever
+        nowMs += 100 * 60 * 60 * 1000;
+        const rCap = await hb.tick();
+        assert.equal(rCap.triggered, false);
+        assert.equal(sent.length, 2);
+      } finally {
+        hb.dispose();
+        bridge.dispose();
+      }
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
 });

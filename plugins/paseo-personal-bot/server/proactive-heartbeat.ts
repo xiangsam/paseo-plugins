@@ -28,6 +28,9 @@ const DEFAULT_IDLE_THRESHOLD_MS = 60 * 60 * 1000; // 1 hour idle before nudging 
 const DEFAULT_REMIND_COOLDOWN_MS = 4 * 60 * 60 * 1000; // cooldown when maxRemindersPerItem > 1
 const DEFAULT_MAX_REMINDERS_PER_ITEM = 1; // remind once per open decision; never nag repeatedly
 const DEFAULT_MAX_ARCHIVE_CANDIDATES_PER_TICK = 5;
+const DEFAULT_ARCHIVE_REEVAL_PASS2_MS = 18 * 60 * 60 * 1000; // re-review kept workers next day (~18h)
+const DEFAULT_ARCHIVE_REEVAL_PASS3_MS = 48 * 60 * 60 * 1000; // final aging re-review (+48h)
+const DEFAULT_MAX_ARCHIVE_REVIEWS_PER_SIGNATURE = 3;
 
 export interface ParsedDecisionItem {
   key: string;
@@ -41,10 +44,38 @@ interface TrackedDecisionState {
   remindedCount: number;
 }
 
+interface ArchiveEvaluationRecord {
+  lastEvaluatedAt: number;
+  count: number;
+}
+
+type PersistedArchiveEvaluation = number | ArchiveEvaluationRecord;
+
 interface HeartbeatPersistedState {
   decisions: Record<string, TrackedDecisionState>;
   investigatedErrors: Record<string, number>;
-  evaluatedArchives: Record<string, number>;
+  evaluatedArchives: Record<string, PersistedArchiveEvaluation>;
+}
+
+function normalizeArchiveEvaluation(
+  raw: PersistedArchiveEvaluation | undefined,
+): ArchiveEvaluationRecord | null {
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return { lastEvaluatedAt: raw, count: 1 };
+  }
+  if (
+    raw &&
+    typeof raw === "object" &&
+    typeof raw.lastEvaluatedAt === "number" &&
+    Number.isFinite(raw.lastEvaluatedAt)
+  ) {
+    const count =
+      typeof raw.count === "number" && Number.isFinite(raw.count) && raw.count >= 1
+        ? Math.floor(raw.count)
+        : 1;
+    return { lastEvaluatedAt: raw.lastEvaluatedAt, count };
+  }
+  return null;
 }
 
 export interface HeartbeatHubSnapshot {
@@ -79,6 +110,8 @@ export interface ArchiveCandidateSignal {
   updatedAt: string;
   idleMinutes: number;
   reportedAt?: number | null;
+  /** 1 = initial cooling-off review; 2+ = aging re-review after remaining untouched >= 18h+. */
+  reviewPass?: number;
   signature: string;
 }
 
@@ -98,6 +131,9 @@ export interface ProactiveHeartbeatOptions {
   remindCooldownMs?: number;
   maxRemindersPerItem?: number;
   maxArchiveCandidatesPerTick?: number;
+  archiveReevalPass2Ms?: number;
+  archiveReevalPass3Ms?: number;
+  maxArchiveReviewsPerSignature?: number;
   now?: () => number;
   readHub?: (
     paseo: PaseoApi,
@@ -253,8 +289,15 @@ export function buildProactiveHeartbeatPrompt(input: {
     );
     for (const c of archiveCandidates) {
       const link = `[${c.title}](paseo://agent/${c.hostId}/${c.agentId})`;
+      const pass = c.reviewPass ?? 1;
+      const idleLabel =
+        c.idleMinutes >= 120
+          ? `~${Math.round((c.idleMinutes / 60) * 10) / 10}h`
+          : `~${c.idleMinutes}m`;
+      const passTag =
+        pass >= 2 ? ` [Re-review #${pass} · untouched ${idleLabel} — default to ARCHIVE unless user takeover or unmerged edits]` : "";
       lines.push(
-        `- ${link} on ${c.hostLabel} / ${c.workspaceName} (hostId: ${c.hostId}, workspaceId: ${c.workspaceId}, agentId: ${c.agentId}, idle: ~${c.idleMinutes}m, updatedAt: ${c.updatedAt})`,
+        `- ${link} on ${c.hostLabel} / ${c.workspaceName} (hostId: ${c.hostId}, workspaceId: ${c.workspaceId}, agentId: ${c.agentId}, idle: ${idleLabel}, updatedAt: ${c.updatedAt})${passTag}`,
       );
     }
   }
@@ -277,13 +320,19 @@ export function buildProactiveHeartbeatPrompt(input: {
   }
 
   if (archiveCandidates.length > 0) {
+    const hasAgingCandidates = archiveCandidates.some((c) => (c.reviewPass ?? 1) >= 2);
     lines.push(
-      `${step}. Autonomous Delayed Archive Review (CRITICAL — protect detailed plans & reports from detail loss):`,
+      `${step}. Autonomous Delayed Archive Review (CRITICAL — keep workspaces tidy without losing active/unpersisted work; archiving in Paseo is non-destructive and reversible via Archived History):`,
       "   - For EVERY candidate above, you MUST call personal_bot_inspect_worker({ host, agentId, messageLimit: 4, maxChars: 6000 }) FIRST. NEVER decide from title, age, or memory alone.",
       "   - Takeover Check: if the recent messages show the user chatted directly inside that worker session (taking over from Vesper), KEEP it immediately (do NOT archive).",
-      "   - Detail-Loss & Rich-Report Check: Vesper's earlier brief often condenses long worker replies. KEEP the session (do NOT archive) if the worker's output contains a detailed plan, architecture/design proposal, multi-point code review, benchmark/metrics table, diff walkthrough, unmerged code edits, warnings, or open questions that the user may want to open and read carefully (unless all substantive details were already saved to a persistent file/PR/doc and nothing unique remains in the worker transcript).",
-      "   - Archive ONLY when clearly safe: cleanly finished, never taken over by the user, already reported, AND self-contained / fully captured (e.g. one-off status/log check, simple verification, ops query, or fully merged/file-backed deliverable) so the user has no need to open that worker terminal. Call personal_bot_archive_agent({ host, agentId, autonomous: true }) (if archiving this tab leaves its parent workspace with zero remaining active agents, the empty workspace is automatically archived too), and silently tidy any dead link in PROJECTS.md.",
-      "   - Crisp Zero-Nag Note: reply in 1–3 ultra-short lines in the user's language listing what you archived and/or why a candidate was kept (e.g. '保留了 [worker]：包含完整方案/细节表，方便你点进去细看，无需回复'). NEVER ask for confirmation and NEVER add archive-review notes to PROJECTS.md -> Needs Your Call.",
+      "   - Detail-Loss & Rich-Report Check (Pass 1 fresh candidates): KEEP temporarily ONLY if the worker contains unmerged local code edits, unresolved errors/open blocking questions, OR a uniquely rich plan/review/comparison that has NOT been saved to any file/report/iWiki/PR AND has NOT been superseded by newer work. If the deliverable IS already saved to a report file (e.g. COMPARE_REPORT.md), iWiki page, PROJECTS.md, or merged/superseded by later milestones, ARCHIVE it now.",
+      ...(hasAgingCandidates
+        ? [
+            "   - Aging Re-Review Policy (Pass 2+ `[Re-review #2+]` candidates untouched for >= 18h–72h+): The user has NOT opened or interacted with these Vesper tabs since the prior review. Default bias flips strongly to ARCHIVE — archive them via personal_bot_archive_agent({ host, agentId, autonomous: true }) UNLESS the transcript proves direct user takeover or unmerged local git edits / active unresolved blockers. If any still-useful takeaway wasn't recorded in PROJECTS.md yet, note 1 concise line in PROJECTS.md and archive the tab.",
+          ]
+        : []),
+      "   - Archive cleanly via personal_bot_archive_agent({ host, agentId, autonomous: true }) (archiving the last remaining Agent Tab in a workspace automatically cascades to archive the empty parent workspace), and silently tidy any dead link in PROJECTS.md via personal_bot_projects_read / personal_bot_projects_update.",
+      "   - Crisp Zero-Nag Note: reply in 1–3 ultra-short lines in the user's language listing what you archived and/or why a candidate was kept. NEVER ask for confirmation and NEVER add archive-review notes to PROJECTS.md -> Needs Your Call.",
     );
     step++;
   }
@@ -319,6 +368,9 @@ export class ProactiveHeartbeat {
   private readonly remindCooldownMs: number;
   private readonly maxRemindersPerItem: number;
   private readonly maxArchiveCandidatesPerTick: number;
+  private readonly archiveReevalPass2Ms: number;
+  private readonly archiveReevalPass3Ms: number;
+  private readonly maxArchiveReviewsPerSignature: number;
   private readonly nowFn: () => number;
   private readonly readHubFn: (
     paseo: PaseoApi,
@@ -366,6 +418,12 @@ export class ProactiveHeartbeat {
     this.maxRemindersPerItem = options?.maxRemindersPerItem ?? DEFAULT_MAX_REMINDERS_PER_ITEM;
     this.maxArchiveCandidatesPerTick =
       options?.maxArchiveCandidatesPerTick ?? DEFAULT_MAX_ARCHIVE_CANDIDATES_PER_TICK;
+    this.archiveReevalPass2Ms =
+      options?.archiveReevalPass2Ms ?? DEFAULT_ARCHIVE_REEVAL_PASS2_MS;
+    this.archiveReevalPass3Ms =
+      options?.archiveReevalPass3Ms ?? DEFAULT_ARCHIVE_REEVAL_PASS3_MS;
+    this.maxArchiveReviewsPerSignature =
+      options?.maxArchiveReviewsPerSignature ?? DEFAULT_MAX_ARCHIVE_REVIEWS_PER_SIGNATURE;
     this.nowFn = options?.now ?? (() => Date.now());
     this.readHubFn =
       options?.readHub ??
@@ -607,7 +665,15 @@ export class ProactiveHeartbeat {
             if (!ag.isDispatched || ag.status !== "idle") continue;
             const sig = `${ws.hostId}:${ag.agentId}@${ag.updatedAt}`;
             activeArchiveSignatures.add(sig);
-            if (sig in state.evaluatedArchives) continue;
+            const prevEval = normalizeArchiveEvaluation(state.evaluatedArchives[sig]);
+            let reviewPass = 1;
+            if (prevEval) {
+              if (prevEval.count >= this.maxArchiveReviewsPerSignature) continue;
+              const waitMs =
+                prevEval.count === 1 ? this.archiveReevalPass2Ms : this.archiveReevalPass3Ms;
+              if (now - prevEval.lastEvaluatedAt < waitMs) continue;
+              reviewPass = prevEval.count + 1;
+            }
 
             let eligibility: { eligible: boolean; reportedAt?: number | null; idleMinutes?: number };
             if (this.checkArchiveCandidateFn) {
@@ -645,6 +711,7 @@ export class ProactiveHeartbeat {
               updatedAt: ag.updatedAt,
               idleMinutes: eligibility.idleMinutes ?? Math.round(archiveDelayMs / 60_000),
               reportedAt: eligibility.reportedAt ?? null,
+              reviewPass,
               signature: sig,
             });
           }
@@ -666,7 +733,9 @@ export class ProactiveHeartbeat {
           stateMutated = true;
         }
       }
-      for (const [sig, ts] of Object.entries(state.evaluatedArchives)) {
+      for (const [sig, rawEval] of Object.entries(state.evaluatedArchives)) {
+        const parsed = normalizeArchiveEvaluation(rawEval);
+        const ts = parsed?.lastEvaluatedAt ?? 0;
         if (!activeArchiveSignatures.has(sig) && now - ts > sevenDaysMs) {
           delete state.evaluatedArchives[sig];
           stateMutated = true;
@@ -802,7 +871,11 @@ export class ProactiveHeartbeat {
         state.investigatedErrors[fw.signature] = now;
       }
       for (const ac of deliveredArchives) {
-        state.evaluatedArchives[ac.signature] = now;
+        const prev = normalizeArchiveEvaluation(state.evaluatedArchives[ac.signature]);
+        state.evaluatedArchives[ac.signature] = {
+          lastEvaluatedAt: now,
+          count: (prev?.count ?? 0) + 1,
+        };
       }
       await this.saveState(state);
 
