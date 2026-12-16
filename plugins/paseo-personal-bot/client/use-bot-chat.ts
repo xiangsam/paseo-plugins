@@ -2,6 +2,15 @@ import { getPaseoClient } from "@getpaseo/plugin/client";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppState, Platform } from "react-native";
 import type { BotChatThread } from "../shared/contracts";
+import {
+  EMPTY_TIMELINE_PAGINATION,
+  mergeTimelineTailPage,
+  prependTimelineOlderPage,
+  type TimelinePaginationMeta,
+} from "../shared/timeline-pagination";
+
+const INITIAL_TAIL_LIMIT = 80;
+const OLDER_PAGE_LIMIT = 120;
 
 type PaseoApi = ReturnType<typeof getPaseoClient>;
 type AgentHandle = ReturnType<PaseoApi["agents"]["ref"]>;
@@ -27,8 +36,12 @@ export interface BotChatState {
   agent: BotChatAgentSnapshot | null;
   loading: boolean;
   hydrated: boolean;
+  hasOlder: boolean;
+  loadingOlder: boolean;
+  loadedOlderCount: number;
   error: string | null;
   refresh: () => Promise<void>;
+  loadOlder: () => Promise<number>;
   stop: () => Promise<void>;
   respondPermission: (
     requestId: string,
@@ -77,7 +90,7 @@ function cachedEntryFingerprint(e: BotChatEntry): string {
  * Structural sharing: reuses the exact prior entry reference for every unchanged
  * historical message so React.memo skips re-rendering all unchanged timeline rows.
  */
-function stabilizeEntries(prev: BotChatEntry[], next: BotChatEntry[]): BotChatEntry[] {
+function stabilizeEntries(prev: readonly BotChatEntry[], next: BotChatEntry[]): BotChatEntry[] {
   if (prev.length === 0) return next;
   const prevBySeq = new Map<number, { entry: BotChatEntry; fp: string }>();
   for (const e of prev) {
@@ -93,7 +106,20 @@ function stabilizeEntries(prev: BotChatEntry[], next: BotChatEntry[]): BotChatEn
     changed = true;
     return e;
   });
-  return changed ? result : prev;
+  return changed ? result : (prev as BotChatEntry[]);
+}
+
+function samePaginationMeta(
+  prev: TimelinePaginationMeta,
+  next: TimelinePaginationMeta,
+): boolean {
+  return (
+    prev.epoch === next.epoch &&
+    prev.hasOlder === next.hasOlder &&
+    prev.loadedOlderCount === next.loadedOlderCount &&
+    prev.oldestCursor?.epoch === next.oldestCursor?.epoch &&
+    prev.oldestCursor?.seq === next.oldestCursor?.seq
+  );
 }
 
 function sameAgentSnapshot(
@@ -122,6 +148,7 @@ function sameAgentSnapshot(
 // the conversation on frame 0 with zero flash or top-to-bottom reload sweep.
 const entriesMemoryCache = new Map<string, BotChatEntry[]>();
 const agentMemoryCache = new Map<string, BotChatAgentSnapshot>();
+const paginationMemoryCache = new Map<string, TimelinePaginationMeta>();
 
 /**
  * Pre-seeds an intentionally created brand-new thread as hydrated & empty so
@@ -132,6 +159,9 @@ export function seedEmptyBotChatCache(hostId: string, agentId: string): void {
   const key = `${hostId}:${agentId}`;
   if (!entriesMemoryCache.has(key)) {
     entriesMemoryCache.set(key, []);
+  }
+  if (!paginationMemoryCache.has(key)) {
+    paginationMemoryCache.set(key, EMPTY_TIMELINE_PAGINATION);
   }
 }
 
@@ -160,20 +190,34 @@ export function useBotChat(
   const [loadedKey, setLoadedKey] = useState<string | null>(() =>
     cacheKey && entriesMemoryCache.has(cacheKey) ? cacheKey : null,
   );
+  const [paginationState, setPaginationState] = useState<{
+    key: string;
+    meta: TimelinePaginationMeta;
+  }>(() => ({
+    key: cacheKey,
+    meta: (cacheKey ? paginationMemoryCache.get(cacheKey) : undefined) ?? EMPTY_TIMELINE_PAGINATION,
+  }));
   const [loading, setLoading] = useState(false);
+  const [loadingOlder, setLoadingOlder] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const busyRef = useRef(false);
   const queuedRef = useRef(false);
+  const loadingOlderRef = useRef(false);
   const lastLiveEventAtRef = useRef(0);
 
   // Synchronously derive current-thread entries/agent/hydrated BEFORE useEffect runs
   // so cold opens and thread switches never flash stale data or the empty "New chat" screen.
   const cachedEntries = cacheKey ? entriesMemoryCache.get(cacheKey) : undefined;
   const cachedAgent = cacheKey ? agentMemoryCache.get(cacheKey) : undefined;
+  const cachedPagination = cacheKey ? paginationMemoryCache.get(cacheKey) : undefined;
   const entries =
     entriesState.key === cacheKey ? entriesState.list : cachedEntries ?? [];
   const agent =
     agentState.key === cacheKey ? agentState.snap : cachedAgent ?? null;
+  const pagination =
+    paginationState.key === cacheKey
+      ? paginationState.meta
+      : cachedPagination ?? EMPTY_TIMELINE_PAGINATION;
   const hydrated = Boolean(
     cacheKey && (cachedEntries !== undefined || loadedKey === cacheKey),
   );
@@ -194,23 +238,32 @@ export function useBotChat(
         const page = await handle.timeline.refetch({
           direction: "tail",
           projection: "projected",
-          limit: 80,
+          limit: INITIAL_TAIL_LIMIT,
+          wholeTurns: true,
         });
         if (activeKeyRef.current !== key) return;
         if (page.error) {
           setError(page.error);
           setLoadedKey(key);
         } else {
-          setEntriesState((prev) => {
-            const base = prev.key === key ? prev.list : entriesMemoryCache.get(key) ?? [];
-            // Retain settled transcript during transient empty reconnect snapshots
-            if (page.entries.length === 0 && base.length > 0 && !page.agent) {
-              return prev;
-            }
-            const next = stabilizeEntries(base, page.entries);
-            entriesMemoryCache.set(key, next);
-            return prev.key === key && prev.list === next ? prev : { key, list: next };
-          });
+          const baseEntries = entriesMemoryCache.get(key) ?? [];
+          const baseMeta = paginationMemoryCache.get(key) ?? EMPTY_TIMELINE_PAGINATION;
+          // Retain settled transcript during transient empty reconnect snapshots
+          if (!(page.entries.length === 0 && baseEntries.length > 0 && !page.agent)) {
+            const merged = mergeTimelineTailPage(baseEntries, baseMeta, page, stabilizeEntries);
+            entriesMemoryCache.set(key, merged.entries);
+            paginationMemoryCache.set(key, merged.meta);
+            setEntriesState((prev) =>
+              prev.key === key && prev.list === merged.entries
+                ? prev
+                : { key, list: merged.entries },
+            );
+            setPaginationState((prev) =>
+              prev.key === key && samePaginationMeta(prev.meta, merged.meta)
+                ? prev
+                : { key, meta: merged.meta },
+            );
+          }
           const nextSnap = page.agent ?? handle.current() ?? null;
           if (nextSnap) {
             agentMemoryCache.set(key, nextSnap);
@@ -241,18 +294,83 @@ export function useBotChat(
     [agentId, hostId],
   );
 
+  const loadOlder = useCallback(async (): Promise<number> => {
+    if (!hostId || !agentId) return 0;
+    const key = `${hostId}:${agentId}`;
+    if (loadingOlderRef.current) return 0;
+    const currentMeta = paginationMemoryCache.get(key) ?? EMPTY_TIMELINE_PAGINATION;
+    if (!currentMeta.hasOlder || !currentMeta.oldestCursor) return 0;
+
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    try {
+      const api = getPaseoClient(hostId);
+      const handle = api.agents.ref(agentId);
+      const page = await handle.timeline.refetch({
+        direction: "before",
+        cursor: currentMeta.oldestCursor,
+        projection: "projected",
+        limit: OLDER_PAGE_LIMIT,
+        wholeTurns: true,
+      });
+      if (activeKeyRef.current !== key) return 0;
+      if (page.error) {
+        setError(page.error);
+        return 0;
+      }
+      const latestEntries = entriesMemoryCache.get(key) ?? [];
+      const latestMeta = paginationMemoryCache.get(key) ?? currentMeta;
+      const prepended = prependTimelineOlderPage(
+        latestEntries,
+        latestMeta,
+        page,
+        stabilizeEntries,
+      );
+      if (prepended.stale) {
+        void fetchTail(false);
+        return 0;
+      }
+      entriesMemoryCache.set(key, prepended.entries);
+      paginationMemoryCache.set(key, prepended.meta);
+      setEntriesState((prev) =>
+        prev.key === key && prev.list === prepended.entries
+          ? prev
+          : { key, list: prepended.entries },
+      );
+      setPaginationState((prev) =>
+        prev.key === key && samePaginationMeta(prev.meta, prepended.meta)
+          ? prev
+          : { key, meta: prepended.meta },
+      );
+      return prepended.addedCount;
+    } catch (err) {
+      if (activeKeyRef.current === key) {
+        setError(err instanceof Error ? err.message : String(err));
+      }
+      return 0;
+    } finally {
+      loadingOlderRef.current = false;
+      if (activeKeyRef.current === key) setLoadingOlder(false);
+    }
+  }, [agentId, fetchTail, hostId]);
+
   useEffect(() => {
     if (!hostId || !agentId) {
       // Keep the previously rendered transcript during brief daemon reconnects so UI never flashes blank
       setLoading(false);
+      setLoadingOlder(false);
       return;
     }
 
     const key = `${hostId}:${agentId}`;
     const warmEntries = entriesMemoryCache.get(key);
     const warmAgent = agentMemoryCache.get(key);
+    const warmMeta = paginationMemoryCache.get(key) ?? EMPTY_TIMELINE_PAGINATION;
     setEntriesState({ key, list: warmEntries ?? [] });
     setAgentState({ key, snap: warmAgent ?? null });
+    setPaginationState({ key, meta: warmMeta });
+    setLoadingOlder(false);
+    loadingOlderRef.current = false;
     if (warmEntries !== undefined) {
       setLoadedKey(key);
     }
@@ -430,12 +548,29 @@ export function useBotChat(
       agent,
       loading,
       hydrated,
+      hasOlder: pagination.hasOlder,
+      loadingOlder,
+      loadedOlderCount: pagination.loadedOlderCount,
       error,
       refresh,
+      loadOlder,
       stop,
       respondPermission,
     }),
-    [agent, entries, error, hydrated, loading, refresh, respondPermission, stop],
+    [
+      agent,
+      entries,
+      error,
+      hydrated,
+      loadOlder,
+      loading,
+      loadingOlder,
+      pagination.hasOlder,
+      pagination.loadedOlderCount,
+      refresh,
+      respondPermission,
+      stop,
+    ],
   );
 }
 
@@ -447,6 +582,10 @@ export interface UnifiedThreadFeedItem {
 
 export interface UnifiedThreadFeedsState {
   feeds: UnifiedThreadFeedItem[];
+  hasOlder: boolean;
+  loadingOlder: boolean;
+  loadedOlderCount: number;
+  loadOlder: () => Promise<number>;
   respondPermissionForAgent: (
     targetAgentId: string,
     requestId: string,
@@ -497,6 +636,21 @@ export function useUnifiedThreadFeeds(
     return initial;
   });
 
+  const [paginationById, setPaginationById] = useState<Record<string, TimelinePaginationMeta>>(
+    () => {
+      const initial: Record<string, TimelinePaginationMeta> = {};
+      if (enabled && hostId) {
+        for (const th of siblingThreads) {
+          const cached = paginationMemoryCache.get(`${hostId}:${th.agentId}`);
+          if (cached) initial[th.agentId] = cached;
+        }
+      }
+      return initial;
+    },
+  );
+  const [loadingOlder, setLoadingOlder] = useState(false);
+  const loadingOlderRef = useRef(false);
+
   // Per-thread in-flight coalescing (mirrors useBotChat's busy/queued guard): without it a
   // slow host plus a fast-streaming sibling thread stacked overlapping 80-entry refetches
   // every ~220ms that could also resolve out of order.
@@ -510,15 +664,27 @@ export function useUnifiedThreadFeeds(
         const page = await api.agents.ref(targetAgentId).timeline.refetch({
           direction: "tail",
           projection: "projected",
-          limit: 80,
+          limit: INITIAL_TAIL_LIMIT,
+          wholeTurns: true,
         });
         const key = `${hostId}:${targetAgentId}`;
         const prev = entriesMemoryCache.get(key) ?? [];
-        const stable = stabilizeEntries(prev, page.entries ?? []);
-        entriesMemoryCache.set(key, stable);
-        setEntriesById((curr) =>
-          curr[targetAgentId] === stable ? curr : { ...curr, [targetAgentId]: stable },
-        );
+        const prevMeta = paginationMemoryCache.get(key) ?? EMPTY_TIMELINE_PAGINATION;
+        if (!(page.entries.length === 0 && prev.length > 0 && !page.agent)) {
+          const merged = mergeTimelineTailPage(prev, prevMeta, page, stabilizeEntries);
+          entriesMemoryCache.set(key, merged.entries);
+          paginationMemoryCache.set(key, merged.meta);
+          setEntriesById((curr) =>
+            curr[targetAgentId] === merged.entries
+              ? curr
+              : { ...curr, [targetAgentId]: merged.entries },
+          );
+          setPaginationById((curr) => {
+            const existing = curr[targetAgentId];
+            if (existing && samePaginationMeta(existing, merged.meta)) return curr;
+            return { ...curr, [targetAgentId]: merged.meta };
+          });
+        }
         if (page.agent) {
           agentMemoryCache.set(key, page.agent);
           setAgentsById((curr) =>
@@ -580,6 +746,18 @@ export function useUnifiedThreadFeeds(
       for (const id of ids) {
         const cached = agentMemoryCache.get(`${hostId}:${id}`);
         if (cached && !sameAgentSnapshot(next[id] ?? null, cached)) {
+          next[id] = cached;
+          changed = true;
+        }
+      }
+      return changed ? next : curr;
+    });
+    setPaginationById((curr) => {
+      let changed = false;
+      const next = { ...curr };
+      for (const id of ids) {
+        const cached = paginationMemoryCache.get(`${hostId}:${id}`);
+        if (cached && (!next[id] || !samePaginationMeta(next[id]!, cached))) {
           next[id] = cached;
           changed = true;
         }
@@ -696,6 +874,89 @@ export function useUnifiedThreadFeeds(
     [fetchOne, hostId],
   );
 
+  const loadOlder = useCallback(async (): Promise<number> => {
+    if (!enabled || !hostId || !threadsSig || loadingOlderRef.current) return 0;
+    const ids = threadsSig.split("|").filter(Boolean);
+    const candidates = ids.filter((id) => {
+      const meta = paginationMemoryCache.get(`${hostId}:${id}`);
+      return Boolean(meta?.hasOlder && meta.oldestCursor);
+    });
+    if (candidates.length === 0) return 0;
+
+    loadingOlderRef.current = true;
+    setLoadingOlder(true);
+    let totalAdded = 0;
+    try {
+      const api = getPaseoClient(hostId);
+      await Promise.all(
+        candidates.map(async (targetAgentId) => {
+          const key = `${hostId}:${targetAgentId}`;
+          const currentMeta = paginationMemoryCache.get(key) ?? EMPTY_TIMELINE_PAGINATION;
+          if (!currentMeta.hasOlder || !currentMeta.oldestCursor) return;
+          try {
+            const page = await api.agents.ref(targetAgentId).timeline.refetch({
+              direction: "before",
+              cursor: currentMeta.oldestCursor,
+              projection: "projected",
+              limit: OLDER_PAGE_LIMIT,
+              wholeTurns: true,
+            });
+            if (page.error) return;
+            const latestEntries = entriesMemoryCache.get(key) ?? [];
+            const latestMeta = paginationMemoryCache.get(key) ?? currentMeta;
+            const prepended = prependTimelineOlderPage(
+              latestEntries,
+              latestMeta,
+              page,
+              stabilizeEntries,
+            );
+            if (prepended.stale) {
+              void fetchOne(targetAgentId);
+              return;
+            }
+            entriesMemoryCache.set(key, prepended.entries);
+            paginationMemoryCache.set(key, prepended.meta);
+            totalAdded += prepended.addedCount;
+            setEntriesById((curr) =>
+              curr[targetAgentId] === prepended.entries
+                ? curr
+                : { ...curr, [targetAgentId]: prepended.entries },
+            );
+            setPaginationById((curr) => {
+              const existing = curr[targetAgentId];
+              if (existing && samePaginationMeta(existing, prepended.meta)) return curr;
+              return { ...curr, [targetAgentId]: prepended.meta };
+            });
+          } catch {
+            // Best-effort sibling thread older history load
+          }
+        }),
+      );
+      return totalAdded;
+    } finally {
+      loadingOlderRef.current = false;
+      setLoadingOlder(false);
+    }
+  }, [enabled, fetchOne, hostId, threadsSig]);
+
+  const hasOlder = useMemo(() => {
+    if (!enabled || !hostId) return false;
+    return siblingThreads.some((th) => {
+      const meta = paginationById[th.agentId] ?? paginationMemoryCache.get(`${hostId}:${th.agentId}`);
+      return Boolean(meta?.hasOlder);
+    });
+  }, [enabled, hostId, paginationById, siblingThreads]);
+
+  const loadedOlderCount = useMemo(() => {
+    if (!enabled || !hostId) return 0;
+    let total = 0;
+    for (const th of siblingThreads) {
+      const meta = paginationById[th.agentId] ?? paginationMemoryCache.get(`${hostId}:${th.agentId}`);
+      total += meta?.loadedOlderCount ?? 0;
+    }
+    return total;
+  }, [enabled, hostId, paginationById, siblingThreads]);
+
   const feeds = useMemo<UnifiedThreadFeedItem[]>(() => {
     if (!enabled || !hostId) return [];
     return siblingThreads.map((thread) => ({
@@ -708,10 +969,23 @@ export function useUnifiedThreadFeeds(
   return useMemo(
     () => ({
       feeds,
+      hasOlder,
+      loadingOlder,
+      loadedOlderCount,
+      loadOlder,
       respondPermissionForAgent,
       stopAgent,
       refreshAgent: fetchOne,
     }),
-    [feeds, fetchOne, respondPermissionForAgent, stopAgent],
+    [
+      feeds,
+      fetchOne,
+      hasOlder,
+      loadOlder,
+      loadedOlderCount,
+      loadingOlder,
+      respondPermissionForAgent,
+      stopAgent,
+    ],
   );
 }

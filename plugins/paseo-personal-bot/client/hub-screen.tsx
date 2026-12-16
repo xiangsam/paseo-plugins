@@ -431,6 +431,25 @@ export function PersonalBotHubScreen({
     siblingThreads,
     isUnifiedInbox && tab === "chat",
   );
+  const hasOlderHistory = isUnifiedInbox
+    ? chat.hasOlder || unifiedFeeds.hasOlder
+    : chat.hasOlder;
+  const loadingOlderHistory = isUnifiedInbox
+    ? chat.loadingOlder || unifiedFeeds.loadingOlder
+    : chat.loadingOlder;
+  const hasLoadedOlderHistory = isUnifiedInbox
+    ? chat.loadedOlderCount + unifiedFeeds.loadedOlderCount > 0
+    : chat.loadedOlderCount > 0;
+  const handleLoadOlderHistory = useCallback(async (): Promise<number> => {
+    if (!isUnifiedInbox) {
+      return await chat.loadOlder();
+    }
+    const [primaryAdded, siblingAdded] = await Promise.all([
+      chat.hasOlder ? chat.loadOlder() : Promise.resolve(0),
+      unifiedFeeds.hasOlder ? unifiedFeeds.loadOlder() : Promise.resolve(0),
+    ]);
+    return primaryAdded + siblingAdded;
+  }, [chat, isUnifiedInbox, unifiedFeeds]);
 
   // Mark active thread as read whenever selected or receiving new messages while open.
   // When viewing Unified Inbox, also mark sibling threads currently displayed in Inbox as read
@@ -1220,6 +1239,10 @@ export function PersonalBotHubScreen({
             hosts={hosts}
             dispatchedWorkers={scopedDispatchedWorkers}
             chat={chat}
+            hasOlderHistory={hasOlderHistory}
+            loadingOlderHistory={loadingOlderHistory}
+            hasLoadedOlderHistory={hasLoadedOlderHistory}
+            onLoadOlderHistory={handleLoadOlderHistory}
             busy={busy}
             onSend={(text, targetAgentId, attachments) =>
               handleSendPrompt(

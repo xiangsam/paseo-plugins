@@ -256,6 +256,10 @@ interface BotChatViewProps {
   hosts: HubHostItem[];
   dispatchedWorkers: HubWorkerItem[];
   chat: BotChatState;
+  hasOlderHistory?: boolean;
+  loadingOlderHistory?: boolean;
+  hasLoadedOlderHistory?: boolean;
+  onLoadOlderHistory?: () => Promise<number>;
   busy: boolean;
   onSend: (
     text: string,
@@ -3698,6 +3702,10 @@ export function BotChatView({
   hosts,
   dispatchedWorkers,
   chat,
+  hasOlderHistory = false,
+  loadingOlderHistory = false,
+  hasLoadedOlderHistory = false,
+  onLoadOlderHistory,
   busy,
   entityIndex,
   insertRequest,
@@ -3718,10 +3726,21 @@ export function BotChatView({
   const { t } = useTranslation(messages);
   const typography = usePaseoTypography(compact, theme.fontSize);
   const containerRef = useRef<View | null>(null);
-  const scrollRef = useRef<{ scrollToEnd?: (opts?: { animated?: boolean }) => void } | null>(null);
+  const scrollRef = useRef<{
+    scrollToEnd?: (opts?: { animated?: boolean }) => void;
+    scrollTo?: (opts: { x?: number; y?: number; animated?: boolean }) => void;
+    getScrollableNode?: () => { scrollTop?: number; scrollHeight?: number } | null;
+  } | null>(null);
   const isNearBottomRef = useRef(true);
   const isUserDraggingRef = useRef(false);
   const lastContentHeightRef = useRef(0);
+  const lastScrollYRef = useRef(0);
+  const lastAutoLoadAtRef = useRef(0);
+  const prependAnchorRef = useRef<{
+    prevScrollHeight: number;
+    prevScrollTop: number;
+    prevFirstKey: string | null;
+  } | null>(null);
   const [showScrollBottom, setShowScrollBottom] = useState(false);
   const [workersExpanded, setWorkersExpanded] = useState(false);
   const [bottomDockHeight, setBottomDockHeight] = useState(compact ? 132 : 164);
@@ -4398,15 +4417,75 @@ export function BotChatView({
       initialSnappedAgentRef.current = null;
       isNearBottomRef.current = true;
       lastContentHeightRef.current = 0;
+      lastScrollYRef.current = 0;
+      lastAutoLoadAtRef.current = 0;
+      prependAnchorRef.current = null;
       setShowScrollBottom(false);
     }
   }, [activeBotAgentId]);
 
   const scrollToBottom = useCallback((animated = false) => {
+    prependAnchorRef.current = null;
     isNearBottomRef.current = true;
     setShowScrollBottom(false);
     scrollRef.current?.scrollToEnd?.({ animated });
   }, []);
+
+  const firstBlockKey = blocks[0]?.key ?? null;
+  const triggerLoadOlder = useCallback(async () => {
+    if (!onLoadOlderHistory || !hasOlderHistory || loadingOlderHistory) return;
+    const node = Platform.OS === "web" ? scrollRef.current?.getScrollableNode?.() : null;
+    const prevScrollHeight =
+      node && typeof node.scrollHeight === "number" && node.scrollHeight > 0
+        ? node.scrollHeight
+        : lastContentHeightRef.current;
+    const prevScrollTop =
+      node && typeof node.scrollTop === "number" ? node.scrollTop : lastScrollYRef.current;
+    const capturedAnchor = {
+      prevScrollHeight,
+      prevScrollTop,
+      prevFirstKey: firstBlockKey,
+    };
+    prependAnchorRef.current = capturedAnchor;
+    isNearBottomRef.current = false;
+    try {
+      const added = await onLoadOlderHistory();
+      lastAutoLoadAtRef.current = Date.now();
+      if (!added) {
+        if (prependAnchorRef.current === capturedAnchor) {
+          prependAnchorRef.current = null;
+        }
+      } else {
+        setTimeout(() => {
+          if (prependAnchorRef.current === capturedAnchor) {
+            prependAnchorRef.current = null;
+          }
+        }, 350);
+      }
+    } catch {
+      if (prependAnchorRef.current === capturedAnchor) {
+        prependAnchorRef.current = null;
+      }
+    }
+  }, [firstBlockKey, hasOlderHistory, loadingOlderHistory, onLoadOlderHistory]);
+
+  // Synchronously preserve viewport scroll position on Web/Desktop the instant prepended
+  // older blocks enter the DOM so loading history never jumps to the very top.
+  useLayoutEffect(() => {
+    if (Platform.OS !== "web") return;
+    const anchor = prependAnchorRef.current;
+    if (!anchor || firstBlockKey === anchor.prevFirstKey) return;
+    const node = scrollRef.current?.getScrollableNode?.();
+    if (node && typeof node.scrollHeight === "number" && typeof node.scrollTop === "number") {
+      const delta = node.scrollHeight - anchor.prevScrollHeight;
+      if (delta > 0) {
+        node.scrollTop = anchor.prevScrollTop + delta;
+        lastScrollYRef.current = node.scrollTop;
+        lastContentHeightRef.current = node.scrollHeight;
+      }
+      prependAnchorRef.current = null;
+    }
+  }, [blocks.length, firstBlockKey]);
 
   const handleScroll = useCallback(
     (event: {
@@ -4418,10 +4497,14 @@ export function BotChatView({
     }) => {
       const ne = event.nativeEvent;
       if (!ne?.contentOffset || !ne.contentSize || !ne.layoutMeasurement) return;
+      const prevY = lastScrollYRef.current;
+      const nextY = ne.contentOffset.y;
+      lastScrollYRef.current = nextY;
       const nextHeight = ne.contentSize.height;
       const prevHeight = lastContentHeightRef.current;
       lastContentHeightRef.current = nextHeight;
-      const distFromBottom = nextHeight - (ne.contentOffset.y + ne.layoutMeasurement.height);
+      const distFromBottom = nextHeight - (nextY + ne.layoutMeasurement.height);
+      if (prependAnchorRef.current) return;
       // If content just grew while pinned to bottom (e.g. a new assistant reply arrived below
       // a DispatchCard before scrollToEnd ran), do NOT let the transient offset flip us out of
       // sticky-bottom mode!
@@ -4432,13 +4515,37 @@ export function BotChatView({
       const near = distFromBottom < 96;
       isNearBottomRef.current = near;
       setShowScrollBottom((prev) => (prev === !near ? prev : !near));
+      // Auto-load earlier history when actively scrolling upward into the top edge.
+      if (
+        hasOlderHistory &&
+        !loadingOlderHistory &&
+        initialSnappedAgentRef.current === activeBotAgentId &&
+        !near &&
+        prevY > 40 &&
+        nextY <= 40 &&
+        Date.now() - lastAutoLoadAtRef.current > 700
+      ) {
+        void triggerLoadOlder();
+      }
     },
-    [],
+    [activeBotAgentId, hasOlderHistory, loadingOlderHistory, triggerLoadOlder],
   );
 
   // Instant non-animated snap to bottom on initial load & live streaming (zero top-to-bottom sweep!)
   const handleContentSizeChange = useCallback(
     (_w?: number, h?: number) => {
+      const anchor = prependAnchorRef.current;
+      if (anchor) {
+        if (typeof h === "number" && h > anchor.prevScrollHeight + 2) {
+          const delta = h - anchor.prevScrollHeight;
+          const nextY = anchor.prevScrollTop + delta;
+          scrollRef.current?.scrollTo?.({ y: nextY, animated: false });
+          lastScrollYRef.current = nextY;
+          lastContentHeightRef.current = h;
+          prependAnchorRef.current = null;
+        }
+        return;
+      }
       if (typeof h === "number" && h > 0) {
         lastContentHeightRef.current = h;
       }
@@ -4472,7 +4579,14 @@ export function BotChatView({
   }, [blocks]);
 
   useEffect(() => {
-    if (!hasMessages || isUserDraggingRef.current || !isNearBottomRef.current) return;
+    if (
+      !hasMessages ||
+      isUserDraggingRef.current ||
+      !isNearBottomRef.current ||
+      prependAnchorRef.current
+    ) {
+      return;
+    }
     const raf =
       typeof requestAnimationFrame === "function"
         ? requestAnimationFrame(() => {
@@ -5648,6 +5762,95 @@ export function BotChatView({
               <Text style={{ color: theme.colors.foregroundMuted, fontSize: 12.5 }}>
                 {t("loadingChatHint")}
               </Text>
+            </View>
+          ) : null}
+          {hasMessages && (hasOlderHistory || loadingOlderHistory) && onLoadOlderHistory ? (
+            <View
+              style={{
+                alignItems: "center",
+                justifyContent: "center",
+                paddingTop: 2,
+                paddingBottom: 6,
+              }}
+            >
+              <Pressable
+                testID="pb-load-older-button"
+                disabled={loadingOlderHistory}
+                onPress={() => void triggerLoadOlder()}
+                style={({ pressed }) => [
+                  {
+                    flexDirection: "row",
+                    alignItems: "center",
+                    gap: 6,
+                    paddingHorizontal: 13,
+                    paddingVertical: 6,
+                    borderRadius: 999,
+                    borderWidth: 1,
+                    borderColor: darkSurface
+                      ? "rgba(255, 255, 255, 0.10)"
+                      : "rgba(15, 23, 42, 0.10)",
+                    backgroundColor: withColorAlpha(
+                      theme.colors.surface2,
+                      darkSurface ? (pressed ? 0.62 : 0.44) : pressed ? 0.88 : 0.78,
+                    ),
+                    opacity: loadingOlderHistory ? 0.8 : 1,
+                  },
+                  Platform.OS === "web"
+                    ? ({
+                        backdropFilter: "blur(20px) saturate(160%)",
+                        WebkitBackdropFilter: "blur(20px) saturate(160%)",
+                        boxShadow: darkSurface
+                          ? "inset 0 0.5px 0 rgba(255, 255, 255, 0.10)"
+                          : "inset 0 0.5px 0 rgba(255, 255, 255, 0.90)",
+                      } as Record<string, unknown>)
+                    : null,
+                ]}
+              >
+                {loadingOlderHistory ? (
+                  <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
+                ) : (
+                  <Icon name="ArrowUp" size={12.5} color={theme.colors.foregroundMuted} />
+                )}
+                <Text
+                  style={{
+                    color: theme.colors.foregroundMuted,
+                    fontSize: 12,
+                    fontWeight: "500",
+                  }}
+                >
+                  {loadingOlderHistory
+                    ? t("loadingOlderMessagesHint" as never)
+                    : t("loadOlderMessagesAction" as never)}
+                </Text>
+              </Pressable>
+            </View>
+          ) : hasMessages && hasLoadedOlderHistory ? (
+            <View
+              style={{
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 10,
+                paddingVertical: 6,
+                opacity: 0.55,
+              }}
+            >
+              <View
+                style={{
+                  flex: 1,
+                  height: 1,
+                  backgroundColor: theme.colors.border,
+                }}
+              />
+              <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11.5 }}>
+                {t("historyStartDivider" as never)}
+              </Text>
+              <View
+                style={{
+                  flex: 1,
+                  height: 1,
+                  backgroundColor: theme.colors.border,
+                }}
+              />
             </View>
           ) : null}
           {blocks.map((block, blockIdx) => {
