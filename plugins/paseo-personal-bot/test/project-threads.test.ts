@@ -15,8 +15,10 @@ import {
   type PersonalBotSettings,
 } from "../shared/contracts";
 import {
+  buildUnifiedInboxFeedContext,
   createCommanderChat,
   ensureProjectThread,
+  formatUnifiedInboxFeedContext,
   getCommanderThreadMeta,
   listCommanderAgents,
   readCommanderThreadMessages,
@@ -51,7 +53,13 @@ interface FakeAgent {
   labels: Record<string, string>;
 }
 
-function makeFakeMultiThreadPaseo(initialAgents: FakeAgent[]) {
+function makeFakeMultiThreadPaseo(
+  initialAgents: FakeAgent[],
+  timelinesByAgent?: Record<
+    string,
+    Array<{ seqStart: number; timestamp?: string; item: Record<string, unknown> }>
+  >,
+) {
   const agents = [...initialAgents];
   let seq = 1;
   const sentByAgent: Array<{ agentId: string; prompt: string }> = [];
@@ -128,7 +136,7 @@ function makeFakeMultiThreadPaseo(initialAgents: FakeAgent[]) {
           sentByAgent.push({ agentId: id, prompt });
         },
         timeline: {
-          refetch: async () => ({ entries: [] }),
+          refetch: async () => ({ entries: timelinesByAgent?.[id] ?? [] }),
           append: async () => undefined,
         },
       }),
@@ -753,5 +761,133 @@ describe("Project Threads & Auto-Routing", () => {
     } finally {
       await fs.rm(tmpRoot, { recursive: true, force: true }).catch(() => undefined);
     }
+  });
+
+  it("builds bounded Unified Inbox recent sibling feed context (skipping stale threads and silent archive sweeps)", async () => {
+    const nowMs = Date.parse("2026-12-16T04:05:00.000Z");
+    const { paseo } = makeFakeMultiThreadPaseo(
+      [
+        {
+          id: "bot-general",
+          workspaceId: "wks_bot_bg",
+          title: "Vesper",
+          provider: "pi",
+          model: "magpie/group/hydrogen",
+          status: "idle",
+          archivedAt: null,
+          updatedAt: new Date(nowMs - 60_000).toISOString(),
+          labels: {
+            [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
+            [BOT_THREAD_KIND_LABEL]: "general",
+          },
+        },
+        {
+          id: "thread-da",
+          workspaceId: "wks_bot_bg",
+          title: "director_artifact",
+          provider: "pi",
+          model: "magpie/group/hydrogen",
+          status: "idle",
+          archivedAt: null,
+          updatedAt: new Date(nowMs - 2 * 60_000).toISOString(),
+          labels: {
+            [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
+            [BOT_THREAD_KIND_LABEL]: "project",
+            [BOT_THREAD_PROJECT_LABEL]: "director_artifact",
+          },
+        },
+        {
+          id: "thread-ad",
+          workspaceId: "wks_bot_bg",
+          title: "anime_director",
+          provider: "pi",
+          model: "magpie/group/hydrogen",
+          status: "idle",
+          archivedAt: null,
+          updatedAt: new Date(nowMs - 40 * 60_000).toISOString(),
+          labels: {
+            [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
+            [BOT_THREAD_KIND_LABEL]: "project",
+            [BOT_THREAD_PROJECT_LABEL]: "anime_director",
+          },
+        },
+        {
+          id: "thread-stale",
+          workspaceId: "wks_bot_bg",
+          title: "old_project",
+          provider: "pi",
+          model: "magpie/group/hydrogen",
+          status: "idle",
+          archivedAt: null,
+          updatedAt: new Date(nowMs - 10 * 3_600_000).toISOString(),
+          labels: {
+            [BOT_ROLE_LABEL]: BOT_ROLE_COMMANDER,
+            [BOT_THREAD_KIND_LABEL]: "project",
+            [BOT_THREAD_PROJECT_LABEL]: "old_project",
+          },
+        },
+      ],
+      {
+        "thread-da": [
+          {
+            seqStart: 1,
+            timestamp: new Date(nowMs - 2 * 60_000).toISOString(),
+            item: {
+              type: "assistant_message",
+              text: "已在 VM-8-247-tencentos 独立拉起隔离预览服务（pid=2864333，端口 8797）。",
+            },
+          },
+          {
+            seqStart: 2,
+            timestamp: new Date(nowMs - 60_000).toISOString(),
+            item: {
+              type: "user_message",
+              text: "[Proactive Chief-of-Staff Heartbeat · Tiered Autonomy]\n\nCompleted Vesper Worker Sessions Eligible for Autonomous Archive Review (>2h idle):",
+            },
+          },
+          {
+            seqStart: 3,
+            timestamp: new Date(nowMs - 55_000).toISOString(),
+            item: {
+              type: "assistant_message",
+              text: "例行延迟归档审查：无安全归档项。",
+            },
+          },
+        ],
+        "thread-ad": [
+          {
+            seqStart: 1,
+            timestamp: new Date(nowMs - 40 * 60_000).toISOString(),
+            item: {
+              type: "assistant_message",
+              text: "FaceService 定向回刷驱动 PID 311331 已完成 236/395。",
+            },
+          },
+        ],
+        "thread-stale": [
+          {
+            seqStart: 1,
+            timestamp: new Date(nowMs - 10 * 3_600_000).toISOString(),
+            item: {
+              type: "assistant_message",
+              text: "10 小时前的旧项目消息，不应出现在收件箱最近动态里。",
+            },
+          },
+        ],
+      },
+    );
+
+    const ctx = await buildUnifiedInboxFeedContext(paseo, "bot-general", nowMs);
+    assert.ok(ctx);
+    assert.match(ctx, /<!-- vesper-inbox-feed-context:start -->/);
+    assert.match(ctx, /<!-- vesper-inbox-feed-context:end -->/);
+    assert.match(ctx, /1\. #director_artifact \(2m ago · thread="director_artifact"\): 已在 VM-8-247-tencentos 独立拉起隔离预览服务/);
+    assert.doesNotMatch(ctx, /例行延迟归档审查/, "silent archive-sweep replies must be skipped");
+    assert.match(ctx, /2\. #anime_director \(40m ago · thread="anime_director"\): FaceService 定向回刷驱动/);
+    assert.doesNotMatch(ctx, /old_project/, "threads older than 6h must be excluded");
+    assert.match(ctx, /personal_bot_thread_read/);
+
+    // Empty list produces null
+    assert.equal(formatUnifiedInboxFeedContext([], nowMs), null);
   });
 });

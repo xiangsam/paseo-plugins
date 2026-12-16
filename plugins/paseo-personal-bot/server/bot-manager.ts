@@ -34,6 +34,13 @@ import {
   type WorkspaceIsolationMode,
   type WorktreeAction,
 } from "../shared/contracts";
+import {
+  INBOX_FEED_CONTEXT_END,
+  INBOX_FEED_CONTEXT_START,
+  parseSystemWakeBanner,
+  stripInboxFeedContextBlock,
+  stripLeadingRouteEchoLine,
+} from "../shared/markdown-parser";
 import { isStructuredQuestionPermission } from "../shared/question-form";
 import {
   buildReadOnlyToolPolicy,
@@ -350,6 +357,12 @@ export async function readCommanderThreadMessages(
     item: { type: string; text?: unknown };
   }>;
   const chatEntries = rawEntries
+    .map((e) => {
+      if (e.item.type === "user_message" && typeof e.item.text === "string") {
+        return { item: { ...e.item, text: stripInboxFeedContextBlock(e.item.text) } };
+      }
+      return e;
+    })
     .filter(
       (e) =>
         (e.item.type === "assistant_message" || e.item.type === "user_message") &&
@@ -379,6 +392,156 @@ export async function readCommanderThreadMessages(
     },
     messages: formatted,
   };
+}
+
+export interface UnifiedInboxFeedSnippet {
+  threadId: string;
+  title: string;
+  queryKey: string;
+  updatedAtMs: number;
+  excerpt: string;
+}
+
+function formatCompactAgeEn(ageMs: number): string {
+  const sec = Math.max(0, Math.floor(ageMs / 1000));
+  if (sec < 60) return "just now";
+  const min = Math.floor(sec / 60);
+  if (min < 60) return `${min}m ago`;
+  const hr = Math.floor(min / 60);
+  return `${hr}h ago`;
+}
+
+/**
+ * Formats recent sibling `#project` / topic thread replies into a bounded, machine-delimited
+ * context block prepended to user messages sent directly to the General (Inbox) thread.
+ *
+ * Lives strictly at the conversation tail (never the System Prompt) so prompt-cache prefixes
+ * stay 100% byte-stable, and is stripped by `stripInboxFeedContextBlock` in the client UI.
+ */
+export function formatUnifiedInboxFeedContext(
+  items: readonly UnifiedInboxFeedSnippet[],
+  nowMs = Date.now(),
+): string | null {
+  if (items.length === 0) return null;
+  const sorted = [...items]
+    .filter((item) => item.excerpt.trim().length > 0)
+    .sort((a, b) => b.updatedAtMs - a.updatedAtMs)
+    .slice(0, 4);
+  if (sorted.length === 0) return null;
+
+  const lines: string[] = [
+    INBOX_FEED_CONTEXT_START,
+    "[Unified Inbox Recent Thread Feed — Context Only]",
+    "The user replied directly in Unified Inbox (which interleaves messages from all threads chronologically). Latest sibling thread updates visible right above the user's message:",
+  ];
+
+  let budget = 1_150;
+  for (let i = 0; i < sorted.length && budget > 40; i++) {
+    const item = sorted[i]!;
+    const maxExcerpt = Math.min(i === 0 ? 340 : 180, budget);
+    const flat = stripLeadingRouteEchoLine(item.excerpt)
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!flat) continue;
+    const clipped =
+      flat.length > maxExcerpt ? `${flat.slice(0, Math.max(20, maxExcerpt - 1))}…` : flat;
+    budget -= clipped.length;
+    const age = formatCompactAgeEn(nowMs - item.updatedAtMs);
+    lines.push(`${i + 1}. #${item.title} (${age} · thread="${item.queryKey}"): ${clipped}`);
+  }
+
+  if (lines.length <= 3) return null;
+  lines.push(
+    "Routing & Context Rule: If the user's message below refers to any recent update above (especially #1, e.g. via pronouns like \"这个/那个/刚才/这版/按这个办/this/that\"), call `personal_bot_thread_read({ thread: \"<queryKey>\" })` FIRST to inspect the full reply before answering or dispatching, and route any worker dispatch + `personal_bot_mark_decisions_read({ thread: \"<queryKey>\" })` to THAT project — NEVER guess an older project from stale Inbox history.",
+    INBOX_FEED_CONTEXT_END,
+  );
+  return lines.join("\n");
+}
+
+const INBOX_FEED_CONTEXT_MAX_AGE_MS = 6 * 3_600_000;
+
+/**
+ * Collects the latest visible assistant replies from up to 4 recently active sibling
+ * `#project` / topic threads (within 6h) so the General (Inbox) commander never misroutes
+ * an unqualified follow-up typed in Unified Inbox.
+ */
+export async function buildUnifiedInboxFeedContext(
+  paseo: PaseoApi,
+  generalAgentId: string,
+  nowMs = Date.now(),
+): Promise<string | null> {
+  const commanders = await listCommanderAgents(paseo).catch(() => [] as PaseoAgent[]);
+  const siblings = commanders
+    .filter((a) => {
+      if (a.id === generalAgentId || a.archivedAt) return false;
+      const meta = getCommanderThreadMeta(a);
+      if (meta.threadKind === "general") return false;
+      const ts = Date.parse(a.updatedAt);
+      return Number.isFinite(ts) && nowMs - ts <= INBOX_FEED_CONTEXT_MAX_AGE_MS;
+    })
+    .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+    .slice(0, 4);
+
+  if (siblings.length === 0) return null;
+
+  const snippets = await Promise.all(
+    siblings.map(async (agent): Promise<UnifiedInboxFeedSnippet | null> => {
+      const tail = await paseo.agents
+        .ref(agent.id)
+        .timeline.refetch({ direction: "tail", projection: "projected", limit: 10 })
+        .catch(() => null);
+      const entries = (tail?.entries ?? []) as Array<{
+        timestamp?: string;
+        item: { type: string; text?: unknown };
+      }>;
+      let latestText = "";
+      let latestTs = Date.parse(agent.updatedAt) || nowMs;
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const entry = entries[i]!;
+        if (
+          entry.item.type !== "assistant_message" ||
+          typeof entry.item.text !== "string" ||
+          !entry.item.text.trim()
+        ) {
+          continue;
+        }
+        // Skip silent background archive-sweep turns so they never pollute Inbox context
+        let isArchiveSweepReply = false;
+        for (let j = i - 1; j >= 0; j--) {
+          const prev = entries[j]!;
+          if (prev.item.type === "user_message" && typeof prev.item.text === "string") {
+            const wake = parseSystemWakeBanner(stripInboxFeedContextBlock(prev.item.text));
+            if (wake?.isArchiveSweep) isArchiveSweepReply = true;
+            break;
+          }
+          if (prev.item.type === "assistant_message") break;
+        }
+        if (isArchiveSweepReply) continue;
+        latestText = entry.item.text.trim();
+        if (entry.timestamp) {
+          const parsed = Date.parse(entry.timestamp);
+          if (Number.isFinite(parsed)) latestTs = parsed;
+        }
+        break;
+      }
+      if (!latestText) return null;
+      const meta = getCommanderThreadMeta(agent);
+      const title = agent.title || meta.projectName || "Thread";
+      const queryKey = meta.projectName || meta.projectKey || title;
+      return {
+        threadId: agent.id,
+        title,
+        queryKey,
+        updatedAtMs: latestTs,
+        excerpt: latestText,
+      };
+    }),
+  );
+
+  return formatUnifiedInboxFeedContext(
+    snippets.filter((s): s is UnifiedInboxFeedSnippet => s !== null),
+    nowMs,
+  );
 }
 
 /**
@@ -464,9 +627,12 @@ async function extractHandoffContext(
     for (const entry of turns) {
       if (remaining <= 0) break;
       const role = entry.item.type === "user_message" ? "User" : "Assistant";
-      const raw = ("text" in entry.item && typeof entry.item.text === "string"
-        ? entry.item.text
-        : ""
+      const raw = (
+        "text" in entry.item && typeof entry.item.text === "string"
+          ? entry.item.type === "user_message"
+            ? stripInboxFeedContextBlock(entry.item.text)
+            : entry.item.text
+          : ""
       )
         .replace(/\s+/g, " ")
         .trim();

@@ -4,6 +4,8 @@ import {
   extractActiveAtMentionQuery,
   fileUrlToDisplayPath,
   formatReplyQuotePreview,
+  INBOX_FEED_CONTEXT_END,
+  INBOX_FEED_CONTEXT_START,
   isDecisionRequestMessage,
   isDecisionResolvedByRules,
   parseFileUrlTarget,
@@ -14,6 +16,7 @@ import {
   parseSystemWakeBanner,
   resolveAgentMentionDisplay,
   shouldFoldSystemWakeIntoDispatch,
+  stripInboxFeedContextBlock,
   stripLeadingRouteEchoLine,
   stripMarkdownForPreview,
   stripMentionRange,
@@ -461,5 +464,36 @@ describe("Markdown parser & auto-report readability", () => {
       ),
       false,
     );
+  });
+
+  it("strips hidden Unified Inbox feed context envelopes cleanly while preserving quoted replies and body", () => {
+    const wrapped = [
+      INBOX_FEED_CONTEXT_START,
+      "[Unified Inbox Recent Thread Feed — Context Only]",
+      '1. #director_artifact (2m ago · thread="director_artifact"): 已拉起本地 8797 预览',
+      INBOX_FEED_CONTEXT_END,
+      "",
+      "我需要在123看这个版本呀，不希望本地开一个。",
+    ].join("\n");
+
+    assert.equal(
+      stripInboxFeedContextBlock(wrapped),
+      "我需要在123看这个版本呀，不希望本地开一个。",
+    );
+    assert.equal(stripInboxFeedContextBlock("普通消息不变"), "普通消息不变");
+
+    const wrappedQuote = [
+      INBOX_FEED_CONTEXT_START,
+      "1. #director_artifact (1m ago)",
+      INBOX_FEED_CONTEXT_END,
+      "",
+      "> 已拉起本地 8797 预览",
+      "",
+      "改成发 123 吧",
+    ].join("\n");
+    const parsedQuote = parseQuotedUserMessage(wrappedQuote);
+    assert.ok(parsedQuote);
+    assert.equal(parsedQuote.quote, "已拉起本地 8797 预览");
+    assert.equal(parsedQuote.body, "改成发 123 吧");
   });
 });

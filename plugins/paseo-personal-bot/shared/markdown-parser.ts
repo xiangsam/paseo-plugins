@@ -633,6 +633,23 @@ export function formatReplyQuotePreview(rawMarkdown: string, maxUnits = 96): str
   return truncateVisual(flat, maxUnits);
 }
 
+export const INBOX_FEED_CONTEXT_START = "<!-- vesper-inbox-feed-context:start -->";
+export const INBOX_FEED_CONTEXT_END = "<!-- vesper-inbox-feed-context:end -->";
+
+/**
+ * Strips the invisible server-prepended Unified Inbox recent-feed context block from a
+ * persisted `user_message` so UI bubbles, quote parsing, input history, optimistic
+ * deduplication, and cross-thread reads show only what the user actually wrote.
+ */
+export function stripInboxFeedContextBlock(text: string): string {
+  if (!text) return text;
+  const trimmedStart = text.trimStart();
+  if (!trimmedStart.startsWith(INBOX_FEED_CONTEXT_START)) return text;
+  const endIdx = trimmedStart.indexOf(INBOX_FEED_CONTEXT_END);
+  if (endIdx < 0) return text;
+  return trimmedStart.slice(endIdx + INBOX_FEED_CONTEXT_END.length).replace(/^\r?\n+/, "");
+}
+
 export interface ParsedQuotedUserMessage {
   quote: string;
   body: string;
@@ -643,8 +660,9 @@ export interface ParsedQuotedUserMessage {
  * can render it as a native inset quote block above the user's actual reply text.
  */
 export function parseQuotedUserMessage(text: string): ParsedQuotedUserMessage | null {
-  if (!text) return null;
-  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const cleaned = stripInboxFeedContextBlock(text);
+  if (!cleaned) return null;
+  const lines = cleaned.replace(/\r\n/g, "\n").split("\n");
   let quoteEnd = 0;
   while (quoteEnd < lines.length && /^>\s?/.test(lines[quoteEnd]!)) {
     quoteEnd++;

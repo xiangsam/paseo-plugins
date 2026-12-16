@@ -73,6 +73,7 @@ import {
   parseQuotedUserMessage,
   parseSystemWakeBanner,
   shouldFoldSystemWakeIntoDispatch,
+  stripInboxFeedContextBlock,
   stripLeadingRouteEchoLine,
   stripMentionRange,
 } from "../shared/markdown-parser";
@@ -1137,7 +1138,8 @@ const UserMessageBlock = memo(function UserMessageBlock({
     handleMeasuredHeight(h);
   }, [handleMeasuredHeight, text]);
 
-  const systemWake = parseSystemWakeBanner(text);
+  const cleanText = stripInboxFeedContextBlock(text);
+  const systemWake = parseSystemWakeBanner(cleanText);
   if (systemWake) {
     const label =
       systemWake.kind === "sync"
@@ -1186,8 +1188,8 @@ const UserMessageBlock = memo(function UserMessageBlock({
     );
   }
 
-  const quotedMessage = parseQuotedUserMessage(text);
-  const rawDisplayBody = quotedMessage ? quotedMessage.body : text;
+  const quotedMessage = parseQuotedUserMessage(cleanText);
+  const rawDisplayBody = quotedMessage ? quotedMessage.body : cleanText;
   const parsedAttachmentBody = useMemo(
     () => extractAttachedFilesFromUserMessage(rawDisplayBody),
     [rawDisplayBody],
@@ -2011,6 +2013,7 @@ const BotComposer = memo(function BotComposer({
   placeholderOverride,
   targetOptions,
   selectedTargetId,
+  recentTopicSuggestion,
   contextTargetItem,
   allThreadContextItems,
   onSelectThread,
@@ -2044,6 +2047,7 @@ const BotComposer = memo(function BotComposer({
   placeholderOverride?: string;
   targetOptions?: readonly InboxTargetOption[];
   selectedTargetId?: string | null;
+  recentTopicSuggestion?: InboxTargetOption | null;
   contextTargetItem?: ThreadContextOverviewItem | null;
   allThreadContextItems?: readonly ThreadContextOverviewItem[];
   onSelectThread?: (agentId: string) => void;
@@ -3224,6 +3228,66 @@ const BotComposer = memo(function BotComposer({
               </Pressable>
             </View>
           </View>
+        ) : canMentionTopics && recentTopicSuggestion && !recentTopicSuggestion.isGeneral ? (
+          <View
+            testID="pb-composer-recent-topic-hint"
+            style={{
+              flexDirection: "row",
+              alignItems: "center",
+              justifyContent: "space-between",
+              flexWrap: "wrap",
+              gap: 6,
+            }}
+          >
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 4.5, opacity: 0.56 }}>
+              <Icon name="Inbox" size={11} color={theme.colors.foregroundMuted} />
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: 11,
+                  fontWeight: "500",
+                }}
+              >
+                {t("inboxSendingToGeneralLabel" as never)}
+              </Text>
+            </View>
+            <Pressable
+              onPress={() => {
+                onSelectTarget?.(recentTopicSuggestion.agentId);
+                setTimeout(() => inputRef.current?.focus?.(), 0);
+              }}
+              style={({ pressed }) => ({
+                flexDirection: "row",
+                alignItems: "center",
+                gap: 4.5,
+                paddingHorizontal: 8,
+                paddingVertical: 2.5,
+                borderRadius: 999,
+                borderWidth: 1,
+                borderColor: pressed
+                  ? withColorAlpha(theme.colors.accent, 0.45)
+                  : withColorAlpha(theme.colors.border, 0.72),
+                backgroundColor: pressed
+                  ? withColorAlpha(theme.colors.accent, 0.14)
+                  : withColorAlpha(theme.colors.surface2, 0.48),
+                maxWidth: "72%",
+              })}
+            >
+              <Icon name="CornerUpLeft" size={10.5} color={theme.colors.accent} />
+              <Text
+                numberOfLines={1}
+                style={{
+                  color: theme.colors.foregroundMuted,
+                  fontSize: 11,
+                  fontWeight: "500",
+                  flexShrink: 1,
+                }}
+              >
+                {`${t("inboxQuickRouteToPrefix" as never)} #${recentTopicSuggestion.label}`}
+              </Text>
+            </Pressable>
+          </View>
         ) : null}
 
         <TextInput
@@ -4049,6 +4113,24 @@ export function BotChatView({
     return stable;
   }, [computedBlocks]);
 
+  const recentFeedTopicOption = useMemo<InboxTargetOption | null>(() => {
+    if (!isInboxView || inboxTargetOptions.length <= 1) return null;
+    for (let i = blocks.length - 1; i >= 0; i--) {
+      const b = blocks[i]!;
+      if (b.kind !== "assistant" && b.kind !== "user") continue;
+      if (b.kind === "user" && parseSystemWakeBanner(stripInboxFeedContextBlock(b.text))) {
+        continue;
+      }
+      const source = b.sourceThread;
+      if (!source || source.threadKind === "general") return null;
+      return (
+        inboxTargetOptions.find((opt) => !opt.isGeneral && opt.agentId === source.agentId) ??
+        null
+      );
+    }
+    return null;
+  }, [blocks, inboxTargetOptions, isInboxView]);
+
   const lastBlockByThread = useMemo(() => {
     const map = new Map<string, { key: string; kind: InboxFoldedBlock["kind"] }>();
     for (const b of blocks) {
@@ -4663,7 +4745,7 @@ export function BotChatView({
     for (let i = chat.entries.length - 1; i >= 0 && list.length < 40; i--) {
       const item = chat.entries[i]?.item;
       if (item?.type === "user_message" && "text" in item && typeof item.text === "string") {
-        const txt = item.text.trim();
+        const txt = stripInboxFeedContextBlock(item.text).trim();
         if (txt && !parseSystemWakeBanner(txt)) {
           if (list[list.length - 1] !== txt) list.push(txt);
         }
@@ -5256,6 +5338,7 @@ export function BotChatView({
         hasQueuedItems={queuedItems.length > 0}
         targetOptions={isInboxView ? inboxTargetOptions : undefined}
         selectedTargetId={isInboxView ? inboxTargetAgentId : undefined}
+        recentTopicSuggestion={isInboxView ? recentFeedTopicOption : null}
         contextTargetItem={contextTargetItem}
         allThreadContextItems={allThreadContextItems}
         onSelectThread={onSelectThread}
@@ -5678,14 +5761,16 @@ export function BotChatView({
             (e) =>
               e.item.type === "user_message" &&
               "text" in e.item &&
-              e.item.text === pendingUserText,
+              typeof e.item.text === "string" &&
+              stripInboxFeedContextBlock(e.item.text) === pendingUserText,
           ) &&
           !(unifiedSiblingFeeds ?? []).some((f) =>
             f.entries.some(
               (e) =>
                 e.item.type === "user_message" &&
                 "text" in e.item &&
-                e.item.text === pendingUserText,
+                typeof e.item.text === "string" &&
+                stripInboxFeedContextBlock(e.item.text) === pendingUserText,
             ),
           ) ? (
             (() => {

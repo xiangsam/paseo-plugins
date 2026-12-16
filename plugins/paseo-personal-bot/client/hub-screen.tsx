@@ -28,6 +28,7 @@ import {
   registerAppHostsRpc,
   sendToBotRpc,
 } from "../shared/contracts";
+import { stripInboxFeedContextBlock } from "../shared/markdown-parser";
 import {
   BotChatView,
   type ComposerInsertRequest,
@@ -604,14 +605,16 @@ export function PersonalBotHubScreen({
       (e) =>
         e.item.type === "user_message" &&
         "text" in e.item &&
-        e.item.text === pendingUserText,
+        typeof e.item.text === "string" &&
+        stripInboxFeedContextBlock(e.item.text) === pendingUserText,
     );
     const arrivedInSibling = unifiedFeeds.feeds.some((f) =>
       f.entries.some(
         (e) =>
           e.item.type === "user_message" &&
           "text" in e.item &&
-          e.item.text === pendingUserText,
+          typeof e.item.text === "string" &&
+          stripInboxFeedContextBlock(e.item.text) === pendingUserText,
       ),
     );
     if (arrivedInPrimary || arrivedInSibling) {

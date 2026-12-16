@@ -49,6 +49,7 @@ import {
   archiveWorkspaceAcrossHosts,
   archiveWorkspaceIfEmpty,
   buildMultiHostHubState,
+  buildUnifiedInboxFeedContext,
   createCommanderChat,
   discoverRunningRemoteWorkers,
   ensureCommanderBot,
@@ -871,39 +872,54 @@ export default function contribute(server: PluginServerContext) {
             }))
           : undefined;
 
-      const recordImagesFor = async (targetAgentId: string) => {
+      const recordImagesFor = async (targetAgentId: string, recordedText: string) => {
         if (persistedImages.length === 0) return;
         await recordMessageImages({
           agentId: targetAgentId,
           ...(messageId ? { messageId } : {}),
-          text: finalPrompt,
+          text: recordedText,
           sentAtMs: Date.now(),
           images: persistedImages,
         });
       };
 
+      const sendWithInboxAwareness = async (
+        targetAgentId: string,
+        workspaceId: string | undefined,
+        isGeneralThread: boolean,
+      ) => {
+        let wirePrompt = finalPrompt;
+        if (isGeneralThread) {
+          const feedContext = await buildUnifiedInboxFeedContext(paseo, targetAgentId).catch(
+            () => null,
+          );
+          if (feedContext) {
+            wirePrompt = `${feedContext}\n\n${finalPrompt}`;
+          }
+        }
+        await recordImagesFor(targetAgentId, wirePrompt);
+        await paseo.agents.ref(targetAgentId).send(wirePrompt, sendOptions);
+        return {
+          ok: true as const,
+          workspaceId,
+          agentId: targetAgentId,
+          ...(savedFiles ? { savedFiles } : {}),
+        };
+      };
+
       if (agentId) {
         const snap = await paseo.agents.ref(agentId).refresh().catch(() => null);
         if (snap?.agent && !snap.agent.archivedAt) {
-          await recordImagesFor(agentId);
-          await paseo.agents.ref(agentId).send(finalPrompt, sendOptions);
-          return {
-            ok: true,
-            workspaceId: snap.agent.workspaceId ?? undefined,
+          const isGeneral = getCommanderThreadMeta(snap.agent).threadKind === "general";
+          return await sendWithInboxAwareness(
             agentId,
-            ...(savedFiles ? { savedFiles } : {}),
-          };
+            snap.agent.workspaceId ?? undefined,
+            isGeneral,
+          );
         }
       }
       const bot = await ensureCommanderBot(paseo, settings);
-      await recordImagesFor(bot.agentId);
-      await paseo.agents.ref(bot.agentId).send(finalPrompt, sendOptions);
-      return {
-        ok: true,
-        workspaceId: bot.workspaceId,
-        agentId: bot.agentId,
-        ...(savedFiles ? { savedFiles } : {}),
-      };
+      return await sendWithInboxAwareness(bot.agentId, bot.workspaceId, true);
     } catch (error) {
       return {
         ok: false,

@@ -8,6 +8,7 @@ import {
   type PersonalBotSettings,
   type VesperMigrationBundle,
 } from "../shared/contracts";
+import { stripInboxFeedContextBlock } from "../shared/markdown-parser";
 import { extractProviderId } from "../shared/worker-mode";
 import {
   createCommanderChat,
@@ -95,7 +96,13 @@ export async function exportVesperMigrationBundle(input: {
             e.item.text.trim()
           ) {
             const role = e.item.type === "user_message" ? "User" : "Vesper";
-            snippets.push(`${role}: ${e.item.text.trim().replace(/\s+/g, " ").slice(0, 220)}`);
+            const cleanedText =
+              e.item.type === "user_message"
+                ? stripInboxFeedContextBlock(e.item.text)
+                : e.item.text;
+            if (cleanedText.trim()) {
+              snippets.push(`${role}: ${cleanedText.trim().replace(/\s+/g, " ").slice(0, 220)}`);
+            }
           }
         }
         if (snippets.length > 0) {
