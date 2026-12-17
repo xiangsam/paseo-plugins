@@ -87,6 +87,11 @@ import {
 } from "./live-worker-strip";
 import { type MarkdownEntityIndex, MarkdownView } from "./markdown";
 import {
+  loadPersistedDecisionRead,
+  savePersistedDecisionRead,
+  setLiveUnreadDecisionKeys,
+} from "./sidebar-sync";
+import {
   formatShortModelLabel,
   MobileAgentSettingsPanel,
   type ModelChoice,
@@ -133,55 +138,6 @@ export interface ReplyQuoteTarget {
   targetAgentId?: string;
   targetThreadTitle?: string;
   decisionBlockKey?: string;
-}
-
-const DECISION_READ_STORAGE_KEY = "paseo-personal-bot:decision-read";
-const decisionReadMemoryCache = new Map<string, number>();
-
-function loadPersistedDecisionRead(): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const [k, v] of decisionReadMemoryCache.entries()) out[k] = v;
-  if (Platform.OS === "web") {
-    try {
-      const storage = (globalThis as { localStorage?: Storage }).localStorage;
-      const raw = storage?.getItem(DECISION_READ_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
-        if (parsed && typeof parsed === "object") {
-          for (const [k, v] of Object.entries(parsed)) {
-            if (typeof v === "number" && Number.isFinite(v)) {
-              out[k] = v;
-              decisionReadMemoryCache.set(k, v);
-            }
-          }
-        }
-      }
-    } catch {
-      // Ignore storage failures
-    }
-  }
-  return out;
-}
-
-function savePersistedDecisionRead(map: Record<string, number>): void {
-  // Keep storage bounded to latest 200 decision marks
-  const entries = Object.entries(map)
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 200);
-  const trimmed: Record<string, number> = {};
-  decisionReadMemoryCache.clear();
-  for (const [k, v] of entries) {
-    trimmed[k] = v;
-    decisionReadMemoryCache.set(k, v);
-  }
-  if (Platform.OS === "web") {
-    try {
-      const storage = (globalThis as { localStorage?: Storage }).localStorage;
-      storage?.setItem(DECISION_READ_STORAGE_KEY, JSON.stringify(trimmed));
-    } catch {
-      // Ignore storage failures
-    }
-  }
 }
 
 export interface InboxTargetOption {
@@ -4252,6 +4208,13 @@ export function BotChatView({
     }
     return keys;
   }, [decisionMetaByKey, isDecisionKeyRead]);
+
+  useEffect(() => {
+    setLiveUnreadDecisionKeys(unreadDecisionKeys);
+    return () => {
+      setLiveUnreadDecisionKeys(null);
+    };
+  }, [unreadDecisionKeys]);
 
   const markDecisionRead = useCallback((canonicalKey: string, read: boolean, rawFallbackKey?: string) => {
     setDecisionReadMap((prev) => {

@@ -376,6 +376,13 @@ export const BotResolvedDecisionRuleSchema = z.object({
 });
 export type BotResolvedDecisionRule = z.infer<typeof BotResolvedDecisionRuleSchema>;
 
+export const PendingDecisionItemSchema = z.object({
+  canonicalKey: z.string(),
+  threadAgentId: z.string(),
+  timestampMs: z.number(),
+});
+export type PendingDecisionItem = z.infer<typeof PendingDecisionItemSchema>;
+
 export const PersistedMessageImageRefSchema = z.object({
   id: z.string(),
   fileName: z.string(),
@@ -431,6 +438,7 @@ export const getHubStateRpc = defineRpc({
       }),
     ),
     resolvedDecisionRules: z.array(BotResolvedDecisionRuleSchema).default([]),
+    pendingDecisions: z.array(PendingDecisionItemSchema).default([]),
     messageImages: z.array(PersistedMessageImagesEntrySchema).default([]),
   }),
 });

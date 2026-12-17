@@ -43,6 +43,10 @@ import { MemoryTab } from "./memory-tab";
 import type { ModelChoice, ThinkingChoice } from "./model-picker";
 import { RoutinesTab } from "./routines-tab";
 import {
+  loadPersistedThreadReadAt,
+  savePersistedThreadReadAt,
+} from "./sidebar-sync";
+import {
   computeThreadMetrics,
   ThreadsCardContent,
   ThreadsSheetModal,
@@ -107,47 +111,6 @@ function reuseIfJsonEqual<T>(prev: T | undefined, next: T): T {
 // Module-level warm cache so switching back into Personal Bot never flashes empty or re-scrolls from top
 const hubStateCache = new Map<string, HubData>();
 const selectedBotCache = new Map<string, string>();
-const THREAD_READ_STORAGE_KEY = "paseo-personal-bot:thread-read-at";
-const threadReadMemoryCache = new Map<string, number>();
-
-function loadPersistedThreadReadAt(): Record<string, number> {
-  const out: Record<string, number> = {};
-  for (const [k, v] of threadReadMemoryCache.entries()) out[k] = v;
-  if (Platform.OS === "web") {
-    try {
-      const storage = (globalThis as { localStorage?: Storage }).localStorage;
-      const raw = storage?.getItem(THREAD_READ_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as Record<string, unknown>;
-        if (parsed && typeof parsed === "object") {
-          for (const [k, v] of Object.entries(parsed)) {
-            if (typeof v === "number" && Number.isFinite(v)) {
-              out[k] = Math.max(out[k] ?? 0, v);
-              threadReadMemoryCache.set(k, out[k]!);
-            }
-          }
-        }
-      }
-    } catch {
-      // Ignore storage failures
-    }
-  }
-  return out;
-}
-
-function savePersistedThreadReadAt(map: Record<string, number>): void {
-  for (const [k, v] of Object.entries(map)) {
-    threadReadMemoryCache.set(k, v);
-  }
-  if (Platform.OS === "web") {
-    try {
-      const storage = (globalThis as { localStorage?: Storage }).localStorage;
-      storage?.setItem(THREAD_READ_STORAGE_KEY, JSON.stringify(map));
-    } catch {
-      // Ignore storage failures
-    }
-  }
-}
 
 function withColorAlpha(color: string, alpha: number): string {
   const trimmed = color.trim();

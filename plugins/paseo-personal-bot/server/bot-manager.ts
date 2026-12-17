@@ -3,6 +3,7 @@ import { access, mkdir, open, readdir, stat, writeFile } from "node:fs/promises"
 import os from "node:os";
 import path from "node:path";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
+import type { TimelineEntryLike } from "../shared/activity-summary";
 import {
   BOT_DISPATCHED_BY_LABEL,
   BOT_HANDOFF_ID_LABEL,
@@ -27,6 +28,7 @@ import {
   type HubProjectItem,
   type HubWorkerItem,
   type HubWorkspaceItem,
+  type PendingDecisionItem,
   type PersonalBotSettings,
   type TaskRiskLevel,
   type ThreadContextUsage,
@@ -42,6 +44,7 @@ import {
   stripLeadingRouteEchoLine,
 } from "../shared/markdown-parser";
 import { isStructuredQuestionPermission } from "../shared/question-form";
+import { extractPendingDecisionsFromTimeline } from "../shared/sidebar-status";
 import {
   buildReadOnlyToolPolicy,
   extractProviderId,
@@ -100,8 +103,9 @@ export function mapAgentStatusToCardStatus(agent: PaseoAgent): DispatchCardStatu
   ) {
     return "needs_input";
   }
-  if (agent.status === "running" || agent.status === "initializing") return "running";
-  if (agent.status === "error") return "failed";
+  const st = String(agent.status ?? "");
+  if (st === "running" || st === "initializing" || st === "waiting") return "running";
+  if (st === "error" || st === "failed") return "failed";
   return "idle";
 }
 
@@ -1548,6 +1552,24 @@ export async function resolveThreadContextUsage(
   return null;
 }
 
+const COMMANDER_TAIL_FETCH_LIMIT = 24;
+const COMMANDER_TAIL_CACHE_MAX = 60;
+const commanderTailCache = new Map<
+  string,
+  {
+    updatedAt: string;
+    agent: PaseoAgent;
+    hasMessages: boolean;
+    lastMessageAt: string | null;
+    entries: TimelineEntryLike[];
+  }
+>();
+
+function isActiveCommanderStatus(status: unknown): boolean {
+  const st = String(status ?? "");
+  return st === "running" || st === "initializing" || st === "waiting";
+}
+
 export async function buildMultiHostHubState(
   paseo: PaseoApi,
   bridge: MultiHostBridge,
@@ -1579,6 +1601,7 @@ export async function buildMultiHostHubState(
   projects: HubProjectItem[];
   availableProviders: Array<{ id: string; label: string }>;
   resolvedDecisionRules: BotResolvedDecisionRule[];
+  pendingDecisions: PendingDecisionItem[];
 }> {
   const [{ selfId, selfLabel, hosts }, commanderAgents, availableProviders] = await Promise.all([
     bridge.listKnownHosts(paseo),
@@ -1637,13 +1660,24 @@ export async function buildMultiHostHubState(
 
   const threadTailMeta = await Promise.all(
     visibleCommanders.map(async (a) => {
-      try {
-        const tail = await paseo.agents
-          .ref(a.id)
-          .timeline.refetch({ direction: "tail", projection: "projected", limit: 1 });
-        const entries = tail.entries ?? [];
-        const lastEntry = entries[entries.length - 1];
+      const cached = commanderTailCache.get(a.id);
+      if (cached && cached.updatedAt === a.updatedAt && !isActiveCommanderStatus(a.status)) {
         return {
+          agent: a.lastUsage ? a : cached.agent,
+          hasMessages: cached.hasMessages,
+          lastMessageAt: cached.lastMessageAt,
+          entries: cached.entries,
+        };
+      }
+      try {
+        const tail = await paseo.agents.ref(a.id).timeline.refetch({
+          direction: "tail",
+          projection: "projected",
+          limit: COMMANDER_TAIL_FETCH_LIMIT,
+        });
+        const entries = (tail.entries ?? []) as unknown as TimelineEntryLike[];
+        const lastEntry = entries[entries.length - 1];
+        const result = {
           agent: tail.agent ?? a,
           hasMessages: entries.length > 0,
           lastMessageAt:
@@ -1652,12 +1686,20 @@ export async function buildMultiHostHubState(
               : entries.length > 0
                 ? a.updatedAt
                 : null,
+          entries,
         };
+        if (commanderTailCache.size >= COMMANDER_TAIL_CACHE_MAX && !commanderTailCache.has(a.id)) {
+          const oldestKey = commanderTailCache.keys().next().value;
+          if (oldestKey) commanderTailCache.delete(oldestKey);
+        }
+        commanderTailCache.set(a.id, { updatedAt: a.updatedAt, ...result });
+        return result;
       } catch {
         return {
           agent: a,
           hasMessages: undefined as boolean | undefined,
           lastMessageAt: null as string | null,
+          entries: [] as TimelineEntryLike[],
         };
       }
     }),
@@ -1704,6 +1746,22 @@ export async function buildMultiHostHubState(
   });
 
   const resolvedDecisionRules = await readResolvedDecisionRules();
+  const pendingDecisions: PendingDecisionItem[] = [];
+  for (let idx = 0; idx < visibleCommanders.length; idx++) {
+    const a = visibleCommanders[idx]!;
+    const tail = threadTailMeta[idx];
+    if (!tail?.entries || tail.entries.length === 0) continue;
+    const found = extractPendingDecisionsFromTimeline({
+      threadAgentId: a.id,
+      entries: tail.entries,
+      resolvedDecisionRules,
+    });
+    for (const item of found) {
+      pendingDecisions.push(item);
+    }
+  }
+  pendingDecisions.sort((a, b) => b.timestampMs - a.timestampMs);
+
   const primaryBotUsage =
     botAgent ? botChats.find((c) => c.agentId === botAgent.id)?.contextUsage ?? null : null;
 
@@ -1739,6 +1797,7 @@ export async function buildMultiHostHubState(
     projects,
     availableProviders,
     resolvedDecisionRules,
+    pendingDecisions: pendingDecisions.slice(0, 50),
   };
 }
 

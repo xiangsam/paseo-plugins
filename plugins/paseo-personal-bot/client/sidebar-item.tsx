@@ -17,10 +17,24 @@ import {
   getHubStateRpc,
   isDelegatedSubagent,
   PERSONAL_BOT_HUB_SCREEN_ID,
+  type PendingDecisionItem,
   personalBotSettings,
   registerAppHostsRpc,
 } from "../shared/contracts";
+import {
+  classifySidebarAgentStatus,
+  countUnreadCommanderThreads,
+  countUnreadPendingDecisions,
+  resolveSidebarOnlineHostIds,
+  type SidebarBotLiveStatus,
+} from "../shared/sidebar-status";
 import { PASEO_BUTTERFLY_ICON } from "./butterfly-icon";
+import {
+  getLiveUnreadDecisionKeys,
+  loadPersistedDecisionRead,
+  loadPersistedThreadReadAt,
+  subscribeSidebarReadState,
+} from "./sidebar-sync";
 import { messages } from "./translations";
 import { ensureWebButterflyStyles } from "./web";
 
@@ -54,8 +68,6 @@ function withAlpha(color: string, alpha: number): string {
   return `rgba(${rgb[0]}, ${rgb[1]}, ${rgb[2]}, ${alpha})`;
 }
 
-type BotLiveStatus = "idle" | "running" | "needs_input" | "failed";
-
 interface TrackedAgentMeta {
   id: string;
   isCommander: boolean;
@@ -63,23 +75,37 @@ interface TrackedAgentMeta {
   isDelegatedChild: boolean;
   delegatedParentId: string | null;
   hasBackgroundWork: boolean;
-  status: BotLiveStatus;
+  status: SidebarBotLiveStatus;
   updatedAtMs: number;
   archived: boolean;
 }
 
 interface SidebarStatusSummary {
-  botStatus: BotLiveStatus;
+  botStatus: SidebarBotLiveStatus;
   botUpdatedAtMs: number;
   runningWorkers: number;
   attentionWorkers: number;
+  wsHydratedForBotHost: boolean;
+  wsHydratedAllHosts: boolean;
 }
 
-function classifyAgentSnapshot(
-  raw: unknown,
-  serverId: string,
-  trackedWorkerKeys: ReadonlySet<string>,
-): TrackedAgentMeta | null {
+interface HubSidebarSnapshot {
+  botStatus: SidebarBotLiveStatus;
+  runningWorkers: number;
+  attentionWorkers: number;
+  botChats: Array<{
+    agentId: string;
+    hasMessages?: boolean;
+    lastMessageAt?: string | null;
+    updatedAt: string;
+  }>;
+  pendingDecisions: PendingDecisionItem[];
+}
+
+const WS_RETRY_DELAYS_MS = [1_200, 3_000, 6_000, 10_000] as const;
+const HUB_RECONCILE_INTERVAL_MS = 20_000;
+
+function classifyAgentSnapshot(raw: unknown): TrackedAgentMeta | null {
   if (!raw || typeof raw !== "object") return null;
   const a = raw as {
     id?: unknown;
@@ -110,17 +136,9 @@ function classifyAgentSnapshot(
   const hasBackgroundWork = bgCount > 0;
 
   const archived = Boolean(a.archivedAt);
-  const pendingCount = Array.isArray(a.pendingPermissions) ? a.pendingPermissions.length : 0;
-  let status: BotLiveStatus = "idle";
-  if (pendingCount > 0 || (Boolean(a.requiresAttention) && a.attentionReason === "permission")) {
-    status = "needs_input";
-  } else if (a.status === "running" || a.status === "initializing") {
-    status = "running";
-  } else if (a.status === "error") {
-    status = "failed";
-  }
-
+  const status = classifySidebarAgentStatus(a);
   const updatedAtMs = typeof a.updatedAt === "string" ? Date.parse(a.updatedAt) || 0 : 0;
+
   return {
     id: a.id,
     isCommander,
@@ -248,27 +266,18 @@ export function PersonalBotSidebarItem({
   const registerAppHosts = useRpc(registerAppHostsRpc);
   const fetchHubState = useRpc(getHubStateRpc);
   const isActive = currentScreen?.screenId === PERSONAL_BOT_HUB_SCREEN_ID;
-  const [trackedWorkerKeysSig, setTrackedWorkerKeysSig] = useState("");
-  const trackedWorkerKeys = useMemo(
-    () => new Set(trackedWorkerKeysSig ? trackedWorkerKeysSig.split("|").filter(Boolean) : []),
-    [trackedWorkerKeysSig],
-  );
 
   const hostsSignature = useMemo(
     () => hosts.map((h) => `${h.serverId}:${h.label}:${h.status}`).join("|"),
     [hosts],
   );
 
-  const onlineHostIdsKey = useMemo(() => {
-    const ids = new Set<string>();
-    if (host?.id) ids.add(host.id);
-    for (const h of hosts) {
-      if (h.status === "online" && h.serverId) {
-        ids.add(h.serverId);
-      }
-    }
-    return Array.from(ids).sort().join("|");
-  }, [host?.id, hosts]);
+  // Only include hosts that are genuinely `"online"` so connecting -> online transitions
+  // reliably re-run our background-workspace WS subscription instead of freezing forever!
+  const onlineHostIdsKey = useMemo(
+    () => resolveSidebarOnlineHostIds(host?.id, hosts).join("|"),
+    [host?.id, hosts],
+  );
 
   // Continuously publish all app-connected hosts to this commander daemon so one Bot manages all hosts.
   useEffect(() => {
@@ -286,45 +295,97 @@ export function PersonalBotSidebarItem({
     botUpdatedAtMs: 0,
     runningWorkers: 0,
     attentionWorkers: 0,
+    wsHydratedForBotHost: false,
+    wsHydratedAllHosts: false,
   });
-  const [hasUnread, setHasUnread] = useState(false);
+  const [hubSnapshot, setHubSnapshot] = useState<HubSidebarSnapshot | null>(null);
+  const [hasLiveUnread, setHasLiveUnread] = useState(false);
+  const [readStateVersion, setReadStateVersion] = useState(0);
 
   const seenUpdatedAtRef = useRef<number | null>(null);
-  const prevBotStatusRef = useRef<BotLiveStatus>("idle");
+  const prevBotStatusRef = useRef<SidebarBotLiveStatus>("idle");
   const isActiveRef = useRef(isActive);
   isActiveRef.current = isActive;
 
-  // Keep tracked-worker keys (including Bot-messaged pre-existing agents without BOT_DISPATCHED_BY_LABEL)
-  // synced on mount and after commander turns finish.
-  const refreshTrackedKeys = useCallback(() => {
+  // Listen to immediate read/unread mutations from HubScreen & BotChatView
+  useEffect(() => {
+    return subscribeSidebarReadState(() => {
+      setReadStateVersion((v) => v + 1);
+    });
+  }, []);
+
+  // Authoritative server reconciliation: fetches pending decisions, thread timestamps,
+  // and fallback commander/worker counts so the sidebar never stalls even if WS lags
+  // or getPaseoClient is unavailable on mobile.
+  const refreshHubSnapshot = useCallback(() => {
     void fetchHubState({})
       .then((res) => {
-        const nextSig = (res.dispatchedWorkers ?? [])
-          .map((w) => `${w.hostId}:${w.agentId}`)
-          .sort()
-          .join("|");
-        setTrackedWorkerKeysSig((prev) => (prev === nextSig ? prev : nextSig));
+        let anyRun = false;
+        let anyNeeds = false;
+        let anyFail = false;
+        const botChats = (res.botChats ?? []).map((th) => {
+          const st = classifySidebarAgentStatus({ status: th.status });
+          if (st === "running") anyRun = true;
+          else if (st === "needs_input") anyNeeds = true;
+          else if (st === "failed") anyFail = true;
+          return {
+            agentId: th.agentId,
+            hasMessages: th.hasMessages,
+            lastMessageAt: th.lastMessageAt ?? null,
+            updatedAt: th.updatedAt,
+          };
+        });
+        const hubBotStatus: SidebarBotLiveStatus = anyRun
+          ? "running"
+          : anyNeeds
+            ? "needs_input"
+            : anyFail
+              ? "failed"
+              : "idle";
+        const nextSnap: HubSidebarSnapshot = {
+          botStatus: hubBotStatus,
+          runningWorkers: res.summary?.running ?? 0,
+          attentionWorkers: res.summary?.attention ?? 0,
+          botChats,
+          pendingDecisions: res.pendingDecisions ?? [],
+        };
+        setHubSnapshot((prev) => {
+          if (prev && JSON.stringify(prev) === JSON.stringify(nextSnap)) return prev;
+          return nextSnap;
+        });
       })
       .catch(() => undefined);
   }, [fetchHubState]);
 
   useEffect(() => {
-    refreshTrackedKeys();
-  }, [onlineHostIdsKey, refreshTrackedKeys]);
+    refreshHubSnapshot();
+  }, [onlineHostIdsKey, isActive, refreshHubSnapshot]);
 
-  const prevBotStatusForTrackedRef = useRef<BotLiveStatus>("idle");
   useEffect(() => {
-    const prev = prevBotStatusForTrackedRef.current;
-    prevBotStatusForTrackedRef.current = summary.botStatus;
-    if (prev === "running" && summary.botStatus !== "running") {
-      refreshTrackedKeys();
-    }
-  }, [refreshTrackedKeys, summary.botStatus]);
+    const timer = setInterval(() => {
+      refreshHubSnapshot();
+    }, HUB_RECONCILE_INTERVAL_MS);
+    return () => clearInterval(timer);
+  }, [refreshHubSnapshot]);
 
-  // Clear unread badge as soon as the user opens Personal Bot
+  const prevBotStatusForSyncRef = useRef<SidebarBotLiveStatus>("idle");
+  const prevBotUpdatedForSyncRef = useRef<number>(0);
+  useEffect(() => {
+    const prevStatus = prevBotStatusForSyncRef.current;
+    const prevUpdated = prevBotUpdatedForSyncRef.current;
+    prevBotStatusForSyncRef.current = summary.botStatus;
+    prevBotUpdatedForSyncRef.current = summary.botUpdatedAtMs;
+    const turnFinished = prevStatus === "running" && summary.botStatus !== "running";
+    const updatedAdvanced = prevUpdated > 0 && summary.botUpdatedAtMs > prevUpdated;
+    if (turnFinished || updatedAdvanced) {
+      refreshHubSnapshot();
+    }
+  }, [refreshHubSnapshot, summary.botStatus, summary.botUpdatedAtMs]);
+
+  // Clear ephemeral live-unread flag as soon as the user opens Vesper
   useEffect(() => {
     if (isActive) {
-      setHasUnread(false);
+      setHasLiveUnread(false);
       if (summary.botUpdatedAtMs > 0) {
         seenUpdatedAtRef.current = Math.max(
           seenUpdatedAtRef.current ?? 0,
@@ -334,13 +395,14 @@ export function PersonalBotSidebarItem({
     }
   }, [isActive, summary.botUpdatedAtMs]);
 
-  // Subscribe in real time to commander bot (background workspace) + dispatched workers across online hosts
+  // Subscribe in real time to commander bot (background workspace) + active sessions across genuinely-online hosts
   useEffect(() => {
     const hostIds = onlineHostIdsKey ? onlineHostIdsKey.split("|").filter(Boolean) : [];
     if (hostIds.length === 0) return;
 
     let disposed = false;
     const byHost = new Map<string, Map<string, TrackedAgentMeta>>();
+    const hydratedHosts = new Set<string>();
     const cleanups: Array<() => void> = [];
 
     const recompute = () => {
@@ -384,7 +446,7 @@ export function PersonalBotSidebarItem({
         }
       }
 
-      const nextStatus: BotLiveStatus = anyCommanderRunning
+      const nextStatus: SidebarBotLiveStatus = anyCommanderRunning
         ? "running"
         : anyCommanderNeedsInput
           ? "needs_input"
@@ -392,9 +454,11 @@ export function PersonalBotSidebarItem({
             ? "failed"
             : "idle";
       const nextUpdatedAtMs = latestCommanderUpdatedAtMs;
+      const wsHydratedForBotHost = Boolean(host?.id && hydratedHosts.has(host.id));
+      const wsHydratedAllHosts = hostIds.every((id) => hydratedHosts.has(id));
 
       if (seenUpdatedAtRef.current === null && nextUpdatedAtMs > 0) {
-        // Initialize baseline on first hydration so cold launch does not show a stale unread dot
+        // Initialize baseline on first hydration so cold launch does not show a stale ephemeral dot
         seenUpdatedAtRef.current = nextUpdatedAtMs;
       } else if (nextUpdatedAtMs > 0) {
         const finishedTurnAway =
@@ -409,9 +473,9 @@ export function PersonalBotSidebarItem({
 
         if (isActiveRef.current) {
           seenUpdatedAtRef.current = Math.max(seenUpdatedAtRef.current ?? 0, nextUpdatedAtMs);
-          setHasUnread(false);
+          setHasLiveUnread(false);
         } else if (finishedTurnAway || newerActivityAway) {
-          setHasUnread(true);
+          setHasLiveUnread(true);
         }
       }
 
@@ -421,7 +485,9 @@ export function PersonalBotSidebarItem({
           prev.botStatus === nextStatus &&
           prev.botUpdatedAtMs === nextUpdatedAtMs &&
           prev.runningWorkers === runningWorkers &&
-          prev.attentionWorkers === attentionWorkers
+          prev.attentionWorkers === attentionWorkers &&
+          prev.wsHydratedForBotHost === wsHydratedForBotHost &&
+          prev.wsHydratedAllHosts === wsHydratedAllHosts
         ) {
           return prev;
         }
@@ -430,6 +496,8 @@ export function PersonalBotSidebarItem({
           botUpdatedAtMs: nextUpdatedAtMs,
           runningWorkers,
           attentionWorkers,
+          wsHydratedForBotHost,
+          wsHydratedAllHosts,
         };
       });
     };
@@ -440,14 +508,14 @@ export function PersonalBotSidebarItem({
 
       try {
         const api = getPaseoClient(serverId);
-        const isBotHost = serverId === host?.id;
 
         const unsub = api.agents.subscribe((update) => {
           if (disposed) return;
+          hydratedHosts.add(serverId);
           if (update.kind === "remove") {
             hostAgents.delete(update.agentId);
           } else if (update.kind === "upsert" && update.agent) {
-            const parsed = classifyAgentSnapshot(update.agent, serverId, trackedWorkerKeys);
+            const parsed = classifyAgentSnapshot(update.agent);
             if (parsed) {
               hostAgents.set(parsed.id, parsed);
             } else {
@@ -460,34 +528,58 @@ export function PersonalBotSidebarItem({
 
         let released = false;
         let releaseSub: (() => void) | null = null;
+        let retryTimer: ReturnType<typeof setTimeout> | null = null;
         cleanups.push(() => {
           released = true;
+          if (retryTimer) clearTimeout(retryTimer);
           releaseSub?.();
         });
 
-        void api.agents
-          .list({
-            scope: "active",
-            includeBackground: true,
-            subscribe: {},
-          })
-          .then((res) => {
-            if (disposed || released) {
-              void res.subscription?.release();
-              return;
-            }
-            if (res.subscription) {
-              releaseSub = () => {
+        const hydrateHost = (attempt: number, includeBackground: boolean) => {
+          if (disposed || released) return;
+          void api.agents
+            .list({
+              scope: "active",
+              ...(includeBackground ? { includeBackground: true } : {}),
+              subscribe: {},
+            })
+            .then((res) => {
+              if (disposed || released) {
                 void res.subscription?.release();
-              };
-            }
-            for (const entry of res.entries) {
-              const parsed = classifyAgentSnapshot(entry.agent, serverId, trackedWorkerKeys);
-              if (parsed) hostAgents.set(parsed.id, parsed);
-            }
-            recompute();
-          })
-          .catch(() => undefined);
+                return;
+              }
+              if (res.subscription) {
+                releaseSub = () => {
+                  void res.subscription?.release();
+                };
+              }
+              hydratedHosts.add(serverId);
+              hostAgents.clear();
+              for (const entry of res.entries) {
+                const parsed = classifyAgentSnapshot(entry.agent);
+                if (parsed) hostAgents.set(parsed.id, parsed);
+              }
+              recompute();
+            })
+            .catch((err) => {
+              if (disposed || released) return;
+              const msg = err instanceof Error ? err.message : String(err ?? "");
+              const isNonBotHost = serverId !== host?.id;
+              // On older non-bot hosts without backgroundWorkspaces, retry immediately without includeBackground
+              if (includeBackground && isNonBotHost && /background workspace/i.test(msg)) {
+                hydrateHost(attempt, false);
+                return;
+              }
+              const delay = WS_RETRY_DELAYS_MS[attempt];
+              if (delay !== undefined) {
+                retryTimer = setTimeout(() => {
+                  hydrateHost(attempt + 1, includeBackground);
+                }, delay);
+              }
+            });
+        };
+
+        hydrateHost(0, true);
       } catch {
         // Host may not be ready or older mobile client lacks getPaseoClient
       }
@@ -503,10 +595,10 @@ export function PersonalBotSidebarItem({
         }
       }
     };
-  }, [host?.id, onlineHostIdsKey, trackedWorkerKeys]);
+  }, [host?.id, onlineHostIdsKey]);
 
   const openHub = useCallback(() => {
-    setHasUnread(false);
+    setHasLiveUnread(false);
     if (summary.botUpdatedAtMs > 0) {
       seenUpdatedAtRef.current = Math.max(
         seenUpdatedAtRef.current ?? 0,
@@ -527,16 +619,53 @@ export function PersonalBotSidebarItem({
   );
   const [hovered, setHovered] = useState(false);
 
-  const { botStatus, runningWorkers, attentionWorkers } = summary;
-  const totalAttention = (botStatus === "needs_input" ? 1 : 0) + attentionWorkers;
+  // Merge real-time WS state with authoritative server hub snapshot fallback
+  const botStatus: SidebarBotLiveStatus = summary.wsHydratedForBotHost
+    ? summary.botStatus
+    : (hubSnapshot?.botStatus ?? summary.botStatus);
+  const runningWorkers = summary.wsHydratedAllHosts
+    ? summary.runningWorkers
+    : Math.max(summary.runningWorkers, hubSnapshot?.runningWorkers ?? 0);
+  const attentionWorkers = summary.wsHydratedAllHosts
+    ? summary.attentionWorkers
+    : Math.max(summary.attentionWorkers, hubSnapshot?.attentionWorkers ?? 0);
+
+  const { unreadDecisionsCount, unreadThreadsCount } = useMemo(() => {
+    void readStateVersion;
+    const decisionReadMap = loadPersistedDecisionRead();
+    const threadReadAtMap = loadPersistedThreadReadAt();
+    const liveUnreadKeys = getLiveUnreadDecisionKeys();
+    return {
+      unreadDecisionsCount: countUnreadPendingDecisions({
+        pendingDecisions: hubSnapshot?.pendingDecisions ?? [],
+        decisionReadMap,
+        liveUnreadKeys,
+      }),
+      unreadThreadsCount: countUnreadCommanderThreads(
+        hubSnapshot?.botChats ?? [],
+        threadReadAtMap,
+      ),
+    };
+  }, [hubSnapshot?.botChats, hubSnapshot?.pendingDecisions, readStateVersion]);
+
   const botIsWorking = botStatus === "running";
   const botNeedsInput = botStatus === "needs_input";
   const botFailed = botStatus === "failed";
+  const hasAnyUnread = !isActive && (hasLiveUnread || unreadThreadsCount > 0);
+  const hasPendingDecisions = unreadDecisionsCount > 0;
+  const totalAttention =
+    (botNeedsInput ? 1 : 0) + unreadDecisionsCount + attentionWorkers;
 
-  // Keep Personal Bot's own state crystal-clear and distinct from background sessions:
-  // - ONLY spin when Personal Bot itself is actively thinking/responding.
-  // - When Bot is idle while background sessions are running, show calm static text
-  //   (e.g. "待命 · 2 个会话运行中") and NEVER a misleading spinner.
+  useEffect(() => {
+    if (Platform.OS === "web" && (botIsWorking || runningWorkers > 0)) {
+      ensureWebButterflyStyles();
+    }
+  }, [botIsWorking, runningWorkers]);
+
+  // Keep Vesper's own state crystal-clear and distinct from background workers:
+  // - ONLY flap the butterfly when Vesper itself is actively thinking/responding.
+  // - Surface pending decisions ("待拍板"), unread updates ("有新汇报"), worker attention,
+  //   and running workers directly without misleading "待命 · " prefixes.
   const statusDisplay = useMemo(() => {
     if (botIsWorking) {
       return {
@@ -562,7 +691,17 @@ export function PersonalBotSidebarItem({
         accented: true,
       };
     }
-    if (hasUnread) {
+    if (hasPendingDecisions) {
+      return {
+        text:
+          runningWorkers > 0
+            ? `${unreadDecisionsCount} ${t("sidebarPendingDecisionSuffix")} · ${runningWorkers} ${t("sidebarWorkersActiveSuffix")}`
+            : `${unreadDecisionsCount} ${t("sidebarPendingDecisionSuffix")}`,
+        color: theme.colors.statusWarning,
+        accented: true,
+      };
+    }
+    if (hasAnyUnread) {
       return {
         text:
           runningWorkers > 0
@@ -574,15 +713,18 @@ export function PersonalBotSidebarItem({
     }
     if (attentionWorkers > 0) {
       return {
-        text: `${t("sidebarStandby")} · ${attentionWorkers} ${t("sidebarAttentionSuffix")}`,
+        text:
+          runningWorkers > 0
+            ? `${attentionWorkers} ${t("sidebarAttentionSuffix")} · ${runningWorkers} ${t("sidebarWorkersActiveSuffix")}`
+            : `${attentionWorkers} ${t("sidebarAttentionSuffix")}`,
         color: theme.colors.statusWarning,
-        accented: false,
+        accented: true,
       };
     }
     if (runningWorkers > 0) {
       return {
-        text: `${t("sidebarStandby")} · ${runningWorkers} ${t("sidebarWorkersActiveSuffix")}`,
-        color: theme.colors.foregroundMuted,
+        text: `${runningWorkers} ${t("sidebarWorkersActiveSuffix")}`,
+        color: theme.colors.accent,
         accented: false,
       };
     }
@@ -596,13 +738,15 @@ export function PersonalBotSidebarItem({
     botFailed,
     botIsWorking,
     botNeedsInput,
-    hasUnread,
+    hasAnyUnread,
+    hasPendingDecisions,
     runningWorkers,
     t,
     theme.colors.accent,
     theme.colors.foregroundMuted,
     theme.colors.statusDanger,
     theme.colors.statusWarning,
+    unreadDecisionsCount,
   ]);
 
   const cardBg = isActive
@@ -617,34 +761,44 @@ export function PersonalBotSidebarItem({
 
   const cardBorder = isActive
     ? withAlpha(theme.colors.accent, dark ? 0.45 : 0.36)
-    : botIsWorking || hasUnread
+    : botIsWorking || hasAnyUnread
       ? withAlpha(theme.colors.accent, dark ? 0.3 : 0.24)
-      : hovered
-        ? dark
-          ? "rgba(255, 255, 255, 0.13)"
-          : "rgba(15, 23, 42, 0.12)"
-        : dark
-          ? "rgba(255, 255, 255, 0.075)"
-          : "rgba(15, 23, 42, 0.075)";
+      : botNeedsInput || hasPendingDecisions || attentionWorkers > 0
+        ? withAlpha(theme.colors.statusWarning, dark ? 0.32 : 0.26)
+        : botFailed
+          ? withAlpha(theme.colors.statusDanger, dark ? 0.32 : 0.26)
+          : hovered
+            ? dark
+              ? "rgba(255, 255, 255, 0.13)"
+              : "rgba(15, 23, 42, 0.12)"
+            : dark
+              ? "rgba(255, 255, 255, 0.075)"
+              : "rgba(15, 23, 42, 0.075)";
 
   const emblemBg =
-    isActive || botIsWorking || hasUnread
+    isActive || botIsWorking || hasAnyUnread
       ? withAlpha(theme.colors.accent, dark ? 0.22 : 0.15)
-      : dark
-        ? "rgba(255, 255, 255, 0.06)"
-        : "rgba(15, 23, 42, 0.055)";
+      : botNeedsInput || hasPendingDecisions
+        ? withAlpha(theme.colors.statusWarning, dark ? 0.18 : 0.13)
+        : dark
+          ? "rgba(255, 255, 255, 0.06)"
+          : "rgba(15, 23, 42, 0.055)";
 
   const emblemBorder =
-    isActive || botIsWorking || hasUnread
+    isActive || botIsWorking || hasAnyUnread
       ? withAlpha(theme.colors.accent, dark ? 0.42 : 0.3)
-      : dark
-        ? "rgba(255, 255, 255, 0.09)"
-        : "rgba(15, 23, 42, 0.08)";
+      : botNeedsInput || hasPendingDecisions
+        ? withAlpha(theme.colors.statusWarning, dark ? 0.36 : 0.28)
+        : dark
+          ? "rgba(255, 255, 255, 0.09)"
+          : "rgba(15, 23, 42, 0.08)";
 
   const emblemIconColor =
-    isActive || botIsWorking || hasUnread
+    isActive || botIsWorking || hasAnyUnread
       ? theme.colors.accent
-      : theme.colors.foreground;
+      : botNeedsInput || hasPendingDecisions
+        ? theme.colors.statusWarning
+        : theme.colors.foreground;
 
   return (
     <View style={{ paddingHorizontal: 2, paddingVertical: 2 }}>
@@ -759,7 +913,7 @@ export function PersonalBotSidebarItem({
             paddingLeft: 2,
           }}
         >
-          {botNeedsInput || attentionWorkers > 0 ? (
+          {botNeedsInput || hasPendingDecisions || attentionWorkers > 0 ? (
             <View
               style={{
                 flexDirection: "row",
@@ -801,7 +955,7 @@ export function PersonalBotSidebarItem({
                 backgroundColor: theme.colors.statusDanger,
               }}
             />
-          ) : hasUnread ? (
+          ) : hasAnyUnread ? (
             <View
               style={{
                 width: 7.5,
@@ -810,6 +964,38 @@ export function PersonalBotSidebarItem({
                 backgroundColor: theme.colors.accent,
               }}
             />
+          ) : runningWorkers > 0 ? (
+            <View
+              style={{
+                width: 14,
+                height: 14,
+                alignItems: "center",
+                justifyContent: "center",
+              }}
+            >
+              {Platform.OS === "web" ? (
+                <View
+                  testID="pb-live-radar-ring"
+                  pointerEvents="none"
+                  style={{
+                    position: "absolute",
+                    width: 12,
+                    height: 12,
+                    borderRadius: 999,
+                    borderWidth: 1.5,
+                    borderColor: withAlpha(theme.colors.accent, 0.55),
+                  }}
+                />
+              ) : null}
+              <View
+                style={{
+                  width: 6,
+                  height: 6,
+                  borderRadius: 999,
+                  backgroundColor: theme.colors.accent,
+                }}
+              />
+            </View>
           ) : (
             <Icon
               name="ChevronRight"
