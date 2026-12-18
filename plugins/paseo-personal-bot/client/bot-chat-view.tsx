@@ -77,6 +77,10 @@ import {
   stripLeadingRouteEchoLine,
   stripMentionRange,
 } from "../shared/markdown-parser";
+import {
+  getNextReceiptExpiryDelayMs,
+  pruneExpiredReceipts,
+} from "../shared/question-form";
 import { reuseStableKeyedItems, structurallyEqual } from "../shared/structural-sharing";
 import {
   type AnsweredReceipt,
@@ -4723,12 +4727,26 @@ export function BotChatView({
     );
   }, [allThreadContextItems]);
 
+  const receiptThreadKey = activeBotAgentId || botHostId;
+  const [receipts, setReceipts] = useState<AnsweredReceipt[]>(() => {
+    const fresh = pruneExpiredReceipts(receiptsMemoryCache.get(receiptThreadKey) ?? []);
+    if (fresh.length === 0) receiptsMemoryCache.delete(receiptThreadKey);
+    else receiptsMemoryCache.set(receiptThreadKey, fresh);
+    return fresh;
+  });
+
+  const clearCurrentThreadReceipts = useCallback(() => {
+    receiptsMemoryCache.delete(receiptThreadKey);
+    setReceipts([]);
+  }, [receiptThreadKey]);
+
   const handleComposerSend = useCallback(
     (
       text: string,
       targetAgentId?: string | null,
       meta?: { decisionBlockKey?: string; attachments?: ComposerAttachmentsPayload },
     ) => {
+      clearCurrentThreadReceipts();
       if (meta?.decisionBlockKey) {
         markDecisionRead(meta.decisionBlockKey, true);
       } else {
@@ -4736,7 +4754,7 @@ export function BotChatView({
       }
       return onSend(text, targetAgentId, meta?.attachments);
     },
-    [markDecisionRead, markLatestThreadDecisionRead, onSend],
+    [clearCurrentThreadReceipts, markDecisionRead, markLatestThreadDecisionRead, onSend],
   );
 
   const steerQueuedItem = useCallback(
@@ -4831,13 +4849,32 @@ export function BotChatView({
     return list;
   }, [chat.entries]);
 
-  const receiptThreadKey = activeBotAgentId || botHostId;
-  const [receipts, setReceipts] = useState<AnsweredReceipt[]>(
-    () => receiptsMemoryCache.get(receiptThreadKey) ?? [],
-  );
   useEffect(() => {
-    setReceipts(receiptsMemoryCache.get(receiptThreadKey) ?? []);
+    const fresh = pruneExpiredReceipts(receiptsMemoryCache.get(receiptThreadKey) ?? []);
+    if (fresh.length === 0) receiptsMemoryCache.delete(receiptThreadKey);
+    else receiptsMemoryCache.set(receiptThreadKey, fresh);
+    setReceipts(fresh);
   }, [receiptThreadKey]);
+
+  useEffect(() => {
+    const delayMs = getNextReceiptExpiryDelayMs(receipts);
+    if (delayMs === null) return;
+    const timer = setTimeout(() => {
+      setReceipts((prev) => {
+        const next = pruneExpiredReceipts(prev);
+        if (next.length === 0) receiptsMemoryCache.delete(receiptThreadKey);
+        else receiptsMemoryCache.set(receiptThreadKey, next);
+        return next;
+      });
+    }, delayMs + 25);
+    return () => clearTimeout(timer);
+  }, [receipts, receiptThreadKey]);
+
+  useEffect(() => {
+    if (pendingUserText) {
+      clearCurrentThreadReceipts();
+    }
+  }, [clearCurrentThreadReceipts, pendingUserText]);
 
   const handleRespondWorkerPermissionWithReceipt = useCallback(
     async (
@@ -4858,7 +4895,7 @@ export function BotChatView({
         };
         setReceipts((prev) => {
           const updated = [
-            ...prev.filter((r) => r.id !== nextReceipt.id),
+            ...pruneExpiredReceipts(prev).filter((r) => r.id !== nextReceipt.id),
             nextReceipt,
           ].slice(-20);
           receiptsMemoryCache.set(receiptThreadKey, updated);
@@ -4904,7 +4941,10 @@ export function BotChatView({
           answeredAt: Date.now(),
         };
         setReceipts((prev) => {
-          const updated = [...prev.filter((r) => r.id !== requestId), nextReceipt].slice(-20);
+          const updated = [
+            ...pruneExpiredReceipts(prev).filter((r) => r.id !== requestId),
+            nextReceipt,
+          ].slice(-20);
           receiptsMemoryCache.set(receiptThreadKey, updated);
           return updated;
         });
@@ -6183,6 +6223,7 @@ export function BotChatView({
             receipts={receipts}
             theme={theme}
             t={t as unknown as (key: string) => string}
+            onDismiss={clearCurrentThreadReceipts}
           />
         </View>
       </ScrollView>

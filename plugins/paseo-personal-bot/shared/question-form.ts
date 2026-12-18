@@ -176,3 +176,44 @@ export function buildQuestionSubmitResponse(
     },
   };
 }
+
+export const ANSWERED_RECEIPT_TTL_MS = 8_000;
+
+export interface TimedAnsweredReceipt {
+  answeredAt: number;
+}
+
+/**
+ * Drops answered permission / ask_user_question receipts older than `ttlMs` so
+ * confirmation banners behave as short-lived toast receipts instead of sticking
+ * permanently at the bottom of the chat timeline.
+ */
+export function pruneExpiredReceipts<T extends TimedAnsweredReceipt>(
+  receipts: readonly T[],
+  now = Date.now(),
+  ttlMs = ANSWERED_RECEIPT_TTL_MS,
+): T[] {
+  if (receipts.length === 0) return [];
+  return receipts.filter(
+    (r) => Number.isFinite(r.answeredAt) && now - r.answeredAt < ttlMs,
+  );
+}
+
+/**
+ * Returns milliseconds until the earliest receipt expires, or `null` when empty.
+ */
+export function getNextReceiptExpiryDelayMs<T extends TimedAnsweredReceipt>(
+  receipts: readonly T[],
+  now = Date.now(),
+  ttlMs = ANSWERED_RECEIPT_TTL_MS,
+): number | null {
+  if (receipts.length === 0) return null;
+  let earliestRemaining = Infinity;
+  for (const r of receipts) {
+    if (!Number.isFinite(r.answeredAt)) return 0;
+    const remaining = r.answeredAt + ttlMs - now;
+    if (remaining < earliestRemaining) earliestRemaining = remaining;
+  }
+  if (!Number.isFinite(earliestRemaining)) return null;
+  return Math.max(0, earliestRemaining);
+}

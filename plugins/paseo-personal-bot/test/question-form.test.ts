@@ -2,11 +2,14 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import type { PluginHandlerContext } from "@getpaseo/plugin/server";
 import {
+  ANSWERED_RECEIPT_TTL_MS,
   areQuestionsAnswered,
   buildQuestionFormAnswers,
   buildQuestionSubmitResponse,
+  getNextReceiptExpiryDelayMs,
   isStructuredQuestionPermission,
   parseQuestionFormQuestions,
+  pruneExpiredReceipts,
 } from "../shared/question-form";
 import {
   collectSingleHostState,
@@ -281,5 +284,34 @@ describe("QuestionForm permission protocol & per-workspace Agent Tab listing", (
     assert.match(sysPrompt, /Cleanup Audit Rule/);
     assert.match(sysPrompt, /includeLastReply: true/);
     assert.match(sysPrompt, /DO NOT recommend closing/);
+  });
+
+  it("expires answered receipts after TTL and computes the next expiry delay", () => {
+    const base = 1_700_000_000_000;
+    const receipts = [
+      { id: "old", answeredAt: base - ANSWERED_RECEIPT_TTL_MS },
+      { id: "mid", answeredAt: base - 5_000 },
+      { id: "new", answeredAt: base - 1_200 },
+    ];
+
+    const kept = pruneExpiredReceipts(receipts, base);
+    assert.deepEqual(
+      kept.map((r) => r.id),
+      ["mid", "new"],
+    );
+    assert.equal(getNextReceiptExpiryDelayMs(kept, base), ANSWERED_RECEIPT_TTL_MS - 5_000);
+
+    // After mid expires, only new remains
+    const afterMid = base + (ANSWERED_RECEIPT_TTL_MS - 5_000);
+    const kept2 = pruneExpiredReceipts(kept, afterMid);
+    assert.deepEqual(
+      kept2.map((r) => r.id),
+      ["new"],
+    );
+    assert.equal(getNextReceiptExpiryDelayMs(kept2, afterMid), 3_800);
+
+    // Empty returns null
+    assert.equal(getNextReceiptExpiryDelayMs([], afterMid), null);
+    assert.deepEqual(pruneExpiredReceipts([], afterMid), []);
   });
 });

@@ -738,15 +738,18 @@ export const AnsweredReceiptsRow = memo(function AnsweredReceiptsRow({
   receipts,
   theme,
   t,
+  onDismiss,
 }: {
   receipts: readonly AnsweredReceipt[];
   theme: PluginTheme;
   t: (key: string) => string;
+  onDismiss?: () => void;
 }) {
   const [expanded, setExpanded] = useState(false);
   if (receipts.length === 0) return null;
 
   const latest = receipts[receipts.length - 1]!;
+  const expandable = receipts.length > 1;
   return (
     <View
       style={{
@@ -757,43 +760,72 @@ export const AnsweredReceiptsRow = memo(function AnsweredReceiptsRow({
         overflow: "hidden",
       }}
     >
-      <Pressable
-        onPress={() => setExpanded((e) => !e)}
-        style={({ pressed }) => ({
+      <View
+        style={{
           flexDirection: "row",
           alignItems: "center",
           justifyContent: "space-between",
-          gap: 8,
-          paddingHorizontal: 11,
-          paddingVertical: 7,
-          backgroundColor: pressed ? theme.colors.surface2 : "transparent",
-        })}
+        }}
       >
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 0 }}>
-          <Icon
-            name={latest.decision === "allow" ? "CheckCircle2" : "XCircle"}
-            size={13}
-            color={
-              latest.decision === "allow"
-                ? theme.colors.statusSuccess
-                : theme.colors.foregroundMuted
-            }
-          />
-          <Text
-            numberOfLines={1}
-            style={{ color: theme.colors.foregroundMuted, fontSize: 12, flex: 1 }}
+        <Pressable
+          disabled={!expandable}
+          onPress={expandable ? () => setExpanded((e) => !e) : undefined}
+          style={({ pressed }) => ({
+            flex: 1,
+            minWidth: 0,
+            flexDirection: "row",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            paddingLeft: 11,
+            paddingRight: onDismiss ? 6 : 11,
+            paddingVertical: 7,
+            backgroundColor: expandable && pressed ? theme.colors.surface2 : "transparent",
+          })}
+        >
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 7, flex: 1, minWidth: 0 }}>
+            <Icon
+              name={latest.decision === "allow" ? "CheckCircle2" : "XCircle"}
+              size={13}
+              color={
+                latest.decision === "allow"
+                  ? theme.colors.statusSuccess
+                  : theme.colors.foregroundMuted
+              }
+            />
+            <Text
+              numberOfLines={1}
+              style={{ color: theme.colors.foregroundMuted, fontSize: 12, flex: 1 }}
+            >
+              {latest.decision === "allow" ? t("receiptAnsweredLabel") : t("receiptDeniedLabel")}
+              {" · "}
+              {latest.summary}
+            </Text>
+          </View>
+          {expandable ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {receipts.length} {expanded ? "▾" : "▸"}
+            </Text>
+          ) : null}
+        </Pressable>
+        {onDismiss ? (
+          <Pressable
+            onPress={() => {
+              setExpanded(false);
+              onDismiss();
+            }}
+            hitSlop={6}
+            style={({ pressed }) => ({
+              padding: 4,
+              marginRight: 6,
+              borderRadius: 6,
+              backgroundColor: pressed ? theme.colors.surface2 : "transparent",
+            })}
           >
-            {latest.decision === "allow" ? t("receiptAnsweredLabel") : t("receiptDeniedLabel")}
-            {" · "}
-            {latest.summary}
-          </Text>
-        </View>
-        {receipts.length > 1 ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
-            {receipts.length} {expanded ? "▾" : "▸"}
-          </Text>
+            <Icon name="X" size={12.5} color={theme.colors.foregroundMuted} />
+          </Pressable>
         ) : null}
-      </Pressable>
+      </View>
 
       {expanded && receipts.length > 1 ? (
         <View
