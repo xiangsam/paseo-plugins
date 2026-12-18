@@ -9,6 +9,7 @@ import {
 } from "../shared/worker-mode";
 import {
   cleanWorkerPromptText,
+  detectThirdPersonRelayPrompt,
   dispatchWorkerAcrossHosts,
   frameWorkerPrompt,
 } from "../server/bot-manager";
@@ -410,6 +411,96 @@ describe("Workspace vs. Agent Tab dispatch policy & prompt tone", () => {
       assert.equal(parsed.ok, true);
       assert.equal(parsed.status, "suppressed");
       assert.equal(parsed.reason, "focused");
+    } finally {
+      bridge.dispose();
+    }
+  });
+
+  it("blocks third-person relay phrasing in dispatch and message_worker while allowing end-user product mentions", async () => {
+    const offendingPrompts = [
+      "用户正在试用 123 看板（http://21.90.138.220:8080），提出了两个需求让我们评估可行性。",
+      "用户已拍板按 Option A 一并修复刚刚排查出的 123 看板两个问题。",
+      "纠偏一下：用户指的 Pi Durable 是 https://github.com/earendil-works/pi/tree/main/packages/durable。",
+      "用户觉得现在界面里「太多大方框套小方框」，希望简化层级。",
+      "用户需要你检查一下今天的线上日志。",
+      "按用户要求，把这两个接口合并。",
+      "The user wants you to inspect the staging container logs.",
+      "The user approved Option A; please implement and run tests.",
+      "Per the user's request, keep the API strictly read-only.",
+    ];
+    for (const p of offendingPrompts) {
+      assert.ok(
+        detectThirdPersonRelayPrompt(p),
+        `expected relay phrasing to be detected in: ${p}`,
+      );
+    }
+
+    const cleanPrompts = [
+      "现在 123 看板（http://21.90.138.220:8080）前端太多大方框套小方框，帮我只读评估两件事：1. 视觉层级降噪；2. 放一个只读 Pi Durable Agent 帮助用户跨版本分析图谱节点与结构问题。",
+      "按 Option A 一并修复 pending-l2 500 和全状态搜索性能瓶颈，跑通单测并部署到 123 test 验证。",
+      "纠偏一下，我们要核查的是 https://github.com/earendil-works/pi/tree/main/packages/durable。",
+      "排查普通用户登录失败、终端用户权限校验以及用户测试环境并发超时问题。",
+      "Allow the user to filter runs by date and show an error when the user clicks Save.",
+      "只读检查下面这段日志：\n```txt\n用户正在试用旧版本\n```",
+    ];
+    for (const p of cleanPrompts) {
+      assert.equal(
+        detectThirdPersonRelayPrompt(p),
+        null,
+        `expected NO false positive for: ${p}`,
+      );
+    }
+
+    const { paseo, calls } = createMockDispatchPaseo();
+    const bridge = new MultiHostBridge();
+    try {
+      const tools = createPersonalBotTools(async () => DEFAULT_PERSONAL_BOT_SETTINGS, bridge);
+      const dispatchTool = tools.find((t) => t.name === "personal_bot_dispatch");
+      const messageTool = tools.find((t) => t.name === "personal_bot_message_worker");
+      assert.ok(dispatchTool && messageTool);
+
+      const ctx = {
+        agent: {
+          id: "bot-1",
+          workspaceId: "wks-bot",
+          parentAgentId: null,
+          provider: "pi",
+          cwd: "/tmp",
+          title: "Vesper",
+          background: true,
+          metadata: {},
+        },
+        paseo,
+        signal: new AbortController().signal,
+        notifications: {
+          send: async () => ({ status: "sent" as const, notificationId: "notif-1" }),
+        },
+      };
+
+      const dispatchRes = await dispatchTool.execute(
+        {
+          project: "hot_graphv3",
+          taskTitle: "评估看板优化",
+          prompt: "用户正在试用 123 看板，提出了两个需求让我们评估可行性。",
+          riskLevel: "low",
+        },
+        ctx,
+      );
+      assert.equal(dispatchRes.isError, true);
+      assert.match(dispatchRes.text ?? "", /third-person relay phrasing/);
+      assert.equal(calls.worktreeCreates.length, 0, "must not create worktree on rejected prompt");
+      assert.equal(calls.createdAgents.length, 0, "must not spawn agent on rejected prompt");
+
+      const msgRes = await messageTool.execute(
+        {
+          agentId: "worker-1",
+          prompt: "纠偏一下：用户指的 Pi Durable 是 packages/durable。",
+        },
+        ctx,
+      );
+      assert.equal(msgRes.isError, true);
+      assert.match(msgRes.text ?? "", /third-person relay phrasing/);
+      assert.equal(calls.sentPrompts.length, 0, "must not send message on rejected prompt");
     } finally {
       bridge.dispose();
     }

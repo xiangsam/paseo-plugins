@@ -1866,6 +1866,45 @@ export function cleanWorkerPromptText(raw: string): string {
   return cleaned.replace(/\n{3,}/g, "\n\n").trim();
 }
 
+const ZH_RELAY_PREFIX_RE =
+  /(?:^|[\s，。！？；：、（）()【】[\]「」『』《》—\-·])(用户(?:这边|那边)?(?:(?:正在|刚|刚刚|刚才|目前|现在|已经|已|最新|刚才)?(?:需要你|要你|让你|请你|叫你|拍板|确认|同意|批准|采纳|选定|选择了|选了|决定|定下|试用|反馈|提到|提出|提了|指出|指的|指的是|说|问|觉得|感觉|认为|发现|看到|希望|想要|想让|想看|想了解|想评估|要求|指示|补充|纠正|纠偏|强调|提醒|给了|发了|贴了|发来|传了|问一下|让我们)|(?:正在|刚|刚刚|刚才|目前|现在|已经|已)测试)|(?:按|根据|照)用户(?:要求|指示|意思|决定|拍板|反馈|原话)|用户(?:的原话|的意思|的意图|的决定|的拍板|的偏好|的补充|的纠偏))/;
+
+const EN_RELAY_PREFIX_RE =
+  /\b(the user(?:\s+(?:wants|asked|asks|would like|needs|is trying|is testing|tried|decided|confirmed|approved|chose|selected|picked|prefers|feels|thinks|noticed|found|spotted|mentioned|said|says|pointed out|means|meant|referred to|is referring to|requested|proposed|suggested|added|clarified|corrected|shared|sent|pasted|provided|expects)\b|'s\s+(?:request|intent|goal|requirement|feedback|decision|preference)\b)|(?:per|as requested by)\s+the user(?:'s)?\b)/i;
+
+/**
+ * Detects stiff third-person relay phrasing where Commander refers to the human operator as
+ * "用户" / "the user" when briefing a worker (e.g. "用户正在试用…", "用户已拍板…", "用户指的…",
+ * "The user wants you to…"), while allowing legitimate product-domain references to end-users
+ * (e.g. "帮助用户跨版本分析", "用户登录失败", "终端用户权限").
+ *
+ * Ignores fenced code blocks and returns the matched offending snippet, or null if clean.
+ */
+export function detectThirdPersonRelayPrompt(raw: string): string | null {
+  const normalized = raw.replace(/\r\n/g, "\n").trim();
+  if (!normalized) return null;
+
+  const fencePattern = /(^```[^\n]*\n[\s\S]*?^```[ \t]*$)/gm;
+  const segments = normalized.split(fencePattern);
+  for (let idx = 0; idx < segments.length; idx += 2) {
+    const prose = segments[idx] ?? "";
+    const zhMatch = ZH_RELAY_PREFIX_RE.exec(prose);
+    if (zhMatch?.[1]) return zhMatch[1];
+    const enMatch = EN_RELAY_PREFIX_RE.exec(prose);
+    if (enMatch?.[1]) return enMatch[1];
+  }
+  return null;
+}
+
+export function buildRelayPromptRejectionMessage(matchedSnippet: string): string {
+  return (
+    `Rejected worker prompt: detected third-person relay phrasing ("${matchedSnippet}"). ` +
+    `Do NOT refer to the human as "用户" / "the user" when briefing a worker. ` +
+    `Rewrite the prompt directly in natural first/second person ("我们…", "我这边…", "帮我…", or state the situation/decision directly without mentioning "用户") and call this tool again. ` +
+    `(If referring to end-users of an app/dashboard, phrase it as "终端用户" / "访客" / "使用者" rather than third-person relay.)`
+  );
+}
+
 export function frameWorkerPrompt(
   prompt: string,
   settings: PersonalBotSettings,

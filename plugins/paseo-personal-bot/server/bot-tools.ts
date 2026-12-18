@@ -11,7 +11,9 @@ import {
   archiveAgentAcrossHosts,
   archiveWorkspaceAcrossHosts,
   buildMultiHostHubState,
+  buildRelayPromptRejectionMessage,
   createCommanderChat,
+  detectThirdPersonRelayPrompt,
   dispatchWorkerAcrossHosts,
   enrichHubWorkspacesWithLastReplies,
   ensureProjectThread,
@@ -124,7 +126,7 @@ export function buildPersonalBotSystemPrompt(
     "   - Same-context collaboration (code review/tests on an active workspace's uncommitted changes, or adding a related sub-task inside an ongoing ops/evaluation workspace): pass that workspace's `workspaceId` to open a sibling Agent Tab.",
     "   - Read-only investigation, online ops, or batch evaluations that do not change git branches (or explicit edits on the main checkout): pass `project` with `isolation: 'directory'` (or target the dedicated ops `workspaceId`) so you never create throwaway empty worktrees.",
     "3. Write worker prompts like a direct engineering teammate in clean plain text, NOT a robotic Markdown ticket relay:",
-    "   - Never use stiff third-person phrasing such as '用户需要你…' or 'The user wants you to…'. Address the worker directly in natural first/second person ('我们刚把…', '帮我核对…', 'Please…').",
+    "   - HARD VOICE RULE (enforced at tool runtime): NEVER refer to the human operator in third person as '用户' or 'the user' inside worker prompts — no '用户需要你…', '用户正在试用…', '用户已拍板…', '用户觉得…', '用户指的…', '用户提出…让我们评估…', or 'The user wants/decided/is trying…'. Always write directly in natural first/second person as one engineering team ('我们刚把…', '现在 123 看板前端…帮我评估…', '按 Option A 一并修复…', '纠偏一下，我们要用的是…', 'Please…'). (If referring to end-users of a product/dashboard, call them '终端用户' / '访客' / 'end-users' rather than relaying the human operator.)",
     "   - PLAIN TEXT ONLY (Paseo renders worker prompts as plain text, not Markdown): NEVER wrap words in `**bold**`, inline `` `backticks` ``, `###` headings, or `[label](url)` Markdown links — write paths, flags, service names, and URLs directly in clean plain text (simple numbered lines or `-` bullets are fine when listing steps).",
     "   - Match structure to scope: for cold-start medium/high-risk or multi-step work, give a crisp handoff (relevant context, goal, hard guardrails/stop-gates, and finish criteria — specify WHAT and boundaries without micro-managing HOW). For low-risk routine tasks, write 2–5 direct plain lines.",
     "   - For `personal_bot_message_worker` follow-ups, the worker already has full thread context: send a short, natural plain-text peer message (2–5 lines) instead of repeating ticket headers, bold formatting, or background boilerplate.",
@@ -314,7 +316,7 @@ export function createPersonalBotTools(
         .string()
         .min(1)
         .describe(
-          "Direct, plain-text teammate instructions for the worker (never use third-person '用户需要你…' relay phrasing, and NO Markdown **bold**, `backticks`, or ### headings since Paseo renders worker prompts as plain text). For cold-start medium/high-risk tasks, keep context, goal, hard guardrails, and finish criteria crisp without micro-managing how; for low-risk tasks, write 2–5 plain lines.",
+          "Direct, plain-text teammate instructions for the worker. HARD RULE (rejected if violated): NEVER use third-person relay phrasing referring to the human operator as '用户' or 'the user' (e.g. '用户正在试用…', '用户已拍板…', '用户需要你…', '用户觉得…', '用户指的…', 'The user wants/decided…') — speak directly as one team ('我们…', '帮我…', or state the task/decision directly). NO Markdown **bold**, `backticks`, or ### headings since Paseo renders worker prompts as plain text. For cold-start medium/high-risk tasks, keep context, goal, hard guardrails, and finish criteria crisp without micro-managing how; for low-risk tasks, write 2–5 plain lines.",
         ),
       profileId: z
         .string()
@@ -374,6 +376,13 @@ export function createPersonalBotTools(
     async execute(input, { agent, paseo }) {
       if (!input.workspaceId?.trim() && !input.project?.trim()) {
         throw new Error("Provide either workspaceId or project.");
+      }
+      const relayMatch = detectThirdPersonRelayPrompt(input.prompt);
+      if (relayMatch) {
+        return {
+          isError: true,
+          text: buildRelayPromptRejectionMessage(relayMatch),
+        };
       }
       workerMonitor?.attachPaseo(paseo);
       const settings = await readSettings();
@@ -555,7 +564,7 @@ export function createPersonalBotTools(
         .string()
         .min(1)
         .describe(
-          "Brief, conversational plain-text teammate follow-up (no Markdown **bold**, `backticks`, or ### headings; the worker already has full context — avoid third-person relay phrasing or repeating ticket headers).",
+          "Brief, conversational plain-text teammate follow-up. HARD RULE (rejected if violated): NEVER use third-person relay phrasing ('用户指的…', '用户已拍板…', '用户觉得…', 'The user meant/decided…') — speak directly ('纠偏一下，我们要用的是…', '按 Option A 推进…'). No Markdown **bold**, `backticks`, or ### headings; the worker already has full context.",
         ),
       force: z
         .boolean()
@@ -565,6 +574,13 @@ export function createPersonalBotTools(
         ),
     }),
     async execute({ host, agentId, prompt, force }, { agent, paseo }) {
+      const relayMatch = detectThirdPersonRelayPrompt(prompt);
+      if (relayMatch) {
+        return {
+          isError: true,
+          text: buildRelayPromptRejectionMessage(relayMatch),
+        };
+      }
       workerMonitor?.attachPaseo(paseo);
       const settings = await readSettings();
       let routedThreadAgentId = agent.id;
