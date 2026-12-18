@@ -337,12 +337,30 @@ describe("Markdown parser & auto-report readability", () => {
       ),
       false,
     );
-    // Passive Elevator Brief footer ("Needs your call? 无需回复...") must NOT trigger unread decision badge!
+    // Passive Elevator Brief footer ("Needs your call? 无需回复..." & bold Chinese variants) must NOT trigger unread decision badge!
     assert.equal(
       isDecisionRequestMessage(
         "已拉通 #sft 与 #hot_graphv3。\n\nNeeds your call? 无需回复，等只读盘点跑完后，我把逐字段精简清单与「仅改图谱输入 vs 图谱+SFT 同步改」方案一并带回来给你拍板。",
       ),
       false,
+    );
+    assert.equal(
+      isDecisionRequestMessage(
+        "已开独立 worktree 派发处理。\n\n**需要你拍板吗？** 无需回复，等 Worker 跑完发版后我直接向你汇报结果。",
+      ),
+      false,
+    );
+    assert.equal(
+      isDecisionRequestMessage(
+        "本次为只读巡检，不需要你拍板，跑完后我直接汇总结论。",
+      ),
+      false,
+    );
+    assert.equal(
+      isDecisionRequestMessage(
+        "**需要你拍板吗？** 需要，请确认是否直接合入 master。",
+      ),
+      true,
     );
     // Active Option A/B choice still triggers even when mentioning passive fallback for "if not changing"
     assert.equal(
