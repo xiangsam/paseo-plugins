@@ -2,6 +2,10 @@ import crypto from "node:crypto";
 import path from "node:path";
 import type { PluginServerContext } from "@getpaseo/plugin/server";
 import {
+  isStructuredQuestionPermission,
+  isStructuredQuestionPermissionEvent,
+} from "./shared/question-form";
+import {
   archiveAgentRpc,
   archiveBotChatRpc,
   archiveWorkspaceRpc,
@@ -567,6 +571,13 @@ export default function contribute(server: PluginServerContext) {
 
   cleanups.push(
     server.addHook("agent.permission.before", async ({ agent, request }, { paseo }) => {
+      // Structured `ask_user_question` / `AskUserQuestion` prompts render directly as
+      // Paseo's native interactive choice box inside Vesper's chat view — never notify,
+      // emit a `needs_input` card, or wake Vesper's LLM to paraphrase a questionnaire!
+      if (isStructuredQuestionPermission(request)) {
+        return;
+      }
+
       const settings = await readSettings();
       if (
         !settings.autoReportWorkers &&
@@ -582,7 +593,8 @@ export default function contribute(server: PluginServerContext) {
         snapshot?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_COMMANDER ||
         snapshot?.labels?.[BOT_ROLE_LABEL] === BOT_ROLE_HOUSEKEEPER ||
         snapshot?.archivedAt ||
-        isDelegatedSubagent(snapshot)
+        isDelegatedSubagent(snapshot) ||
+        isStructuredQuestionPermissionEvent(request, snapshot?.pendingPermissions)
       ) {
         return;
       }

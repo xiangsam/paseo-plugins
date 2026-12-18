@@ -41,11 +41,30 @@ export function isStructuredQuestionPermission(
   if (
     lowerName === "ask_user_question" ||
     lowerName === "askuserquestion" ||
-    lowerName === "request_user_input"
+    lowerName === "request_user_input" ||
+    lowerName.endsWith("__ask_user_question") ||
+    lowerName.endsWith("_ask_user_question") ||
+    lowerName.endsWith("__askuserquestion") ||
+    lowerName.endsWith("__request_user_input")
   ) {
     return true;
   }
   return parseQuestionFormQuestions(perm.input) !== null;
+}
+
+/**
+ * Checks whether an `agent.permission.before` hook event represents a structured
+ * interactive question (checking both the hook's `request` payload and, as a
+ * fallback, the matching entry in `pendingPermissions` on the refreshed snapshot).
+ */
+export function isStructuredQuestionPermissionEvent(
+  request: PermissionMetaLike | null | undefined,
+  pendingPermissions?: readonly PermissionMetaLike[] | null,
+): boolean {
+  if (isStructuredQuestionPermission(request)) return true;
+  if (!request?.id || !pendingPermissions?.length) return false;
+  const match = pendingPermissions.find((p) => p?.id === request.id);
+  return isStructuredQuestionPermission(match);
 }
 
 /**

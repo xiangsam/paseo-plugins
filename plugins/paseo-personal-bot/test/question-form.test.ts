@@ -8,6 +8,7 @@ import {
   buildQuestionSubmitResponse,
   getNextReceiptExpiryDelayMs,
   isStructuredQuestionPermission,
+  isStructuredQuestionPermissionEvent,
   parseQuestionFormQuestions,
   pruneExpiredReceipts,
 } from "../shared/question-form";
@@ -313,5 +314,30 @@ describe("QuestionForm permission protocol & per-workspace Agent Tab listing", (
     // Empty returns null
     assert.equal(getNextReceiptExpiryDelayMs([], afterMid), null);
     assert.deepEqual(pruneExpiredReceipts([], afterMid), []);
+  });
+
+  it("detects structured question permission hook events across Claude, Pi, Codex, and MCP variants", () => {
+    assert.equal(
+      isStructuredQuestionPermissionEvent({ id: "p1", name: "AskUserQuestion", kind: "question" }),
+      true,
+    );
+    assert.equal(
+      isStructuredQuestionPermissionEvent({ id: "p2", name: "mcp_ide-tools_ask_user_question" }),
+      true,
+    );
+    assert.equal(
+      isStructuredQuestionPermissionEvent(
+        { id: "p3", name: "tool_call" },
+        [{ id: "p3", kind: "question", name: "AskUserQuestion" }],
+      ),
+      true,
+    );
+    assert.equal(
+      isStructuredQuestionPermissionEvent(
+        { id: "p4", name: "Bash", kind: "tool" },
+        [{ id: "p4", name: "Bash", kind: "tool" }],
+      ),
+      false,
+    );
   });
 });
